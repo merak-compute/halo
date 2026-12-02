@@ -40,6 +40,8 @@ from halo.env import (
     lean_step_fused_head_enabled,
     lean_step_graphs_enabled,
     lean_step_group_tokens,
+    lean_step_offload_enabled,
+    lean_step_profile_step,
     lean_step_strict,
 )
 from halo.kernels.lean_warm_up import join_lean_kernel_warm_up
@@ -73,6 +75,8 @@ _FUSED_CHECK_ROWS = 64
 _GRAPH_HEADROOM_BYTES = 3 << 30
 # Left free beside a planned eager step's kept sets for the backward's transients.
 _EAGER_HEADROOM_BYTES = 2 << 30
+# Left free beside a plan that offloads MLP sets to the host, for the allocator's slack around in-flight copies.
+_OFFLOAD_HEADROOM_BYTES = 8 << 30
 # The row length from which a kept attention set saves more recompute per byte than a kept MLP set.
 _ATTENTION_FIRST_ROW_LENGTH = 8192
 # The least allocated-to-reserved ratio a block plan's budget is scaled by.
@@ -111,6 +115,8 @@ class _Plan:
     graphs: bool
     kept_attention: int = 0
     kept_mlp: int = 0
+    # MLP sets offloaded to pinned host memory: the layers just below the trailing ones that keep theirs.
+    offloaded_mlp: int = 0
 
 
 @dataclass
@@ -425,6 +431,9 @@ class LeanSFTStep:
         self._disabled = False
         self._head_phase_peak = 0
         self._refusals_logged = 0
+        self._calls = 0
+        self._profile_call = lean_step_profile_step()
+        self._offloader = None
         self._pending_sums: list[tuple[torch.Tensor, int, int]] = []
         self.defers_log = lean_step_defer_log_enabled()
         LeanSFTStep._live.add(self)
@@ -522,6 +531,8 @@ class LeanSFTStep:
         return None
 
     def release(self) -> None:
+        if self._offloader is not None:
+            self._offloader.release()
         if self._captured is None:
             return
         self._captured = None
@@ -542,6 +553,9 @@ class LeanSFTStep:
         if not self._checkpointing_as_configured(trainer):
             self.release()
             return None
+        self._calls += 1
+        if self._calls == self._profile_call:
+            return self._profiled_step(trainer, model, inputs, num_items_in_batch)
         try:
             return self._step(trainer, model, inputs, num_items_in_batch)
         except torch.OutOfMemoryError as error:
@@ -550,6 +564,27 @@ class LeanSFTStep:
             message = str(error).splitlines()[0] if str(error) else "out of memory"
         self._recover_from_out_of_memory(trainer, message)
         return None
+
+    def _profiled_step(self, trainer, model, inputs, num_items_in_batch):
+        """This call under the torch profiler (``HALO_LEAN_STEP_PROFILE_STEP``), its top kernels logged."""
+        from torch.profiler import ProfilerActivity, profile  # noqa: PLC0415
+
+        torch.cuda.synchronize()
+        started = time.perf_counter()
+        with profile(activities=[ProfilerActivity.CUDA]) as prof:
+            loss = self._step(trainer, model, inputs, num_items_in_batch)
+            torch.cuda.synchronize()
+        wall = time.perf_counter() - started
+        totals: dict[str, list] = {}
+        for event in prof.key_averages():
+            device_us = getattr(event, "self_device_time_total", 0) or 0
+            if device_us > 0:
+                totals[event.key] = [device_us, event.count]
+        busy = sum(value[0] for value in totals.values()) / 1000
+        top = sorted(totals.items(), key=lambda item: -item[1][0])[:24]
+        lines = " | ".join(f"{us / 1000:.1f}ms x{count} {name[:40]}" for name, (us, count) in top)
+        logger.info(f"Lean SFT step profile: wall {wall * 1000:.1f} ms, kernels {busy:.1f} ms: {lines}")
+        return loss
 
     def _checkpointing_as_configured(self, trainer) -> bool:
         flags = [bool(layer.gradient_checkpointing) for layer in self._layers]
@@ -687,6 +722,13 @@ class LeanSFTStep:
         if self._blocks is not None:
             run = self._block_run
             run.keep(plan.kept_attention, plan.kept_mlp)
+            run.offloader = None
+            if plan.offloaded_mlp and self._offloader is not None:
+                count = len(layers)
+                first = count - plan.kept_mlp - plan.offloaded_mlp
+                self._offloader.reset()
+                self._offloader.assign(list(range(count - plan.kept_mlp - 1, first - 1, -1)))
+                run.offloader = self._offloader
             run.seed.add_(1)
             with running_blocks(layers, self._blocks, run):
                 return self._backbone_hidden(backbone_inputs)
@@ -725,10 +767,13 @@ class LeanSFTStep:
 
     def _eager_step(self, backbone_inputs, targets, inv_denominator, plan: _Plan) -> _HeadSums:
         hidden = self._decoder_hidden(backbone_inputs, plan)
+        run = self._block_run
+        if run is not None and run.offloader is not None:
+            # The last offloaded layer's set comes back while the head runs.
+            run.offloader.prefetch(len(self._layers) - 1 - plan.kept_mlp)
         grad_hidden = torch.empty_like(hidden)
         sums = self._head(hidden, targets, inv_denominator, grad_hidden)
         self._head_phase_peak = torch.cuda.max_memory_allocated()
-        run = self._block_run
         if run is None:
             hidden.backward(grad_hidden)
             return sums
@@ -757,8 +802,9 @@ class LeanSFTStep:
         if self._blocks is not None:
             run = self._block_run
             run.attention_bytes = run.mlp_bytes = 0
+            self._start_offload_pool(backbone_inputs["input_ids"].numel())
             sums = self._eager_step(backbone_inputs, targets, inv_denominator, checkpointed)
-            self._remember_plan(key, self._resolve_block_plan(trainer, backbone_inputs["input_ids"].shape[1]))
+            self._remember_plan(key, self._resolve_block_plan(trainer, tuple(backbone_inputs["input_ids"].shape)))
             return sums
         probe = _RecomputeProbe(layers)
         try:
@@ -776,10 +822,12 @@ class LeanSFTStep:
         allocated_share = max(peak / max(reserved, peak, 1), _MIN_ALLOCATED_SHARE)
         return int(device_share * allocated_share)
 
-    def _resolve_block_plan(self, trainer, row_length: int) -> _Plan:
-        """How many trailing layers keep their attention set and how many their MLP set, within the budget. The
-        measured step kept none: its peak holds every block's input, one recomputed set and a backward's transients,
-        and each kept set adds its bytes through the forward, the head and the backward down to its block."""
+    def _resolve_block_plan(self, trainer, shape: tuple[int, int]) -> _Plan:
+        """How many trailing layers keep their attention set and how many their MLP set, within the budget, and how
+        many MLP sets below those go to the host pool where one is pinned. The measured step kept none: its peak holds
+        every layer's input, one recomputed set and a backward's transients, and each kept set adds its bytes through
+        the forward, the head and the backward down to its layer."""
+        rows, row_length = shape
         count = len(self._layers)
         run = self._block_run
         attention_bytes, mlp_bytes = max(run.attention_bytes, 1), max(run.mlp_bytes, 1)
@@ -793,21 +841,57 @@ class LeanSFTStep:
         else:
             kept_mlp = min(count, room // mlp_bytes)
             kept_attention = min(count, (room - kept_mlp * mlp_bytes) // attention_bytes)
+        offloaded = 0
+        pool = self._offload_pool(rows * row_length) if kept_mlp < count else None
+        if pool is not None:
+            # Two sets in flight on the device beside the kept ones (one being copied, one prefetched), and the
+            # allocator's slack around blocks a copy still reads (reserved ran 13.7 GiB over allocated in a trial).
+            # Every other MLP set may go to the host; a pass offloads as many as the pool has pinned by then.
+            reserve = 2 * mlp_bytes + _OFFLOAD_HEADROOM_BYTES
+            kept_mlp = max(0, min(kept_mlp, (room - kept_attention * attention_bytes - reserve) // mlp_bytes))
+            offloaded = count - kept_mlp
+            if self._offloader is None:
+                from halo.models.lean_offload import Offloader  # noqa: PLC0415
+
+                self._offloader = Offloader(pool)
         kept_bytes = kept_attention * attention_bytes + kept_mlp * mlp_bytes
         all_kept = count * (attention_bytes + mlp_bytes)
         # A captured shape holds its sets in the graphs' pool; the check that follows a capture recomputes its own.
         graph_room = budget - base - _GRAPH_HEADROOM_BYTES - all_kept
         graphs = kept_attention == count and kept_mlp == count and graph_room >= 0
+        graphs = graphs and offloaded == 0
         if is_global_main_process():
             gib = 2**30
             logger.info(
                 f"Lean SFT step plan: {kept_attention} of {count} attention blocks and {kept_mlp} MLP blocks keep "
-                f"their activations{', replayed from CUDA graphs' if graphs and self._graphs_enabled else ''} "
+                f"their activations, {offloaded} MLP sets go to the host"
+                f"{', replayed from CUDA graphs' if graphs and self._graphs_enabled else ''} "
                 f"(predicted peak {(base + kept_bytes) / gib:.2f} GiB against a {budget / gib:.2f} GiB budget; all "
                 f"recomputed {peak / gib:.2f} GiB, one layer's sets {attention_bytes / gib:.3f} + "
                 f"{mlp_bytes / gib:.3f} GiB)."
             )
-        return _Plan(free_layers=0, graphs=graphs, kept_attention=kept_attention, kept_mlp=kept_mlp)
+        return _Plan(
+            free_layers=0, graphs=graphs, kept_attention=kept_attention, kept_mlp=kept_mlp, offloaded_mlp=offloaded
+        )
+
+    def _offload_slot_bytes(self, tokens: int) -> int:
+        state = self._blocks[0]
+        return 2 * tokens * state.gate.weight.shape[0] * state.gate.weight.element_size()
+
+    def _start_offload_pool(self, tokens: int) -> None:
+        """Start pinning the host pool for a shape whose MLP sets may not all fit (one slot per layer)."""
+        from halo.models.lean_offload import OFFLOAD_MIN_TOKENS, start_host_pool  # noqa: PLC0415
+
+        if lean_step_offload_enabled() and self._blocks and tokens >= OFFLOAD_MIN_TOKENS:
+            start_host_pool(self._offload_slot_bytes(tokens), len(self._layers))
+
+    def _offload_pool(self, tokens: int):
+        """The host pool whose slots hold one layer's gate and up projections at ``tokens``, if one is pinning."""
+        if not lean_step_offload_enabled() or not self._blocks:
+            return None
+        from halo.models.lean_offload import host_pool  # noqa: PLC0415
+
+        return host_pool(self._offload_slot_bytes(tokens))
 
     def _remember_plan(self, key: tuple, plan: _Plan) -> None:
         if len(self._plans) >= _MAX_PLANS:

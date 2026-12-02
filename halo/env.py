@@ -151,6 +151,12 @@ def lean_step_fa3_enabled() -> bool:
     return env_flag("HALO_LEAN_STEP_FA3", True)
 
 
+def lean_step_offload_enabled() -> bool:
+    """Whether the lean step's Glimmer blocks may offload MLP activation sets to pinned host memory for rows too long
+    to keep them all on the device (``halo/models/lean_offload.py``), instead of recomputing them."""
+    return env_flag("HALO_LEAN_STEP_OFFLOAD", True)
+
+
 def lean_step_deferred_clip_enabled() -> bool:
     """Whether a run on the lean step hands its gradient clip's coefficient to an optimizer that applies it inside its
     own step (``defer_grad_scale``) instead of scaling every gradient in a pass of its own."""
@@ -178,6 +184,12 @@ def lean_step_warm_kernels_enabled() -> bool:
     """Whether the lean step's Triton kernels compile on side threads while the weights load
     (``halo/kernels/lean_warm_up.py``) instead of inside the first training step."""
     return env_flag("HALO_LEAN_STEP_WARM_KERNELS", True)
+
+
+def lean_step_profile_step() -> int:
+    """A diagnostic: the lean step's call (1-based) to run under the torch profiler, logging its top CUDA kernels and
+    the time between it and the previous call; ``0`` (the default) profiles nothing."""
+    return env_non_negative_int("HALO_LEAN_STEP_PROFILE_STEP", 0)
 
 
 def lean_step_strict() -> bool:

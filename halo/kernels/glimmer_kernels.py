@@ -404,6 +404,206 @@ def gate_backward_(
     return acc, g
 
 
+# ------------------------------------------------------------------- LoRA down-projection through the dropout
+# Where the dropped tensor comes from: itself, ``a * sigmoid(g)`` (the attention gate), ``silu(gate) * up`` (the MLP).
+SOURCE_PLAIN = 0
+SOURCE_GATE = 1
+SOURCE_SWIGLU = 2
+
+
+@triton.jit
+def _source_tile(src0_ptr, src1_ptr, offsets, mask, SOURCE: tl.constexpr):
+    """The dropped tensor's values on a tile, rounded as the eager op that writes it rounds them."""
+    if SOURCE == 0:
+        x = tl.load(src0_ptr + offsets, mask=mask, other=0.0)
+    elif SOURCE == 1:
+        dtype = src0_ptr.dtype.element_ty
+        a = tl.load(src0_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+        s = tl.sigmoid(tl.load(src1_ptr + offsets, mask=mask, other=0.0).to(tl.float32)).to(dtype).to(tl.float32)
+        x = (a * s).to(dtype)
+    else:
+        gate = tl.load(src0_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+        up = tl.load(src1_ptr + offsets, mask=mask, other=0.0)
+        x = (gate * tl.sigmoid(gate)).cast(up.dtype) * up
+    return x
+
+
+@triton.jit
+def _dropped_tile(x, seed_ptr, salt, offsets, threshold, scale, DROP: tl.constexpr):
+    if DROP:
+        keep = _keep(seed_ptr, salt, offsets, threshold)
+        return tl.where(keep, x.to(tl.float32) * scale, 0.0).to(x.dtype)
+    return x
+
+
+@triton.jit(do_not_specialize=["n_rows", "salt0", "salt1", "salt2", "threshold", "k_per_split", "n_splits"])
+def _dropout_project_kernel(
+    src0_ptr, src1_ptr, a0_ptr, a1_ptr, a2_ptr, out_ptr, seed_ptr, salt0, salt1, salt2,
+    n_rows, n_cols, k_per_split, n_splits, threshold, scale,
+    SOURCE: tl.constexpr, COUNT: tl.constexpr, DROP: tl.constexpr, RANK: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    """``out[j, split] = dropout_j(x)[rows, split's columns] @ A_j[:, split's columns].T`` in fp32 for one row tile
+    and one column split: the dropped copies are formed on the tile and never written."""
+    pid_m = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    rows = pid_m.to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+    row_mask = rows < n_rows
+    ranks = tl.arange(0, RANK)
+    acc0 = tl.zeros((BLOCK_M, RANK), tl.float32)
+    acc1 = tl.zeros((BLOCK_M, RANK), tl.float32)
+    acc2 = tl.zeros((BLOCK_M, RANK), tl.float32)
+    k_start = pid_k * k_per_split
+    for kk in range(0, k_per_split, BLOCK_K):
+        local = kk + tl.arange(0, BLOCK_K)
+        cols = k_start + local
+        col_mask = (cols < n_cols) & (local < k_per_split)
+        offsets = rows[:, None] * n_cols + cols[None, :]
+        mask = row_mask[:, None] & col_mask[None, :]
+        x = _source_tile(src0_ptr, src1_ptr, offsets, mask, SOURCE)
+        # Each factor's [RANK, BLOCK_K] tile read along its rows (coalesced), transposed for the dot.
+        a_offsets = ranks[:, None].to(tl.int64) * n_cols + cols[None, :]
+        a0 = tl.load(a0_ptr + a_offsets, mask=col_mask[None, :], other=0.0)
+        acc0 += tl.dot(_dropped_tile(x, seed_ptr, salt0, offsets, threshold, scale, DROP), tl.trans(a0))
+        if COUNT > 1:
+            a1 = tl.load(a1_ptr + a_offsets, mask=col_mask[None, :], other=0.0)
+            acc1 += tl.dot(_dropped_tile(x, seed_ptr, salt1, offsets, threshold, scale, DROP), tl.trans(a1))
+        if COUNT > 2:
+            a2 = tl.load(a2_ptr + a_offsets, mask=col_mask[None, :], other=0.0)
+            acc2 += tl.dot(_dropped_tile(x, seed_ptr, salt2, offsets, threshold, scale, DROP), tl.trans(a2))
+    out_offsets = rows[:, None] * RANK + ranks[None, :]
+    plane = n_rows * RANK
+    tl.store(out_ptr + pid_k * plane + out_offsets, acc0, mask=row_mask[:, None])
+    if COUNT > 1:
+        tl.store(out_ptr + (n_splits + pid_k) * plane + out_offsets, acc1, mask=row_mask[:, None])
+    if COUNT > 2:
+        tl.store(out_ptr + (2 * n_splits + pid_k) * plane + out_offsets, acc2, mask=row_mask[:, None])
+
+
+@triton.jit(do_not_specialize=["n_rows", "salt0", "salt1", "salt2", "threshold", "rows_per_split", "n_splits"])
+def _dropout_project_grad_kernel(
+    src0_ptr, src1_ptr, g0_ptr, g1_ptr, g2_ptr, out_ptr, seed_ptr, salt0, salt1, salt2,
+    n_rows, n_cols, rows_per_split, n_splits, threshold, scale,
+    SOURCE: tl.constexpr, COUNT: tl.constexpr, DROP: tl.constexpr, RANK: tl.constexpr,
+    BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    """``out[j, split] = grad_j[split's rows].T @ dropout_j(x)[split's rows, column tile]`` in fp32: an adapter's
+    down-factor gradient, the dropped copy formed on the tile."""
+    pid_k = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    cols = pid_k.to(tl.int64) * BLOCK_K + tl.arange(0, BLOCK_K)
+    col_mask = cols < n_cols
+    ranks = tl.arange(0, RANK)
+    acc0 = tl.zeros((RANK, BLOCK_K), tl.float32)
+    acc1 = tl.zeros((RANK, BLOCK_K), tl.float32)
+    acc2 = tl.zeros((RANK, BLOCK_K), tl.float32)
+    n_start = pid_n.to(tl.int64) * rows_per_split
+    for nn in range(0, rows_per_split, BLOCK_N):
+        local = nn + tl.arange(0, BLOCK_N)
+        rows = n_start + local
+        row_mask = (rows < n_rows) & (local < rows_per_split)
+        offsets = rows[:, None] * n_cols + cols[None, :]
+        mask = row_mask[:, None] & col_mask[None, :]
+        x = _source_tile(src0_ptr, src1_ptr, offsets, mask, SOURCE)
+        g_offsets = rows[:, None] * RANK + ranks[None, :]
+        g0 = tl.load(g0_ptr + g_offsets, mask=row_mask[:, None], other=0.0)
+        acc0 += tl.dot(tl.trans(g0), _dropped_tile(x, seed_ptr, salt0, offsets, threshold, scale, DROP))
+        if COUNT > 1:
+            g1 = tl.load(g1_ptr + g_offsets, mask=row_mask[:, None], other=0.0)
+            acc1 += tl.dot(tl.trans(g1), _dropped_tile(x, seed_ptr, salt1, offsets, threshold, scale, DROP))
+        if COUNT > 2:
+            g2 = tl.load(g2_ptr + g_offsets, mask=row_mask[:, None], other=0.0)
+            acc2 += tl.dot(tl.trans(g2), _dropped_tile(x, seed_ptr, salt2, offsets, threshold, scale, DROP))
+    out_offsets = ranks[:, None].to(tl.int64) * n_cols + cols[None, :]
+    plane = RANK * n_cols
+    tl.store(out_ptr + pid_n * plane + out_offsets, acc0, mask=col_mask[None, :])
+    if COUNT > 1:
+        tl.store(out_ptr + (n_splits + pid_n) * plane + out_offsets, acc1, mask=col_mask[None, :])
+    if COUNT > 2:
+        tl.store(out_ptr + (2 * n_splits + pid_n) * plane + out_offsets, acc2, mask=col_mask[None, :])
+
+
+_PROJECT_BLOCK = 64
+# Programs a launch aims for (two waves of the H200's 132 SMs); a short or narrow operand is split to reach them.
+_PROJECT_PROGRAMS = 264
+
+
+def can_dropout_project(sources: tuple[torch.Tensor, ...], factors: tuple[torch.Tensor, ...]) -> bool:
+    """Whether :func:`dropout_project` takes ``[rows, cols]`` sources and one to three ``[r, cols]`` factors."""
+    x = sources[0]
+    if x.dim() != 2 or not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float16) or not 1 <= len(factors) <= 3:
+        return False
+    if x.numel() >= 2**32 or not x.numel():
+        return False
+    rank = factors[0].shape[0]
+    if rank < 16 or rank & (rank - 1) or rank > 128:
+        return False
+    return all(s.shape == x.shape and s.dtype == x.dtype and s.is_contiguous() for s in sources) and all(
+        f.shape == (rank, x.shape[1]) and f.dtype == x.dtype and f.is_contiguous() for f in factors
+    )
+
+
+def dropout_project(
+    sources: tuple[torch.Tensor, ...],
+    factors: tuple[torch.Tensor, ...],
+    seed: torch.Tensor,
+    salts: tuple[int, ...],
+    p: float,
+    source: int = SOURCE_PLAIN,
+) -> tuple[torch.Tensor, ...]:
+    """``dropout_j(x) @ factors[j].T`` for each factor (``[rows, r]`` in ``x``'s dtype, each sum rounded once), ``x``
+    given by ``sources`` as ``source`` says, the masks the seeded dropout draws over ``x``'s flat index."""
+    x = sources[0]
+    n_rows, n_cols = x.shape
+    rank, count = factors[0].shape[0], len(factors)
+    # Measured on an H200 at 1024-16384 rows: 128 x 64 tiles with 8 warps beat every other tile tried.
+    row_tiles = triton.cdiv(n_rows, 2 * _PROJECT_BLOCK)
+    col_tiles = triton.cdiv(n_cols, _PROJECT_BLOCK)
+    splits = max(1, min(col_tiles, triton.cdiv(_PROJECT_PROGRAMS, row_tiles)))
+    k_per_split = triton.cdiv(col_tiles, splits) * _PROJECT_BLOCK
+    splits = triton.cdiv(n_cols, k_per_split)
+    partial = torch.empty((count, splits, n_rows, rank), device=x.device, dtype=torch.float32)
+    padded = (*factors, *(factors[0],) * (3 - count))
+    padded_salts = (*salts, *(salts[0],) * (3 - count))
+    _dropout_project_kernel[(row_tiles, splits)](
+        x, sources[1] if len(sources) > 1 else x, *padded, partial, seed, *padded_salts, n_rows, n_cols, k_per_split,
+        splits, dropout_threshold(p), 1.0 / (1.0 - p), SOURCE=source, COUNT=count, DROP=p > 0.0, RANK=rank,
+        BLOCK_M=2 * _PROJECT_BLOCK, BLOCK_K=_PROJECT_BLOCK, num_warps=8, num_stages=3,
+    )
+    summed = partial[:, 0] if splits == 1 else partial.sum(dim=1)
+    return summed.to(x.dtype).unbind(0)
+
+
+def dropout_project_grad(
+    sources: tuple[torch.Tensor, ...],
+    grads: tuple[torch.Tensor, ...],
+    seed: torch.Tensor,
+    salts: tuple[int, ...],
+    p: float,
+    source: int = SOURCE_PLAIN,
+) -> tuple[torch.Tensor, ...]:
+    """``grads[j].T @ dropout_j(x)`` for each ``[rows, r]`` gradient of a rank-r projection: the adapters' down-factor
+    gradients (``[r, cols]`` in fp32), ``x`` and the masks as :func:`dropout_project` reads them."""
+    x = sources[0]
+    n_rows, n_cols = x.shape
+    rank, count = grads[0].shape[1], len(grads)
+    col_tiles = triton.cdiv(n_cols, _PROJECT_BLOCK)
+    row_tiles = triton.cdiv(n_rows, _PROJECT_BLOCK)
+    splits = max(1, min(row_tiles, triton.cdiv(_PROJECT_PROGRAMS, col_tiles)))
+    rows_per_split = triton.cdiv(row_tiles, splits) * _PROJECT_BLOCK
+    splits = triton.cdiv(n_rows, rows_per_split)
+    partial = torch.empty((count, splits, rank, n_cols), device=x.device, dtype=torch.float32)
+    padded = (*grads, *(grads[0],) * (3 - count))
+    padded_salts = (*salts, *(salts[0],) * (3 - count))
+    _dropout_project_grad_kernel[(col_tiles, splits)](
+        x, sources[1] if len(sources) > 1 else x, *padded, partial, seed, *padded_salts, n_rows, n_cols,
+        rows_per_split, splits, dropout_threshold(p), 1.0 / (1.0 - p), SOURCE=source, COUNT=count, DROP=p > 0.0,
+        RANK=rank, BLOCK_N=_PROJECT_BLOCK, BLOCK_K=_PROJECT_BLOCK, num_warps=4, num_stages=3,
+    )
+    summed = partial[:, 0] if splits == 1 else partial.sum(dim=1)
+    return summed.unbind(0)
+
+
 # ------------------------------------------------------------------------------------------- LoRA up-projection
 @triton.jit(do_not_specialize=["n_rows"])
 def _lora_add_kernel(

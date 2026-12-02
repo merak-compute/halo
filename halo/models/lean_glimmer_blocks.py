@@ -26,8 +26,14 @@ import torch.nn as nn
 
 from halo.env import lean_step_fa3_enabled
 from halo.kernels.glimmer_kernels import (
+    SOURCE_GATE,
+    SOURCE_PLAIN,
+    SOURCE_SWIGLU,
+    can_dropout_project,
     can_lora_add,
     can_qk_norm_rope,
+    dropout_project,
+    dropout_project_grad,
     lora_add_,
     gate_backward_,
     gate_dropout,
@@ -43,7 +49,7 @@ from halo.kernels.seeded_dropout import (
     salt_of,
     seeded_dropouts,
 )
-from halo.kernels.seeded_swiglu import can_fuse_lora_swiglu, lora_swiglu_dropout_, swiglu_backward_
+from halo.kernels.seeded_swiglu import can_fuse_lora_swiglu, lora_swiglu_dropout_, swiglu_backward_, swiglu_dropout
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +69,8 @@ class BlockRun:
         self.dropout = True
         # FlashAttention 3 for the blocks' attention where installed (``HALO_LEAN_STEP_FA3``).
         self.fa3 = lean_step_fa3_enabled()
+        # Host offload of MLP sets (:mod:`halo.models.lean_offload`), set by a plan that offloads.
+        self.offloader = None
         self.accumulate = False
         self.grads_in_place = True
         self.keep_attention = [False] * layers
@@ -234,6 +242,73 @@ def _add_low_rank_(acc: torch.Tensor, grads_projected, downs, adapteds, run: Blo
     return acc
 
 
+# Up to this many rows the forward takes the fused dropout + rank-r projection kernel. In isolation it beat a dropout
+# kernel and cuBLAS at 1024 rows (0.058 against 0.095 ms for q/k/v) and lost from 4096 on (0.216 against 0.143 ms), but
+# inside the step it gained nothing at 1024 (its split-K partial sums), so it is off. The gradient kernel wins at every
+# size measured (0.111 against 0.144 ms at 4096 rows, 0.378 against 0.497 at 16384) and is always taken.
+_FUSED_PROJECTION_MAX_ROWS = 0
+
+
+def _source_values(sources: tuple[torch.Tensor, ...], source: int, run: BlockRun) -> torch.Tensor:
+    """The tensor the adapters read, materialized (the fallback of the fused projections)."""
+    if source == SOURCE_PLAIN:
+        return sources[0]
+    if source == SOURCE_GATE:
+        return gate_dropout(sources[0], sources[1], run.seed, 0, 0.0)[0]
+    return torch.nn.functional.silu(sources[0]) * sources[1]
+
+
+def _uniform_rate(adapteds: tuple[_Adapted, ...], run: BlockRun) -> float | None:
+    rates = {_rate(adapted, run) for adapted in adapteds}
+    return rates.pop() if len(rates) == 1 else None
+
+
+def _projections(sources, adapteds, downs, run: BlockRun, source: int = SOURCE_PLAIN) -> tuple[torch.Tensor, ...]:
+    """Each adapter's rank-r projection ``A_j dropout_j(x)`` of the tensor ``sources`` give: one kernel for all the
+    adapters reading it, the dropped copies formed on its tiles; else the dropped copies and a GEMM each."""
+    rate = _uniform_rate(adapteds, run)
+    rows = sources[0].shape[0]
+    if rate is not None and rows <= _FUSED_PROJECTION_MAX_ROWS and can_dropout_project(sources, downs):
+        return dropout_project(sources, downs, run.seed, tuple(a.salt for a in adapteds), rate, source)
+    if source == SOURCE_SWIGLU and rate:
+        dropped = (swiglu_dropout(sources[0], sources[1], run.seed, adapteds[0].salt, rate, with_product=False)[1],)
+    elif source == SOURCE_GATE and rate:
+        dropped = (gate_dropout(sources[0], sources[1], run.seed, adapteds[0].salt, rate, with_out=False)[1],)
+    else:
+        dropped = _dropped(_source_values(sources, source, run), adapteds, run)
+    return tuple(torch.mm(d, down.t()) for d, down in zip(dropped, downs, strict=True))
+
+
+def _held_add(param: torch.Tensor, grad: torch.Tensor, run: BlockRun):
+    """``grad`` added into ``param.grad`` (``None`` returned) where the run accumulates and one is in place."""
+    held = param.grad if run.accumulate else None
+    if held is not None and held.shape == grad.shape:
+        held.add_(grad)
+        return None
+    return grad
+
+
+def _down_grads(sources, grads_projected, adapteds, downs, run: BlockRun, source: int = SOURCE_PLAIN) -> tuple:
+    """Each adapter's down-factor gradient ``grad_projected_j.T @ dropout_j(x)``, the dropped copies formed on the
+    tiles of one kernel for all the adapters reading ``x``; else materialized and a GEMM each."""
+    rate = _uniform_rate(adapteds, run)
+    if rate is not None and can_dropout_project(sources, downs):
+        grads = dropout_project_grad(sources, tuple(grads_projected), run.seed, tuple(a.salt for a in adapteds), rate,
+                                     source)
+        return tuple(_held_add(adapted.down.weight, grad, run) for adapted, grad in zip(adapteds, grads, strict=True))
+    dropped = _dropped(_source_values(sources, source, run), adapteds, run)
+    return tuple(
+        _weight_grad(adapted.down.weight, grad.t(), d, 1.0, run)
+        for adapted, grad, d in zip(adapteds, grads_projected, dropped, strict=True)
+    )
+
+
+def _up_grads(grad: torch.Tensor, projected: torch.Tensor, adapted: _Adapted, up, run: BlockRun):
+    """``(grad of the rank-r projection, grad of B)`` from the ``[rows, out]`` gradient of an adapted output."""
+    grad_projected = torch.addmm(projected, grad, up, beta=0, alpha=adapted.scaling)
+    return grad_projected, _weight_grad(adapted.up.weight, grad.t(), projected, adapted.scaling, run)
+
+
 class _AttentionKept:
     __slots__ = ("q_raw", "k_raw", "g", "q_leaf", "k_leaf", "v_leaf", "out", "o_out", "projected", "token_major")
 
@@ -267,11 +342,12 @@ def _attention_pass(state: _LayerState, run: BlockRun, hidden, cos, sin, kwargs:
     x = hidden.reshape(rows, width)
     q_down, q_up, k_down, k_up, v_down, v_up, o_down, o_up = factors
     normed = rms_norm(x, state.n1.weight, state.n1.eps)
-    q_in, k_in, v_in = _dropped(normed, (state.q, state.k, state.v), run)
-    q_raw, q_projected = _project(normed, q_in, state.q, q_down, q_up)
-    k_raw, k_projected = _project(normed, k_in, state.k, k_down, k_up)
-    v, v_projected = _project(normed, v_in, state.v, v_down, v_up)
-    del q_in, k_in, v_in
+    q_projected, k_projected, v_projected = _projections(
+        (normed,), (state.q, state.k, state.v), (q_down, k_down, v_down), run
+    )
+    q_raw = _lora_add_(torch.mm(normed, state.q.weight.t()), q_projected, q_up, state.q.scaling)
+    k_raw = _lora_add_(torch.mm(normed, state.k.weight.t()), k_projected, k_up, state.k.scaling)
+    v = _lora_add_(torch.mm(normed, state.v.weight.t()), v_projected, v_up, state.v.scaling)
     g = torch.mm(normed, state.gate_weight.t())
     del normed
     q, k = qk_norm_rope(
@@ -315,9 +391,16 @@ def _attention_pass(state: _LayerState, run: BlockRun, hidden, cos, sin, kwargs:
     if not attended.is_contiguous():
         attended = attended.contiguous()
     rate = _rate(state.o, run)
-    gated, o_dropped = gate_dropout(attended, g, run.seed, state.o.salt, rate)
-    o_out, o_projected = _project(gated, o_dropped if o_dropped is not None else gated, state.o, o_down, o_up)
-    del gated, o_dropped
+    if rows > _FUSED_PROJECTION_MAX_ROWS and rate > 0.0:
+        # The gated product and its dropped copy from one kernel, the projection on cuBLAS.
+        gated, o_dropped = gate_dropout(attended, g, run.seed, state.o.salt, rate)
+        o_projected = torch.mm(o_dropped, o_down.t())
+        del o_dropped
+    else:
+        gated = gate_dropout(attended, g, run.seed, state.o.salt, 0.0)[0]
+        (o_projected,) = _projections((gated,), (state.o,), (o_down,), run)
+    o_out = _lora_add_(torch.mm(gated, state.o.weight.t()), o_projected, o_up, state.o.scaling)
+    del gated
     result = None
     if with_output:
         result = rms_norm_residual(o_out, state.n2.weight, state.n2.eps, x).view(batch, length, width)
@@ -346,11 +429,9 @@ def _attention_backward(state: _LayerState, run: BlockRun, hidden, cos, sin, kep
     if not attended.is_contiguous():
         attended = attended.contiguous()
     rate = _rate(state.o, run)
-    gated, o_dropped = gate_dropout(attended, kept.g, run.seed, state.o.salt, rate, with_out=rate == 0.0)
-    o_dropped = o_dropped if o_dropped is not None else gated
-    del gated
-    grad_o_projected, grad_o_down, grad_o_up = _factor_grads(grad_o, o_dropped, o_projected, state.o, o_up, run)
-    del o_dropped
+    grad_o_projected, grad_o_up = _up_grads(grad_o, o_projected, state.o, o_up, run)
+    # Before the gate's backward overwrites ``g``: the dropped gated product is rebuilt from ``attended`` and ``g``.
+    (grad_o_down,) = _down_grads((attended, kept.g), (grad_o_projected,), (state.o,), (o_down,), run, SOURCE_GATE)
     grad_gated = torch.mm(grad_o, state.o.weight)
     del grad_o
     if rate > 0.0 and can_add_low_rank_dropouts(grad_gated, (grad_o_projected,), (o_down,)):
@@ -383,11 +464,13 @@ def _attention_backward(state: _LayerState, run: BlockRun, hidden, cos, sin, kep
 
     readers = (state.q, state.k, state.v)
     normed = rms_norm(x, state.n1.weight, state.n1.eps)
-    q_in, k_in, v_in = _dropped(normed, readers, run)
-    grad_q_projected, grad_q_down, grad_q_up = _factor_grads(grad_q, q_in, q_projected, state.q, q_up, run)
-    grad_k_projected, grad_k_down, grad_k_up = _factor_grads(grad_k, k_in, k_projected, state.k, k_up, run)
-    grad_v_projected, grad_v_down, grad_v_up = _factor_grads(grad_v, v_in, v_projected, state.v, v_up, run)
-    del q_in, k_in, v_in, normed
+    grad_q_projected, grad_q_up = _up_grads(grad_q, q_projected, state.q, q_up, run)
+    grad_k_projected, grad_k_up = _up_grads(grad_k, k_projected, state.k, k_up, run)
+    grad_v_projected, grad_v_up = _up_grads(grad_v, v_projected, state.v, v_up, run)
+    grad_q_down, grad_k_down, grad_v_down = _down_grads(
+        (normed,), (grad_q_projected, grad_k_projected, grad_v_projected), readers, (q_down, k_down, v_down), run
+    )
+    del normed
     grad_hidden = None
     if needs_input:
         grad_normed = torch.mm(grad_q, state.q.weight)
@@ -404,21 +487,26 @@ def _attention_backward(state: _LayerState, run: BlockRun, hidden, cos, sin, kep
     return grad_hidden, factor_grads
 
 
-def _mlp_pass(state: _LayerState, run: BlockRun, hidden, factors: tuple, with_output, complete_only: bool = False):
+def _mlp_pass(
+    state: _LayerState, run: BlockRun, hidden, factors: tuple, with_output, complete_only: bool = False,
+    out_buffers: tuple[torch.Tensor, torch.Tensor] | None = None,
+):
     """The MLP block's output ``hidden + n4(down(...))`` (``None`` without ``with_output``) and the set its backward
     reads. ``complete_only`` (a backward that holds the down projection's result) rebuilds the adapted gate and up
-    projections alone: no SiLU product, no down projection."""
+    projections alone: no SiLU product, no down projection. ``out_buffers`` receive the gate and up projections (an
+    offloading layer's ring slot)."""
     batch, length, width = hidden.shape
     rows = batch * length
     x = hidden.reshape(rows, width)
     gate_down, gate_up, up_down, up_up, down_down, down_up = factors
     normed = rms_norm(x, state.n3.weight, state.n3.eps)
-    gate_in, up_in = _dropped(normed, (state.gate, state.up), run)
-    gate_projected = torch.mm(gate_in, gate_down.t())
-    up_projected = torch.mm(up_in, up_down.t())
-    del gate_in, up_in
-    gate = torch.mm(normed, state.gate.weight.t())
-    up = torch.mm(normed, state.up.weight.t())
+    gate_projected, up_projected = _projections((normed,), (state.gate, state.up), (gate_down, up_down), run)
+    if out_buffers is not None:
+        gate = torch.mm(normed, state.gate.weight.t(), out=out_buffers[0])
+        up = torch.mm(normed, state.up.weight.t(), out=out_buffers[1])
+    else:
+        gate = torch.mm(normed, state.gate.weight.t())
+        up = torch.mm(normed, state.up.weight.t())
     del normed
     rate = _rate(state.down, run)
     if complete_only:
@@ -431,19 +519,25 @@ def _mlp_pass(state: _LayerState, run: BlockRun, hidden, factors: tuple, with_ou
             _lora_add_(gate, gate_projected, gate_up, state.gate.scaling)
             _lora_add_(up, up_projected, up_up, state.up.scaling)
         return None, _MlpKept(gate, up, None, (gate_projected, up_projected, None))
+    down_in = None
     if can_fuse_lora_swiglu(gate, up, (gate_projected, up_projected), (gate_up, up_up)):
+        # Past the fused projection's rows, the product's dropped copy comes from the SiLU-mul kernel itself.
+        dropped_rate = rate if rows > _FUSED_PROJECTION_MAX_ROWS else 0.0
         product, down_in = lora_swiglu_dropout_(
             gate, up, (gate_projected, up_projected), (gate_up, up_up), (state.gate.scaling, state.up.scaling),
-            run.seed, state.down.salt, rate, with_product=True,
+            run.seed, state.down.salt, dropped_rate, with_product=True,
         )
     else:
         _lora_add_(gate, gate_projected, gate_up, state.gate.scaling)
         _lora_add_(up, up_projected, up_up, state.up.scaling)
         product = torch.nn.functional.silu(gate) * up
-        down_in = _dropped(product, (state.down,), run)[0] if rate > 0.0 else None
-    m_out, down_projected = _project(product, down_in if down_in is not None else product, state.down, down_down,
-                                     down_up)
-    del product, down_in
+    if down_in is not None:
+        down_projected = torch.mm(down_in, down_down.t())
+        del down_in
+    else:
+        (down_projected,) = _projections((product,), (state.down,), (down_down,), run)
+    m_out = _lora_add_(torch.mm(product, state.down.weight.t()), down_projected, down_up, state.down.scaling)
+    del product
     result = None
     if with_output:
         result = rms_norm_residual(m_out, state.n4.weight, state.n4.eps, x).view(batch, length, width)
@@ -465,20 +559,14 @@ def _mlp_backward(state: _LayerState, run: BlockRun, hidden, kept: _MlpKept, gra
     grad_m = rms_norm_backward(grad, kept.m_out, state.n4.weight, state.n4.eps)
     kept.m_out = None
     rate = _rate(state.down, run)
-    # The dropped product the down adapter read, rebuilt from the kept gate and up.
-    product = (torch.nn.functional.silu(gate) * up) if rate == 0.0 else None
-    if rate > 0.0:
-        from halo.kernels.seeded_swiglu import swiglu_dropout  # noqa: PLC0415
-
-        down_in = swiglu_dropout(gate, up, run.seed, state.down.salt, rate, with_product=False)[1]
-    else:
-        down_in = product
+    # The dropped product the down adapter read is rebuilt on the fused kernels' tiles from the kept gate and up,
+    # before the SiLU-mul's backward overwrites them.
     if down_projected is None:
-        down_projected = torch.mm(down_in, down_down.t())
-    grad_down_projected, grad_down_down, grad_down_up = _factor_grads(
-        grad_m, down_in, down_projected, state.down, down_up, run
+        (down_projected,) = _projections((gate, up), (state.down,), (down_down,), run, SOURCE_SWIGLU)
+    grad_down_projected, grad_down_up = _up_grads(grad_m, down_projected, state.down, down_up, run)
+    (grad_down_down,) = _down_grads(
+        (gate, up), (grad_down_projected,), (state.down,), (down_down,), run, SOURCE_SWIGLU
     )
-    del down_in, product
     grad_product = torch.mm(grad_m, state.down.weight)
     del grad_m
     if can_add_low_rank_dropouts(grad_product, (grad_down_projected,), (down_down,)):
@@ -492,12 +580,12 @@ def _mlp_backward(state: _LayerState, run: BlockRun, hidden, kept: _MlpKept, gra
 
     readers = (state.gate, state.up)
     normed = rms_norm(x, state.n3.weight, state.n3.eps)
-    gate_in, up_in = _dropped(normed, readers, run)
-    grad_gate_projected, grad_gate_down, grad_gate_up = _factor_grads(
-        grad_gate, gate_in, gate_projected, state.gate, gate_up, run
+    grad_gate_projected, grad_gate_up = _up_grads(grad_gate, gate_projected, state.gate, gate_up, run)
+    grad_up_projected, grad_up_up = _up_grads(grad_up, up_projected, state.up, up_up, run)
+    grad_gate_down, grad_up_down = _down_grads(
+        (normed,), (grad_gate_projected, grad_up_projected), readers, (gate_down, up_down), run
     )
-    grad_up_projected, grad_up_down, grad_up_up = _factor_grads(grad_up, up_in, up_projected, state.up, up_up, run)
-    del gate_in, up_in, normed
+    del normed
     grad_hidden = None
     if needs_input:
         grad_normed = torch.mm(grad_gate, state.gate.weight)
@@ -578,16 +666,28 @@ class _LayerBlock(torch.autograd.Function):
         attention_factors = _as_dtype(factors[:8], state.dtype)
         mlp_factors = _as_dtype(factors[8:], state.dtype)
         middle, kept_attention = _attention_pass(state, run, hidden, cos, sin, kwargs, attention_factors, True)
-        out, kept_mlp = _mlp_pass(state, run, middle, mlp_factors, True)
-        del middle
         index = state.index
+        buffers = None
+        if run.offloader is not None and not run.keep_mlp[index]:
+            batch, length, _ = hidden.shape
+            buffers = run.offloader.buffers(
+                index, (batch * length, state.gate.weight.shape[0]), hidden.dtype, hidden.device
+            )
+        out, kept_mlp = _mlp_pass(state, run, middle, mlp_factors, True, out_buffers=buffers)
+        del middle
         if run.keep_attention[index]:
             ctx.kept_attention = kept_attention
         else:
             run.attention_bytes = kept_attention.nbytes()
             ctx.kept_attention = None
         ctx.m_out = kept_mlp.m_out
+        offloader = run.offloader
         if run.keep_mlp[index]:
+            ctx.kept_mlp = kept_mlp
+        elif offloader is not None and offloader.offloads(index):
+            # The gate and up projections go to the host; the rank-r projections stay.
+            offloader.save(index, kept_mlp.gate, kept_mlp.up)
+            kept_mlp.gate = kept_mlp.up = None
             ctx.kept_mlp = kept_mlp
         else:
             run.mlp_bytes = kept_mlp.nbytes(with_output=False)
@@ -605,6 +705,12 @@ class _LayerBlock(torch.autograd.Function):
         kept_attention, ctx.kept_attention = ctx.kept_attention, None
         kept_mlp, ctx.kept_mlp = ctx.kept_mlp, None
         m_out, ctx.m_out = ctx.m_out, None
+        offloader = run.offloader
+        if offloader is not None:
+            # The layer below's set comes back while this layer's backward runs.
+            offloader.prefetch(state.index - 1)
+            if kept_mlp is not None and kept_mlp.gate is None:
+                kept_mlp.gate, kept_mlp.up = offloader.fetch(state.index)
         if kept_attention is None:
             kept_attention = _attention_pass(state, run, hidden, cos, sin, kwargs, attention_factors, False)[1]
         batch, length, width = hidden.shape

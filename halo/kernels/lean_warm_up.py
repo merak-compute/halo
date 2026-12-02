@@ -23,6 +23,10 @@ _thread: list[threading.Thread] = []
 
 def _jobs(config, rank: int, p: float, device: torch.device) -> list:
     from halo.kernels.glimmer_kernels import (  # noqa: PLC0415
+        SOURCE_GATE,
+        SOURCE_SWIGLU,
+        dropout_project,
+        dropout_project_grad,
         gate_backward_,
         gate_dropout,
         lora_add_,
@@ -117,7 +121,28 @@ def _jobs(config, rank: int, p: float, device: torch.device) -> list:
         step.skip_next_step_if(zeros((), kind=torch.bool))
         step.step()
 
-    return [norms, dropouts, low_rank_adds, qk, gate, swiglu_forward, swiglu_back, head, optimizer]
+    def projections():
+        x = zeros(_ROWS, hidden)
+        dropout_project((x,), (zeros(rank, hidden),) * 3, seed, salts, p)
+        dropout_project((x,), (zeros(rank, hidden),) * 2, seed, salts[:2], p)
+        dropout_project((x,), (zeros(rank, hidden),), seed, salts[:1], p)
+
+    def projection_grads():
+        x = zeros(_ROWS, hidden)
+        dropout_project_grad((x,), (zeros(_ROWS, rank),) * 3, seed, salts, p)
+        dropout_project_grad((x,), (zeros(_ROWS, rank),) * 2, seed, salts[:2], p)
+
+    def gated_projections():
+        a = zeros(_ROWS, heads * head_dim)
+        dropout_project_grad((a, a.clone()), (zeros(_ROWS, rank),), seed, salts[:1], p, SOURCE_GATE)
+        wide_in = zeros(_ROWS, wide)
+        dropout_project_grad((wide_in, wide_in.clone()), (zeros(_ROWS, rank),), seed, salts[:1], p, SOURCE_SWIGLU)
+        dropout_project((wide_in, wide_in.clone()), (zeros(rank, wide),), seed, salts[:1], p, SOURCE_SWIGLU)
+
+    return [
+        norms, dropouts, low_rank_adds, qk, gate, swiglu_forward, swiglu_back, head, optimizer, projections,
+        projection_grads, gated_projections,
+    ]
 
 
 def _guarded(job) -> None:
