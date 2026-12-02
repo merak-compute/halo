@@ -36,6 +36,7 @@ from halo.env import (
     lean_step_enabled,
     lean_step_fused_head_enabled,
     lean_step_graphs_enabled,
+    lean_step_group_tokens,
     lean_step_lora_enabled,
     lean_step_strict,
 )
@@ -117,18 +118,27 @@ class _CapturedStep:
     grads: list[torch.Tensor | None]
 
 
-def _shifted_targets(labels: torch.Tensor) -> _Targets | None:
-    """Read on the host at the start of the step, when the device is idle, so no later op waits on a count. Position
-    ``t`` predicts ``labels[:, t + 1]``, as the model's own loss shifts them. ``None`` for a batch that trains nothing."""
+def _shifted_targets(labels: torch.Tensor, bounds: list[tuple[int, int]]) -> tuple[list[_Targets | None], int]:
+    """The trained positions of each row group ``[start, stop)`` of ``bounds``, flat within the group, and their count
+    over the batch. Read on the host at the start of the step, when the device is idle, so no later op waits on a
+    count. Position ``t`` predicts ``labels[:, t + 1]``, as the model's own loss shifts them. ``None`` for a group that
+    trains nothing."""
     host = labels.detach().to("cpu")
-    shifted = host[:, 1:]
-    trained = shifted != LABEL_IGNORE_INDEX
-    rows, columns = trained.nonzero(as_tuple=True)
-    count = rows.numel()
-    if count == 0:
-        return None
-    positions = rows * host.shape[1] + columns
-    return _Targets(positions.to(labels.device), shifted[trained].to(labels.device), count)
+    width = host.shape[1]
+    groups: list[_Targets | None] = []
+    total = 0
+    for start, stop in bounds:
+        shifted = host[start:stop, 1:]
+        trained = shifted != LABEL_IGNORE_INDEX
+        rows, columns = trained.nonzero(as_tuple=True)
+        count = rows.numel()
+        total += count
+        if count == 0:
+            groups.append(None)
+            continue
+        positions = rows * width + columns
+        groups.append(_Targets(positions.to(labels.device), shifted[trained].to(labels.device), count))
+    return groups, total
 
 
 def _eager_chunk(
@@ -421,6 +431,8 @@ class LeanSFTStep:
         self._captured: _CapturedStep | None = None
         self._captures = 0
         self._graphs_enabled = lean_step_graphs_enabled()
+        self._group_tokens = lean_step_group_tokens()
+        self._one_row_varlen: dict[int, dict] = {}
         self._budget_scale = 1.0
         self._out_of_memory_steps = 0
         self._disabled = False
@@ -429,7 +441,7 @@ class LeanSFTStep:
         self._capture_verdict = ""
         LeanSFTStep._live.add(self)
         if lean_step_lora_enabled():
-            adapted = enable_lean_lora_forward(model)
+            adapted = enable_lean_lora_forward(model, self._layers)
             if adapted and is_global_main_process():
                 logger.info(f"Lean SFT step: {adapted} LoRA layers accumulate their adapter in the base output's GEMM.")
         if lean_step_debug().startswith(("src:", "sig:")):
@@ -537,39 +549,84 @@ class LeanSFTStep:
         input_ids, labels = inputs["input_ids"], inputs["labels"]
         if not input_ids.is_cuda:
             return None
-        targets = _shifted_targets(labels)
-        if targets is None:
-            return None
         backbone_inputs = {name: value for name, value in inputs.items() if name in _BACKBONE_KEYS}
-        backbone_inputs["use_cache"] = False
+        bounds = self._row_groups(backbone_inputs)
+        groups, trained = _shifted_targets(labels, bounds)
+        if trained == 0:
+            return None
+        inv_denominator = self._inv_loss_denominator(trainer, num_items_in_batch, trained, input_ids.device)
+
+        # The rows of a batch share nothing but the loss denominator: each group's forward and backward adds its
+        # share of the summed loss and of every gradient, and a group that trains nothing adds none.
+        nll = entropy = correct = None
+        for (start, stop), targets in zip(bounds, groups, strict=True):
+            if targets is None:
+                continue
+            group_inputs = backbone_inputs if len(bounds) == 1 else self._group_inputs(input_ids, start, stop)
+            sums = self._group_step(trainer, group_inputs, targets, inv_denominator)
+            if nll is None:
+                nll, entropy, correct = sums.nll, sums.entropy, sums.correct
+            else:
+                nll, entropy, correct = nll + sums.nll, entropy + sums.entropy, correct + sums.correct
+
+        metrics = trainer._loss_metrics["train"]
+        metrics.fraction("mean_token_accuracy", correct, trained)
+        metrics.fraction("entropy", entropy, trained)
+        metrics.sum("attended_tokens", input_ids.numel())
+        return (nll * inv_denominator).to(torch.float32)
+
+    def _row_groups(self, backbone_inputs: dict) -> list[tuple[int, int]]:
+        """The ``[start, stop)`` row ranges the step runs one after the other: a batch of several rows past
+        ``HALO_LEAN_STEP_GROUP_TOKENS`` tokens is cut into groups of whole rows within it, so that each group keeps
+        its activations where the whole batch would recompute them. One range for any other batch."""
+        rows, length = backbone_inputs["input_ids"].shape
+        per_group = max(1, self._group_tokens // length)
+        if self._group_tokens <= 0 or rows <= per_group or set(backbone_inputs) != {"input_ids"}:
+            return [(0, rows)]
+        return [(start, min(start + per_group, rows)) for start in range(0, rows, per_group)]
+
+    def _group_inputs(self, input_ids: torch.Tensor, start: int, stop: int) -> dict:
+        """The decoder inputs of rows ``[start, stop)``. A group of one row carries the varlen set the collator hands
+        a one-row batch (``single_row_varlen_kwargs``), without which every attention layer would test the row for
+        packing on the host."""
+        ids = input_ids[start:stop]
+        if stop - start != 1:
+            return {"input_ids": ids}
+        length = ids.shape[1]
+        varlen = self._one_row_varlen.get(length)
+        if varlen is None:
+            cu_seq_lens = torch.tensor([0, length], dtype=torch.int32, device=ids.device)
+            varlen = {
+                "cu_seq_lens_q": cu_seq_lens,
+                "cu_seq_lens_k": cu_seq_lens,
+                "max_length_q": length,
+                "max_length_k": length,
+            }
+            self._one_row_varlen[length] = varlen
+        return {"input_ids": ids, **varlen}
+
+    def _group_step(self, trainer, backbone_inputs: dict, targets: _Targets, inv_denominator: torch.Tensor) -> _HeadSums:
+        """One row group's forward, head and backward under its shape's plan, its gradients added to those in place."""
+        backbone_inputs = {**backbone_inputs, "use_cache": False}
         key = _shape_key(backbone_inputs)
         if self._captured is not None and self._captured.key != key:
             self.release()
-        inv_denominator = self._inv_loss_denominator(trainer, num_items_in_batch, targets, input_ids.device)
-
         plan = self._plans.get(key)
         if plan is None:
-            sums = self._measured_step(trainer, key, backbone_inputs, targets, inv_denominator)
-        elif plan.graphs and self._graphs_enabled:
-            sums = self._graph_step(trainer, key, backbone_inputs, targets, inv_denominator)
-        else:
-            sums = self._eager_step(backbone_inputs, targets, inv_denominator, plan.free_layers)
-
-        metrics = trainer._loss_metrics["train"]
-        metrics.fraction("mean_token_accuracy", sums.correct, targets.count)
-        metrics.fraction("entropy", sums.entropy, targets.count)
-        metrics.sum("attended_tokens", input_ids.numel())
-        return (sums.nll * inv_denominator).to(torch.float32)
+            return self._measured_step(trainer, key, backbone_inputs, targets, inv_denominator)
+        if plan.graphs and self._graphs_enabled:
+            return self._graph_step(trainer, key, backbone_inputs, targets, inv_denominator)
+        return self._eager_step(backbone_inputs, targets, inv_denominator, plan.free_layers)
 
     @staticmethod
-    def _inv_loss_denominator(trainer, num_items_in_batch, targets: _Targets, device) -> torch.Tensor:
+    def _inv_loss_denominator(trainer, num_items_in_batch, trained: int, device) -> torch.Tensor:
         """One over what the stock step divides the summed cross-entropy by: the loop's ``num_items_in_batch`` where the
         model's loss takes it, else the trained positions (the mean) times the accumulation steps."""
         if trainer.model_accepts_loss_kwargs and num_items_in_batch is not None:
             denominator = torch.as_tensor(num_items_in_batch, device=device).reshape(()).to(torch.float32)
         else:
             steps = trainer.current_gradient_accumulation_steps
-            denominator = torch.tensor(float(targets.count * steps), device=device, dtype=torch.float32)
+            denominator = torch.tensor(float(trained * steps), device=device, dtype=torch.float32)
         return denominator.reciprocal()
 
     def _eager_step(

@@ -133,6 +133,12 @@ def lean_step_graphs_enabled() -> bool:
     return env_flag("HALO_LEAN_STEP_GRAPHS", True)
 
 
+def lean_step_group_tokens() -> int:
+    """The most tokens the lean step runs through the decoder at once when a batch holds several rows; a larger batch
+    is run as groups of whole rows, each keeping its activations. ``0`` runs every batch whole."""
+    return env_non_negative_int("HALO_LEAN_STEP_GROUP_TOKENS", 8192)
+
+
 def lean_step_fused_head_enabled() -> bool:
     """Whether the lean step's head runs the one-kernel row cross-entropy once it has matched the eager chain."""
     return env_flag("HALO_LEAN_STEP_FUSED_HEAD", True)

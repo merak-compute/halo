@@ -10,12 +10,16 @@ Any other call runs PEFT's own forward."""
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from peft.tuners.lora.layer import Linear as LoraLinear
 
 _OPT_IN_ATTR = "_halo_lean_lora_forward"
+# Set on the last adapted projection of a checkpointed block: its base GEMM runs last (see :func:`_lean_forward`).
+_BASE_LAST_ATTR = "_halo_lean_lora_base_last"
 _stock_forward = LoraLinear.forward
 
 
@@ -44,15 +48,24 @@ def _lean_forward(self: LoraLinear, x: torch.Tensor, *args, **kwargs) -> torch.T
     ):
         return _stock_forward(self, x)
     rows = x.reshape(-1, x.shape[-1])
+    if base.bias is None and getattr(self, _BASE_LAST_ATTR, False):
+        # The adapter's scaled product first and the base GEMM accumulated onto it, so that the base GEMM is the
+        # block's last op to save a tensor for the backward (its weight, saved before it runs): a checkpoint's
+        # recompute, which stops at the last saved tensor, then never runs it.
+        projected = F.linear(self.lora_dropout[adapter](rows), down.weight)
+        result = torch.mm(projected * self.scaling[adapter], up.weight.t())
+        result.addmm_(rows, weight.t())
+        return result.view(*x.shape[:-1], result.shape[-1])
     result = F.linear(rows, weight, base.bias)
     projected = F.linear(self.lora_dropout[adapter](rows), down.weight)
     result.addmm_(projected, up.weight.t(), alpha=self.scaling[adapter])
     return result.view(*x.shape[:-1], result.shape[-1])
 
 
-def enable_lean_lora_forward(model: nn.Module) -> int:
+def enable_lean_lora_forward(model: nn.Module, blocks: Iterable[nn.Module] = ()) -> int:
     """Opt every plain LoRA ``Linear`` of ``model`` in; returns how many. The class-level forward is installed on the
-    first call and stays PEFT's own for every layer not opted in."""
+    first call and stays PEFT's own for every layer not opted in. ``blocks`` are the modules a run checkpoints (its
+    decoder layers): the last adapted projection of each, in module order, takes its base GEMM last."""
     if LoraLinear.forward is not _lean_forward:
         LoraLinear.forward = _lean_forward
     enabled = 0
@@ -60,4 +73,8 @@ def enable_lean_lora_forward(model: nn.Module) -> int:
         if type(module) is LoraLinear:
             setattr(module, _OPT_IN_ATTR, True)
             enabled += 1
+    for block in blocks:
+        adapted = [module for module in block.modules() if type(module) is LoraLinear]
+        if adapted:
+            setattr(adapted[-1], _BASE_LAST_ATTR, True)
     return enabled
