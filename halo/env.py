@@ -123,6 +123,62 @@ def weight_sync_gather_ahead() -> int:
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
 
 
+def lean_step_enabled() -> bool:
+    """Whether a one-GPU SFT run takes the lean step (``halo/trainers/lean_sft_step.py``) where it applies."""
+    return env_flag("HALO_LEAN_STEP", True)
+
+
+def lean_step_graphs_enabled() -> bool:
+    """Whether the lean step replays CUDA graphs for the batch shapes that fit without checkpointing."""
+    return env_flag("HALO_LEAN_STEP_GRAPHS", True)
+
+
+def lean_step_group_tokens() -> int:
+    """The most tokens the lean step runs through the decoder at once when a batch holds several rows; a larger batch
+    is run as groups of whole rows, each keeping its activations. ``0`` runs every batch whole."""
+    return env_non_negative_int("HALO_LEAN_STEP_GROUP_TOKENS", 8192)
+
+
+def lean_step_blocks_enabled() -> bool:
+    """Whether the lean step runs a decoder layer it recognizes as two hand-written blocks
+    (``halo/models/lean_glimmer_blocks.py``), each keeping or recomputing its own activations."""
+    return env_flag("HALO_LEAN_STEP_BLOCKS", True)
+
+
+def lean_step_deferred_clip_enabled() -> bool:
+    """Whether a run on the lean step hands its gradient clip's coefficient to an optimizer that applies it inside its
+    own step (``defer_grad_scale``) instead of scaling every gradient in a pass of its own."""
+    return env_flag("HALO_LEAN_STEP_DEFERRED_CLIP", True)
+
+
+def lean_step_fused_head_enabled() -> bool:
+    """Whether the lean step's head runs the one-kernel row cross-entropy once it has matched the eager chain."""
+    return env_flag("HALO_LEAN_STEP_FUSED_HEAD", True)
+
+
+def lean_step_budget_fraction() -> float:
+    """The share of the device the lean step's block plan may fill (net of the memory outside the allocator), from
+    which it sizes how many layers keep their activation sets."""
+    return min(env_positive_float("HALO_LEAN_STEP_BUDGET_FRACTION", 0.95), 0.98)
+
+
+def lean_step_defer_log_enabled() -> bool:
+    """Whether a trainer on the lean step emits a training step's log from the next step, once its kernels are
+    queued, instead of between the two steps."""
+    return env_flag("HALO_LEAN_STEP_DEFER_LOG", True)
+
+
+def lean_step_warm_kernels_enabled() -> bool:
+    """Whether the lean step's Triton kernels compile on side threads while the weights load
+    (``halo/kernels/lean_warm_up.py``) instead of inside the first training step."""
+    return env_flag("HALO_LEAN_STEP_WARM_KERNELS", True)
+
+
+def lean_step_strict() -> bool:
+    """Raise where the lean step would otherwise fall back to the stock step (a refusal, a failed capture)."""
+    return env_flag("HALO_LEAN_STEP_STRICT", False)
+
+
 def watchdog_bounded_seconds() -> float:
     """Longest a rank may block in one rollout call, since every peer waits at the next collective."""
     return nccl_timeout().total_seconds() * WATCHDOG_WARN_FRACTION

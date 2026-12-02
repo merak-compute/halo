@@ -611,14 +611,19 @@ class DistributedTrainerMixin(
             total_output_tokens = getattr(self, "_cumulative_unmasked_output_tokens", None)
             if total_output_tokens is not None:
                 logs["num_unmasked_output_tokens_seen"] = total_output_tokens
+        self._emit_log(logs, start_time)
+
+    def _emit_log(self, logs: dict[str, float], start_time: float | None = None) -> None:
+        """The base trainers' ``log``, once the counts above are drained: TRL's metric means, the history entry and
+        every callback's ``on_log``. It reads no device value."""
         super().log(logs, start_time)
 
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Arm FSDP2's per-window toggles and complete its post-backward after the inherited step. COLLECTIVE once a
         step's last backward is done, which frees the DeepEP buffers its grows retired."""
-        self._accumulate_unmasked_output_tokens(self._extract_output_token_count(inputs))
-        self._accumulate_attention_flops(inputs)
         if self._pp_runner is not None:
+            self._accumulate_unmasked_output_tokens(self._extract_output_token_count(inputs))
+            self._accumulate_attention_flops(inputs)
             # The schedule drives forward and backward, so the inherited step must not also run them.
             loss = self._pp_training_step(inputs)
             free_retired_ep_buffers()
@@ -627,7 +632,13 @@ class DistributedTrainerMixin(
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
         try:
-            loss = super().training_step(model, inputs, num_items_in_batch)
+            loss = self._lean_training_step(model, inputs, num_items_in_batch)
+            # After a lean step's kernels are queued, as the batch's counts (device sums no one waits on) are then
+            # built while the device works; before the inherited step, as ever.
+            self._accumulate_unmasked_output_tokens(self._extract_output_token_count(inputs))
+            self._accumulate_attention_flops(inputs)
+            if loss is None:
+                loss = super().training_step(model, inputs, num_items_in_batch)
         except torch.OutOfMemoryError as e:
             # The peers die on launch failures in whatever kernel is on-stream (DeepEP combine, cuBLAS; Xid 43),
             # which read like a compute bug, so the rank that ran out of memory says so, whichever rank it is.
@@ -641,6 +652,11 @@ class DistributedTrainerMixin(
         if self.accelerator.sync_gradients:
             free_retired_ep_buffers()
         return loss
+
+    def _lean_training_step(self, model, inputs, num_items_in_batch) -> torch.Tensor | None:
+        """A trainer's own forward and backward of this micro-batch, returning what the inherited step returns (the
+        detached loss, gradients in place), or ``None`` to take the inherited step."""
+        return None
 
     def _warn_once_on_thin_memory_margin(self):
         """After the first optimizer step, where weights, grads, optimizer state and a backward's activations first
