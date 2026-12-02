@@ -133,6 +133,8 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
     # Resolved at the first training step, once ``train()`` has set the model up.
     _lean_step: LeanSFTStep | None = None
     _lean_step_resolved: bool = False
+    # A training step's ``(logs, start_time)`` held for the next lean step to emit (:meth:`_emit_log`).
+    _deferred_log: tuple | None = None
 
     def __init__(self, *args, **kwargs):
         _replace_chunked_nll_loss_type(get_ctor_config(args, kwargs, _CTOR_POSITIONS))
@@ -192,7 +194,10 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             self._lean_step = LeanSFTStep.build(self)
         if self._lean_step is None:
             return None
-        return self._lean_step.training_step(self, model, inputs, num_items_in_batch)
+        loss = self._lean_step.training_step(self, model, inputs, num_items_in_batch)
+        # The step's kernels are queued: the last step's log is emitted while the device runs them.
+        self._flush_deferred_log()
+        return loss
 
     def _add_trl_forward_inputs(self, inputs, prediction_loss_only: bool | None) -> None:
         """The forward inputs ``SFTTrainer.compute_loss`` adds: router logits where TRL weighs the aux loss and, under
@@ -254,8 +259,35 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
 
     def log(self, logs: dict[str, float], start_time: float | None = None):
         """Fold the deferred loss-metric sums into ``_metrics`` before the base trainer averages them."""
+        self._flush_deferred_log()
         self._drain_loss_metrics()
         super().log(logs, start_time)
+
+    def _emit_log(self, logs: dict[str, float], start_time: float | None = None) -> None:
+        """Under the lean step, a training step's log is emitted by the next step once its kernels are queued, when
+        the host would otherwise wait on the device, instead of between two steps, when the device waits on the host
+        (0.5 ms of a 48 ms step at 1,024 tokens). What it reads is drained by then and does not move in between: the
+        loss metrics, the token counts, the step and the epoch. A step that saves, evaluates or ends the run logs at
+        once, any other log emits a held one first, and a callback that stops training from ``on_log`` would do so a
+        step late, so ``HALO_LEAN_STEP_DEFER_LOG=0`` is there for one."""
+        control = self.control
+        if (
+            self._lean_step is not None
+            and self._lean_step.defers_log
+            and self.is_in_train
+            and "loss" in logs
+            and self.args.include_num_input_tokens_seen in ("all", "no")
+            and not (control.should_save or control.should_evaluate)
+            and not (control.should_training_stop or control.should_epoch_stop)
+        ):
+            self._deferred_log = (logs, start_time)
+            return
+        super()._emit_log(logs, start_time)
+
+    def _flush_deferred_log(self) -> None:
+        pending, self._deferred_log = self._deferred_log, None
+        if pending is not None:
+            super()._emit_log(*pending)
 
     def _drain_loss_metrics(self):
         """COLLECTIVE outside PP. A window with no loss forward anywhere emits nothing rather than a 0.0 accuracy. PP
@@ -263,6 +295,8 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         if self._pp_runner is not None or not self.RECORDS_LOSS_METRICS:
             return
         mode = "train" if self.model.training else "eval"
+        if self._lean_step is not None and mode == "train":
+            self._lean_step.record_metrics(self._loss_metrics[mode])
         world = self._loss_metrics[mode].flush()
         if not world:
             return

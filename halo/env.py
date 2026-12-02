@@ -123,12 +123,6 @@ def weight_sync_gather_ahead() -> int:
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
 
 
-def adamw_bf16_launch_cache_enabled() -> bool:
-    """Whether ``AdamWBF16`` repeats its last step's fused launches when a step finds the same tensors at the same
-    addresses, instead of rebuilding every launch's tables from its parameters."""
-    return env_flag("HALO_ADAMW_BF16_LAUNCH_CACHE", False)
-
-
 def lean_step_enabled() -> bool:
     """Whether a one-GPU SFT run takes the lean step (``halo/trainers/lean_sft_step.py``) where it applies."""
     return env_flag("HALO_LEAN_STEP", True)
@@ -176,6 +170,18 @@ def lean_step_fused_lora_swiglu_enabled() -> bool:
     return env_flag("HALO_LEAN_STEP_FUSED_LORA_SWIGLU", True)
 
 
+def lean_step_batched_lora_enabled() -> bool:
+    """Whether the lean step's blocks hold the adapter factors of the projections that read one tensor in one buffer
+    and run their rank-r GEMMs batched (one launch for the group) instead of one launch a projection."""
+    return env_flag("HALO_LEAN_STEP_BATCHED_LORA", True)
+
+
+def lean_step_fused_residual_enabled() -> bool:
+    """Whether the lean step's blocks add a block's last adapter term and its residual in one kernel
+    (:func:`halo.kernels.seeded_dropout.lora_residual_add_`, same bits) instead of an ``addmm_`` and an ``add_``."""
+    return env_flag("HALO_LEAN_STEP_FUSED_RESIDUAL", True)
+
+
 def lean_step_fused_norm_rope_enabled() -> bool:
     """Whether the lean step's attention blocks run the query/key norms and the rotary embedding as one kernel each way
     (:mod:`halo.kernels.qk_norm_rope`) instead of Liger's three."""
@@ -207,16 +213,21 @@ def lean_step_budget_fraction() -> float:
     return min(env_positive_float("HALO_LEAN_STEP_BUDGET_FRACTION", 0.95), 0.98)
 
 
+def lean_step_defer_log_enabled() -> bool:
+    """Whether a trainer on the lean step emits a training step's log (the history entry, the callbacks' ``on_log``)
+    from the next step, once its kernels are queued, instead of between the two steps."""
+    return env_flag("HALO_LEAN_STEP_DEFER_LOG", True)
+
+
+def lean_step_warm_kernels_enabled() -> bool:
+    """Whether the lean step's Triton kernels compile on side threads while the weights load
+    (``halo/kernels/lean_warm_up.py``) instead of inside the first training step."""
+    return env_flag("HALO_LEAN_STEP_WARM_KERNELS", True)
+
+
 def lean_step_strict() -> bool:
     """Raise where the lean step would otherwise fall back to the stock step (a refusal, a failed capture)."""
     return env_flag("HALO_LEAN_STEP_STRICT", False)
-
-
-def lean_step_debug() -> str:
-    """``plan`` or ``capture``: the lean step logs what it measured at that point and raises, to read off a failed
-    launch's log tail. ``src:<module>:<qualified name>[:<first line>[:<lines>]]`` logs that slice of an installed
-    object's source instead, ``sig:<module>:<qualified name>`` its signature."""
-    return (env_str("HALO_LEAN_STEP_DEBUG") or "").strip()
 
 
 def watchdog_bounded_seconds() -> float:

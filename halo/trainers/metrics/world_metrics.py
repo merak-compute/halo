@@ -224,6 +224,9 @@ def _all_reduce_columns(
     sums, maxes = rank_fold.columns(layout)
     if not (header or sums or maxes):
         return [], [], []
+    if rank_fold.device is None and not is_multi_rank_run():
+        # Host numbers on the only rank: there is nothing to reduce, and no device value to read back.
+        return list(header), [float(value) for value in sums], [float(value) for value in maxes]
     columns = _column(header + sums + maxes, rank_fold.device or collective_device(group))
     summed = len(header) + len(sums)
     if is_multi_rank_run():

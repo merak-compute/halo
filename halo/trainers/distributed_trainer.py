@@ -611,14 +611,19 @@ class DistributedTrainerMixin(
             total_output_tokens = getattr(self, "_cumulative_unmasked_output_tokens", None)
             if total_output_tokens is not None:
                 logs["num_unmasked_output_tokens_seen"] = total_output_tokens
+        self._emit_log(logs, start_time)
+
+    def _emit_log(self, logs: dict[str, float], start_time: float | None = None) -> None:
+        """The base trainers' ``log``, once the counts above are drained: TRL's metric means, the history entry and
+        every callback's ``on_log``. It reads no device value."""
         super().log(logs, start_time)
 
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Arm FSDP2's per-window toggles and complete its post-backward after the inherited step. COLLECTIVE once a
         step's last backward is done, which frees the DeepEP buffers its grows retired."""
-        self._accumulate_unmasked_output_tokens(self._extract_output_token_count(inputs))
-        self._accumulate_attention_flops(inputs)
         if self._pp_runner is not None:
+            self._accumulate_unmasked_output_tokens(self._extract_output_token_count(inputs))
+            self._accumulate_attention_flops(inputs)
             # The schedule drives forward and backward, so the inherited step must not also run them.
             loss = self._pp_training_step(inputs)
             free_retired_ep_buffers()
@@ -628,6 +633,10 @@ class DistributedTrainerMixin(
         self._set_window_end(self.accelerator.sync_gradients)
         try:
             loss = self._lean_training_step(model, inputs, num_items_in_batch)
+            # After a lean step's kernels are queued, as the batch's counts (device sums no one waits on) are then
+            # built while the device works; before the inherited step, as ever.
+            self._accumulate_unmasked_output_tokens(self._extract_output_token_count(inputs))
+            self._accumulate_attention_flops(inputs)
             if loss is None:
                 loss = super().training_step(model, inputs, num_items_in_batch)
         except torch.OutOfMemoryError as e:

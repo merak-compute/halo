@@ -231,11 +231,12 @@ _MOST_AT_ONCE = 3
 
 
 def seeded_dropouts(x: torch.Tensor, seed: torch.Tensor, salts: tuple[int, ...], p: float) -> tuple[torch.Tensor, ...]:
-    """``seeded_dropout(x, seed, salt, p)`` for each of ``salts`` (three at most), from one read of ``x``."""
+    """``seeded_dropout(x, seed, salt, p)`` for each of ``salts`` (three at most), from one read of ``x``. The outputs
+    are the slices of one ``[len(salts), *x.shape]`` buffer, so a batched GEMM takes them together."""
     count = _check(x, seed)
     if not 1 <= len(salts) <= _MOST_AT_ONCE:
         raise ValueError(f"seeded_dropouts draws one to {_MOST_AT_ONCE} masks at once, got {len(salts)} salts")
-    outs = tuple(torch.empty_like(x) for _ in salts)
+    outs = x.new_empty((len(salts), *x.shape)).unbind(0)
     if count:
         # A pointer and a salt the kernel does not reach at this COUNT repeat the first.
         pointers = (*outs, *(outs[0],) * (_MOST_AT_ONCE - len(outs)))
@@ -357,6 +358,83 @@ def low_rank_dropouts_add_(
         num_warps=_TILE_WARPS,
     )
     return acc
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _lora_residual_add_kernel(
+    out_ptr,
+    left_ptr,
+    right_ptr,
+    residual_ptr,
+    n_rows,
+    n_cols,
+    scaling,
+    RANK: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    ROW_AXIS: tl.constexpr,
+):
+    """``out = (out + scaling * left @ right.T) + residual`` on one tile, rounded where ``addmm_`` and the ``add_``
+    after it round: the scaled term, the first sum and the second, each to the output's dtype. ``right`` is the
+    adapter's ``[n_cols, RANK]`` up factor."""
+    rows = tl.program_id(ROW_AXIS).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+    cols = tl.program_id(1 - ROW_AXIS) * BLOCK_C + tl.arange(0, BLOCK_C)
+    row_mask = rows < n_rows
+    col_mask = cols < n_cols
+    mask = row_mask[:, None] & col_mask[None, :]
+    ranks = tl.arange(0, RANK)
+    offsets = rows[:, None] * n_cols + cols[None, :]
+    term = tl.dot(
+        tl.load(left_ptr + rows[:, None] * RANK + ranks[None, :], mask=row_mask[:, None], other=0.0),
+        tl.load(right_ptr + cols[None, :].to(tl.int64) * RANK + ranks[:, None], mask=col_mask[None, :], other=0.0),
+    )
+    dtype = out_ptr.dtype.element_ty
+    term = (scaling * term).to(dtype).to(tl.float32)
+    out = (tl.load(out_ptr + offsets, mask=mask, other=0.0).to(tl.float32) + term).to(dtype).to(tl.float32)
+    out += tl.load(residual_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    tl.store(out_ptr + offsets, out.to(dtype), mask=mask)
+
+
+def can_add_lora_residual(out: torch.Tensor, left: torch.Tensor, right: torch.Tensor, residual: torch.Tensor) -> bool:
+    """Whether :func:`lora_residual_add_` takes these operands: contiguous half-precision CUDA tensors, ``left``
+    ``[rows, r]`` and ``right`` ``[cols, r]`` of a power-of-two rank from 16, ``residual`` of ``out``'s shape."""
+    if out.dim() != 2 or not out.numel() or out.dtype not in (torch.bfloat16, torch.float16):
+        return False
+    rank = left.shape[-1]
+    tensors = (out, left, right, residual)
+    if any(not t.is_cuda or not t.is_contiguous() or t.dtype != out.dtype or t.device != out.device for t in tensors):
+        return False
+    return (
+        rank >= 16
+        and not rank & (rank - 1)
+        and left.shape == (out.shape[0], rank)
+        and right.shape == (out.shape[1], rank)
+        and residual.shape == out.shape
+    )
+
+
+def lora_residual_add_(
+    out: torch.Tensor, left: torch.Tensor, right: torch.Tensor, scaling: float, residual: torch.Tensor
+) -> torch.Tensor:
+    """``out.addmm_(left, right.t(), alpha=scaling).add_(residual)`` in one pass over ``out``, the same bits. The
+    operands must pass :func:`can_add_lora_residual`."""
+    n_rows, n_cols = out.shape
+    grid, row_axis = tile_grid(n_rows, n_cols, _TILE, _TILE)
+    _lora_residual_add_kernel[grid](
+        out,
+        left,
+        right,
+        residual,
+        n_rows,
+        n_cols,
+        float(scaling),
+        RANK=left.shape[-1],
+        BLOCK_M=_TILE,
+        BLOCK_C=_TILE,
+        ROW_AXIS=row_axis,
+        num_warps=_TILE_WARPS,
+    )
+    return out
 
 
 def seeded_dropout_add_(acc: torch.Tensor, t: torch.Tensor, seed: torch.Tensor, salt: int, p: float) -> torch.Tensor:

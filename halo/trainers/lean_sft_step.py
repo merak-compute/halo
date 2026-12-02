@@ -21,7 +21,6 @@ import gc
 import logging
 import math
 import time
-import traceback
 import weakref
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -34,7 +33,7 @@ from peft.tuners.tuners_utils import BaseTunerLayer
 from halo.env import (
     lean_step_blocks_enabled,
     lean_step_budget_fraction,
-    lean_step_debug,
+    lean_step_defer_log_enabled,
     lean_step_deferred_clip_enabled,
     lean_step_enabled,
     lean_step_fused_head_enabled,
@@ -44,6 +43,7 @@ from halo.env import (
     lean_step_lora_enabled,
     lean_step_strict,
 )
+from halo.kernels.lean_warm_up import join_lean_kernel_warm_up
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.row_cross_entropy import row_cross_entropy_
 from halo.model_loading.dtype import has_packed_quantized_params, is_kbit_quantized
@@ -146,12 +146,19 @@ def _global_grad_norm(grads: list[torch.Tensor]) -> torch.Tensor:
     return torch.linalg.vector_norm(torch.stack(torch._foreach_norm(grads, dtype=torch.float32)))
 
 
-def _shifted_targets(labels: torch.Tensor, bounds: list[tuple[int, int]]) -> tuple[list[_Targets | None], int]:
+def _to_device(host: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """``host`` on ``device`` through pinned memory, without waiting: a pageable copy waits for everything queued on
+    the device, which here may be a whole replayed forward."""
+    return host.pin_memory().to(device, non_blocking=True)
+
+
+def _shifted_targets(
+    host: torch.Tensor, device: torch.device, bounds: list[tuple[int, int]]
+) -> tuple[list[_Targets | None], int]:
     """The trained positions of each row group ``[start, stop)`` of ``bounds``, flat within the group, and their count
-    over the batch. Read on the host at the start of the step, when the device is idle, so no later op waits on a
-    count. Position ``t`` predicts ``labels[:, t + 1]``, as the model's own loss shifts them. ``None`` for a group that
-    trains nothing."""
-    host = labels.detach().to("cpu")
+    over the batch, from the labels' host copy (read at the start of the step, when the device is idle, so no later
+    op waits on a count). Position ``t`` predicts ``labels[:, t + 1]``, as the model's own loss shifts them. ``None``
+    for a group that trains nothing."""
     width = host.shape[1]
     groups: list[_Targets | None] = []
     total = 0
@@ -165,7 +172,7 @@ def _shifted_targets(labels: torch.Tensor, bounds: list[tuple[int, int]]) -> tup
             groups.append(None)
             continue
         positions = rows * width + columns
-        groups.append(_Targets(positions.to(labels.device), shifted[trained].to(labels.device), count))
+        groups.append(_Targets(_to_device(positions, device), _to_device(shifted[trained], device), count))
     return groups, total
 
 
@@ -215,8 +222,6 @@ def _fused_head_agrees(logits: torch.Tensor, tokens: torch.Tensor, inv_denominat
         if not verdict and lean_step_strict():
             raise RuntimeError(f"HALO_LEAN_STEP_STRICT: the fused head kernel was refused: {detail}.")
     _fused_head_verdict.append(verdict)
-    if lean_step_debug():
-        _DEBUG_REPORTS.append(f"head: fused={verdict} ({detail})")
     if is_global_main_process():
         logger.info(f"Lean SFT step head: {'fused row kernel' if verdict else 'eager chain'} ({detail}).")
     return verdict
@@ -331,46 +336,6 @@ class _RecomputeProbe:
         return output
 
 
-# Every report of this process, so the last launch's log tail carries the earlier shapes' too.
-_DEBUG_REPORTS: list[str] = []
-
-
-def _debug_fail(report: str) -> None:
-    """``HALO_LEAN_STEP_DEBUG``: log every report so far and raise, so a failed launch's log tail carries them."""
-    _DEBUG_REPORTS.append(report)
-    logger.warning("LEAN-DEBUG\n" + "\n".join(_DEBUG_REPORTS)[-2400:])
-    raise RuntimeError("LEAN-DEBUG: stopped on purpose (HALO_LEAN_STEP_DEBUG)")
-
-
-def _debug_source(query: str, trainer) -> None:
-    """``HALO_LEAN_STEP_DEBUG=src:<module>:<qualified name>[:<first line>[:<lines>]]`` (or ``sig:...``): log that slice
-    of an installed object's source, or its signature, with the model's attention backend, then raise."""
-    import importlib  # noqa: PLC0415 — debug only
-    import inspect  # noqa: PLC0415 — debug only
-
-    backend = getattr(getattr(base_transformers_model(trainer.model), "config", None), "_attn_implementation", None)
-    answers = [f"attn={backend}"]
-    for part_query in query.split(";"):
-        kind, module_name, qualified, *window = part_query.split(":")
-        try:
-            target = importlib.import_module(module_name)
-            for part in filter(None, qualified.split(".")):
-                target = getattr(target, part)
-            if kind == "sig":
-                text = f"{qualified}{inspect.signature(target)}"
-            else:
-                first = int(window[0]) if window else 0
-                count = int(window[1]) if len(window) > 1 else 40
-                lines = inspect.getsource(target).splitlines()
-                shown = "\n".join(line.rstrip()[:150] for line in lines[first : first + count])
-                text = f"{qualified} ({len(lines)} lines)\n{shown}"
-        except Exception as error:  # debug only: whatever the lookup raised is the answer
-            text = f"{qualified}: {type(error).__name__}: {error}"
-        answers.append(text)
-    logger.warning("LEAN-DEBUG\n" + "\n".join(answers)[:2300])
-    raise RuntimeError("LEAN-DEBUG: stopped on purpose (HALO_LEAN_STEP_DEBUG)")
-
-
 def _frozen_plain_head(model: nn.Module) -> torch.Tensor | None:
     """The output embedding's weight when the head is a frozen, bias-free ``nn.Linear`` that no adapter wraps and the
     model's forward applies to the last hidden state as it is; else ``None``."""
@@ -451,6 +416,7 @@ class LeanSFTStep:
     _live: weakref.WeakSet = weakref.WeakSet()
 
     def __init__(self, trainer, head_weight: torch.Tensor):
+        join_lean_kernel_warm_up()
         model = trainer.model
         self._backbone = hidden_state_backbone(model)
         self._head_weight = head_weight
@@ -465,8 +431,9 @@ class LeanSFTStep:
         self._out_of_memory_steps = 0
         self._disabled = False
         self._head_phase_peak = 0
-        self._plan_report = ""
-        self._capture_verdict = ""
+        # Per step since the last log: (the head's [correct, entropy] sums on the device, trained positions, tokens).
+        self._pending_sums: list[tuple[torch.Tensor, int, int]] = []
+        self.defers_log = lean_step_defer_log_enabled()
         LeanSFTStep._live.add(self)
         if lean_step_lora_enabled():
             adapted = enable_lean_lora_forward(model, self._layers)
@@ -493,8 +460,6 @@ class LeanSFTStep:
         self._step_grad_norm: torch.Tensor | None = None
         if lean_step_deferred_clip_enabled():
             self._install_deferred_clip(trainer)
-        if lean_step_debug().startswith(("src:", "sig:")):
-            _debug_source(lean_step_debug(), trainer)
 
     def _install_deferred_clip(self, trainer) -> None:
         """Replace the accelerator's gradient clip with one that hands the coefficient to the optimizer where the
@@ -576,10 +541,6 @@ class LeanSFTStep:
             if lean_step_strict():
                 raise
             message = str(error).splitlines()[0] if str(error) else "out of memory"
-        except Exception as error:
-            if lean_step_debug() and "LEAN-DEBUG" not in str(error):
-                _debug_fail(f"step raised: {traceback.format_exc()[-1200:]}")
-            raise
         # Past the except block, whose traceback would keep the step's tensors alive.
         self._recover_from_out_of_memory(trainer, message)
         return None
@@ -633,8 +594,16 @@ class LeanSFTStep:
             return None
         backbone_inputs = {name: value for name, value in inputs.items() if name in _BACKBONE_KEYS}
         bounds = self._row_groups(backbone_inputs)
-        groups, trained = _shifted_targets(labels, bounds)
+        # The one device read of the step, made while the device is idle. A captured shape's forward is then
+        # launched before the host builds the targets (a few tenths of a millisecond the device would wait through),
+        # and nothing after it waits on the device.
+        host_labels = labels.detach().to("cpu")
+        launched = len(bounds) == 1 and self._launch_captured_forward(backbone_inputs)
+        groups, trained = _shifted_targets(host_labels, labels.device, bounds)
         if trained == 0:
+            if launched and self._block_run is not None:
+                # The replay advanced the dropouts' seed for a pass the stock step now makes.
+                self._block_run.seed.sub_(1)
             return None
         inv_denominator = self._inv_loss_denominator(trainer, num_items_in_batch, trained, input_ids.device)
 
@@ -646,17 +615,29 @@ class LeanSFTStep:
                 continue
             group_inputs = backbone_inputs if len(bounds) == 1 else self._group_inputs(input_ids, start, stop)
             # A captured step writes its gradients where an eager one adds them, so only a batch run whole replays.
-            sums = self._group_step(trainer, group_inputs, targets, inv_denominator, graphs=len(bounds) == 1)
+            sums = self._group_step(
+                trainer, group_inputs, targets, inv_denominator, graphs=len(bounds) == 1, launched=launched
+            )
             if nll is None:
                 nll, entropy, correct = sums.nll, sums.entropy, sums.correct
             else:
                 nll, entropy, correct = nll + sums.nll, entropy + sums.entropy, correct + sums.correct
 
-        metrics = trainer._loss_metrics["train"]
-        metrics.fraction("mean_token_accuracy", correct, trained)
-        metrics.fraction("entropy", entropy, trained)
-        metrics.sum("attended_tokens", input_ids.numel())
+        self._pending_sums.append((torch.stack((correct.to(torch.float64), entropy)), trained, input_ids.numel()))
         return (nll * inv_denominator).to(torch.float32)
+
+    def record_metrics(self, metrics) -> None:
+        """Record the steps' accuracy and entropy sums in ``metrics`` (the trainer's ``WorldMetrics``) as host numbers,
+        read from the device in one copy. Called where the trainer drains its metrics, a log, when the device is idle:
+        recorded as device scalars, the drain would fold them through some thirty one-element kernels first."""
+        pending, self._pending_sums = self._pending_sums, []
+        if not pending:
+            return
+        values = torch.stack([sums for sums, _, _ in pending]).tolist()
+        for (correct, entropy), (_, trained, tokens) in zip(values, pending, strict=True):
+            metrics.fraction("mean_token_accuracy", correct, trained)
+            metrics.fraction("entropy", entropy, trained)
+            metrics.sum("attended_tokens", tokens)
 
     def _row_groups(self, backbone_inputs: dict) -> list[tuple[int, int]]:
         """The ``[start, stop)`` row ranges the step runs one after the other: a batch of several rows past
@@ -689,11 +670,21 @@ class LeanSFTStep:
         return {"input_ids": ids, **varlen}
 
     def _group_step(
-        self, trainer, backbone_inputs: dict, targets: _Targets, inv_denominator: torch.Tensor, *, graphs: bool
+        self,
+        trainer,
+        backbone_inputs: dict,
+        targets: _Targets,
+        inv_denominator: torch.Tensor,
+        *,
+        graphs: bool,
+        launched: bool = False,
     ) -> _HeadSums:
-        """One row group's forward, head and backward under its shape's plan, its gradients added to those in place."""
+        """One row group's forward, head and backward under its shape's plan, its gradients added to those in place.
+        ``launched``: the shape's captured forward is replaying this batch already."""
         backbone_inputs = {**backbone_inputs, "use_cache": False}
         key = _shape_key(backbone_inputs)
+        if launched:
+            return self._graph_step(trainer, key, backbone_inputs, targets, inv_denominator, launched=True)
         if self._captured is not None and self._captured.key != key:
             self.release()
         plan = self._plans.get(key)
@@ -703,6 +694,21 @@ class LeanSFTStep:
             self._unchecked_inputs = plan.graph_kept_inputs
             return self._graph_step(trainer, key, backbone_inputs, targets, inv_denominator)
         return self._eager_step(backbone_inputs, targets, inv_denominator, plan)
+
+    def _launch_captured_forward(self, backbone_inputs: dict) -> bool:
+        """Replay the captured forward on this batch where its shape is the captured one and nothing stands in the
+        way of a replayed step (as :meth:`_graph_step` checks); whether it did."""
+        captured = self._captured
+        if captured is None or not self._graphs_enabled:
+            return False
+        if captured.key != _shape_key({**backbone_inputs, "use_cache": False}):
+            return False
+        if any(param.grad is not None for param in captured.params):
+            return False
+        for name, static in captured.inputs.items():
+            static.copy_(backbone_inputs[name])
+        captured.forward.replay()
+        return True
 
     def _unchecked_plan(self) -> _Plan:
         """Every layer keeping its activations, without graphs: what a captured shape's passes run with, the adapter
@@ -744,10 +750,13 @@ class LeanSFTStep:
         """One over what the stock step divides the summed cross-entropy by: the loop's ``num_items_in_batch`` where the
         model's loss takes it, else the trained positions (the mean) times the accumulation steps."""
         if trainer.model_accepts_loss_kwargs and num_items_in_batch is not None:
-            denominator = torch.as_tensor(num_items_in_batch, device=device).reshape(()).to(torch.float32)
+            denominator = num_items_in_batch
+            if not (isinstance(denominator, torch.Tensor) and denominator.device == device):
+                denominator = _to_device(torch.as_tensor(denominator), device)
+            denominator = denominator.reshape(()).to(torch.float32)
         else:
             steps = trainer.current_gradient_accumulation_steps
-            denominator = torch.tensor(float(trained * steps), device=device, dtype=torch.float32)
+            denominator = _to_device(torch.tensor(float(trained * steps), dtype=torch.float32), device)
         return denominator.reciprocal()
 
     def _eager_step(
@@ -846,17 +855,6 @@ class LeanSFTStep:
             copies = 1 if self._draws_seeded_masks_only() else 2
             graph_inputs_room = graph_room + (2 - copies) * all_kept
             graph_kept_inputs = min(count, graph_inputs_room // (copies * inputs_bytes)) if graphs else 0
-        mib = 2**20
-        self._plan_report = (
-            f"plan: kept attention={kept_attention}/{count} mlp={kept_mlp}/{count} inputs={kept_inputs}"
-            f"/{graph_kept_inputs} graphs={graphs} peak={peak // mib} "
-            f"reserved={reserved // mib} total={total // mib} free={free // mib} non_torch={non_torch // mib} "
-            f"budget={budget // mib} base={base // mib} attention_set={attention_bytes // mib} "
-            f"mlp_set={mlp_bytes // mib} inputs_set={inputs_bytes // mib} (MiB)"
-        )
-        debug = lean_step_debug()
-        if debug == "plan" or (debug == "capture" and not (graphs and self._graphs_enabled)):
-            _debug_fail(self._plan_report)
         if is_global_main_process():
             gib = 2**30
             predicted = base + kept_bytes + kept_inputs * inputs_bytes
@@ -889,8 +887,6 @@ class LeanSFTStep:
         fraction of the device, net of the memory outside the allocator, scaled by the allocated-to-reserved ratio."""
         count = len(self._layers)
         if not probe.recompute:
-            if lean_step_debug():
-                _debug_fail(f"plan: no recompute measured over {count} layers")
             return _Plan(free_layers=0, graphs=False)
         peak, reserved = torch.cuda.max_memory_allocated(), torch.cuda.max_memory_reserved()
         free, total = torch.cuda.mem_get_info()
@@ -911,18 +907,6 @@ class LeanSFTStep:
         while free_layers > 0 and predicted(free_layers) > budget:
             free_layers -= 1
         graphs = free_layers == count and backward + 2 * count * extra + _GRAPH_HEADROOM_BYTES <= budget
-        mib = 2**20
-        self._plan_report = (
-            f"plan: free_layers={free_layers}/{count} graphs={graphs} peak={peak // mib} "
-            f"reserved={reserved // mib} total={total // mib} free={free // mib} non_torch={non_torch // mib} "
-            f"budget={budget // mib} head_phase={self._head_phase_peak // mib} pending={pending // mib} "
-            f"layer_input={probe.layer_input // mib} recomputes={len(probe.recompute)} "
-            f"recompute_min={min(probe.recompute) // mib} recompute_max={recompute_set // mib} "
-            f"allocated_now={torch.cuda.memory_allocated() // mib} (MiB)"
-        )
-        debug = lean_step_debug()
-        if debug == "plan" or (debug == "capture" and not (graphs and self._graphs_enabled)):
-            _debug_fail(self._plan_report)
         if is_global_main_process():
             gib = 2**30
             logger.info(
@@ -941,17 +925,24 @@ class LeanSFTStep:
         return 2 * sum(param.numel() * param.element_size() for param in self._trainable_params(trainer))
 
     def _graph_step(
-        self, trainer, key: tuple, backbone_inputs: dict, targets: _Targets, inv_denominator: torch.Tensor
+        self,
+        trainer,
+        key: tuple,
+        backbone_inputs: dict,
+        targets: _Targets,
+        inv_denominator: torch.Tensor,
+        launched: bool = False,
     ) -> _HeadSums:
         captured = self._captured
         if captured is None:
             return self._capture_step(trainer, key, backbone_inputs, targets, inv_denominator)
-        if any(param.grad is not None for param in captured.params):
-            # Gradients someone left in place would be overwritten, not added to.
-            return self._eager_step(backbone_inputs, targets, inv_denominator, self._unchecked_plan())
-        for name, static in captured.inputs.items():
-            static.copy_(backbone_inputs[name])
-        captured.forward.replay()
+        if not launched:
+            if any(param.grad is not None for param in captured.params):
+                # Gradients someone left in place would be overwritten, not added to.
+                return self._eager_step(backbone_inputs, targets, inv_denominator, self._unchecked_plan())
+            for name, static in captured.inputs.items():
+                static.copy_(backbone_inputs[name])
+            captured.forward.replay()
         width = captured.hidden.shape[-1]
         sums = masked_head_loss(
             captured.hidden.view(-1, width),
@@ -975,9 +966,6 @@ class LeanSFTStep:
         step runs eagerly."""
         params = self._trainable_params(trainer)
         if self._captures >= _MAX_CAPTURES or any(param.grad is not None for param in params):
-            if lean_step_debug():
-                held = sum(param.grad is not None for param in params)
-                _debug_fail(f"capture skipped: {self._captures} captures, {held}/{len(params)} gradients in place")
             return self._eager_step(backbone_inputs, targets, inv_denominator, self._unchecked_plan())
         self._captures += 1
         captured = sums = None
@@ -1002,17 +990,11 @@ class LeanSFTStep:
         except torch.OutOfMemoryError:
             raise
         except Exception as error:
-            if lean_step_debug():
-                _debug_fail(f"capture raised: {traceback.format_exc()[-1200:]}")
             if lean_step_strict():
                 raise
             failure = f"the capture raised {type(error).__name__}: {error}"
             captured = None
-        if failure is not None and lean_step_debug():
-            _debug_fail(f"capture refused: {failure}")
         if failure is None:
-            if lean_step_debug() == "capture":
-                _debug_fail(self._describe_capture(captured, targets, inv_denominator))
             self._captured = captured
             self._step_grad_norm = captured.grad_norm
             return sums
@@ -1075,34 +1057,6 @@ class LeanSFTStep:
         gc.collect()
         torch.cuda.empty_cache()
         return failure
-
-    def _describe_capture(self, captured: _CapturedStep, targets: _Targets, inv_denominator: torch.Tensor) -> str:
-        """The capture's verdict and the device time of its three parts, each the fastest of three synchronized runs."""
-        width = captured.hidden.shape[-1]
-        timings = []
-        for _ in range(3):
-            torch.cuda.synchronize()
-            start = time.perf_counter()
-            captured.forward.replay()
-            torch.cuda.synchronize()
-            forward_end = time.perf_counter()
-            masked_head_loss(
-                captured.hidden.view(-1, width),
-                self._head_weight,
-                targets,
-                inv_denominator,
-                captured.grad_hidden.view(-1, width),
-            )
-            torch.cuda.synchronize()
-            head_end = time.perf_counter()
-            captured.backward.replay()
-            torch.cuda.synchronize()
-            timings.append((forward_end - start, head_end - forward_end, time.perf_counter() - head_end))
-        forward, head, backward = (min(part) * 1e3 for part in zip(*timings, strict=True))
-        return (
-            f"capture: {self._capture_verdict}; replay forward {forward:.1f} ms, head {head:.1f} ms, "
-            f"backward {backward:.1f} ms; {self._plan_report}"
-        )
 
     def _unchecked_hidden(self, backbone_inputs: dict) -> torch.Tensor:
         """The decoder's last hidden state with no layer checkpointed."""
@@ -1210,7 +1164,6 @@ class LeanSFTStep:
         norm_ratio = math.sqrt(captured_sq / reference_sq)
         loss_deviation = abs(nll - reference_nll) / max(abs(reference_nll), 1e-12)
         verdict = f"gradient cosine {cosine:.6f}, norm ratio {norm_ratio:.5f}, loss deviation {loss_deviation:.2e}"
-        self._capture_verdict = verdict
         agrees = (
             cosine >= _MIN_GRADIENT_COSINE
             and 1 / _MAX_GRADIENT_NORM_RATIO <= norm_ratio <= _MAX_GRADIENT_NORM_RATIO
