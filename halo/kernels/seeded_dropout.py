@@ -127,6 +127,73 @@ def _seeded_dropout_add_many_kernel(
     tl.store(acc_ptr + offsets, (acc + total * scale).to(acc_ptr.dtype.element_ty), mask=mask)
 
 
+@triton.jit
+def _masked_low_rank_term(
+    left_ptr, right_ptr, seed_ptr, salt, rows, cols, row_mask, col_mask, n_cols, threshold, lanes,
+    RANK: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_C: tl.constexpr,
+):
+    """``(left @ right)[rows, cols]`` in fp32, zero where the dropout under ``salt`` drops the element."""
+    ranks = tl.arange(0, RANK)
+    left = tl.load(left_ptr + rows[:, None] * RANK + ranks[None, :], mask=row_mask[:, None], other=0.0)
+    right = tl.load(right_ptr + ranks[:, None].to(tl.int64) * n_cols + cols[None, :], mask=col_mask[None, :], other=0.0)
+    term = tl.dot(left, right)
+    seed = tl.load(seed_ptr) + salt
+    r0, r1, r2, r3 = tl.randint4x(seed, lanes)
+    bits = tl.reshape(tl.join(tl.join(r0, r1), tl.join(r2, r3)), (BLOCK_M, BLOCK_C)).to(tl.uint32, bitcast=True)
+    return tl.where(bits >= threshold.to(tl.uint32), term, 0.0)
+
+
+@triton.jit(do_not_specialize=["salt0", "salt1", "salt2", "n_rows", "threshold"])
+def _low_rank_dropout_add_kernel(
+    acc_ptr,
+    left0_ptr,
+    left1_ptr,
+    left2_ptr,
+    right0_ptr,
+    right1_ptr,
+    right2_ptr,
+    seed_ptr,
+    salt0,
+    salt1,
+    salt2,
+    n_rows,
+    n_cols,
+    threshold,
+    scale,
+    COUNT: tl.constexpr,
+    RANK: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    """``acc += sum_j (left_j @ right_j) * mask_j * scale`` on one ``[BLOCK_M, BLOCK_C]`` tile: the rank-``RANK``
+    products are formed in the kernel and never written."""
+    rows = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+    first_col = tl.program_id(1) * BLOCK_C
+    cols = first_col + tl.arange(0, BLOCK_C)
+    row_mask = rows < n_rows
+    col_mask = cols < n_cols
+    # The lane of four elements each element's draw comes from, by its flat index, as the elementwise kernels key it.
+    lanes = ((rows[:, None] * n_cols + first_col) // 4 + tl.arange(0, BLOCK_C // 4)[None, :]).to(tl.int32)
+    total = _masked_low_rank_term(
+        left0_ptr, right0_ptr, seed_ptr, salt0, rows, cols, row_mask, col_mask, n_cols, threshold, lanes,
+        RANK, BLOCK_M, BLOCK_C,
+    )
+    if COUNT > 1:
+        total += _masked_low_rank_term(
+            left1_ptr, right1_ptr, seed_ptr, salt1, rows, cols, row_mask, col_mask, n_cols, threshold, lanes,
+            RANK, BLOCK_M, BLOCK_C,
+        )
+    if COUNT > 2:
+        total += _masked_low_rank_term(
+            left2_ptr, right2_ptr, seed_ptr, salt2, rows, cols, row_mask, col_mask, n_cols, threshold, lanes,
+            RANK, BLOCK_M, BLOCK_C,
+        )
+    offsets = rows[:, None] * n_cols + cols[None, :]
+    mask = row_mask[:, None] & col_mask[None, :]
+    acc = tl.load(acc_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    tl.store(acc_ptr + offsets, (acc + total * scale).to(acc_ptr.dtype.element_ty), mask=mask)
+
+
 def dropout_threshold(p: float) -> int:
     """The 32-bit draw below which an element is dropped, for a drop probability ``p`` in ``[0, 1)``."""
     if not 0.0 <= p < 1.0:
@@ -213,6 +280,67 @@ def seeded_dropouts_add_(
             BLOCK=_BLOCK,
             num_warps=_NUM_WARPS,
         )
+    return acc
+
+
+_TILE = 64
+_TILE_WARPS = 4
+
+
+def can_add_low_rank_dropouts(acc: torch.Tensor, lefts: tuple[torch.Tensor, ...], rights: tuple[torch.Tensor, ...]) -> bool:
+    """Whether :func:`low_rank_dropouts_add_` takes these operands: one to three ``[rows, r] @ [r, cols]`` products
+    of one rank, a power of two from 16 up (the kernel's dot runs on tensor cores at those shapes), and a column
+    count the four-element Philox lanes divide."""
+    if not 1 <= len(lefts) <= _MOST_AT_ONCE or len(lefts) != len(rights) or acc.dim() != 2:
+        return False
+    n_rows, n_cols = acc.shape
+    rank = lefts[0].shape[-1]
+    if rank < 16 or rank & (rank - 1) or n_cols % 4 or acc.numel() >= _MAX_ELEMENTS or not acc.numel():
+        return False
+    tensors = (acc, *lefts, *rights)
+    if any(not t.is_cuda or not t.is_contiguous() or t.dtype != acc.dtype or t.device != acc.device for t in tensors):
+        return False
+    return all(
+        left.shape == (n_rows, rank) and right.shape == (rank, n_cols) for left, right in zip(lefts, rights, strict=True)
+    )
+
+
+def low_rank_dropouts_add_(
+    acc: torch.Tensor,
+    lefts: tuple[torch.Tensor, ...],
+    rights: tuple[torch.Tensor, ...],
+    seed: torch.Tensor,
+    salts: tuple[int, ...],
+    p: float,
+) -> torch.Tensor:
+    """``acc += sum_j (lefts[j] @ rights[j]) * mask_j / (1 - p)`` in place, ``mask_j`` the one
+    :func:`seeded_dropout` draws under ``salts[j]`` over a tensor of ``acc``'s shape: a LoRA adapter's input gradient
+    through its dropout, for up to three adapters reading one tensor, without writing the ``[rows, cols]`` products.
+    The operands must pass :func:`can_add_low_rank_dropouts`."""
+    if not can_add_low_rank_dropouts(acc, lefts, rights) or len(salts) != len(lefts):
+        raise ValueError("low_rank_dropouts_add_ got operands can_add_low_rank_dropouts refuses")
+    if seed.dtype != torch.int64 or seed.numel() != 1 or seed.device != acc.device:
+        raise ValueError("a seeded dropout reads its seed from a one-element int64 tensor on the input's device")
+    n_rows, n_cols = acc.shape
+    padded_lefts = (*lefts, *(lefts[0],) * (_MOST_AT_ONCE - len(lefts)))
+    padded_rights = (*rights, *(rights[0],) * (_MOST_AT_ONCE - len(rights)))
+    padded_salts = (*salts, *(salts[0],) * (_MOST_AT_ONCE - len(salts)))
+    _low_rank_dropout_add_kernel[(triton.cdiv(n_rows, _TILE), triton.cdiv(n_cols, _TILE))](
+        acc,
+        *padded_lefts,
+        *padded_rights,
+        seed,
+        *padded_salts,
+        n_rows,
+        n_cols,
+        dropout_threshold(p),
+        1.0 / (1.0 - p),
+        COUNT=len(lefts),
+        RANK=lefts[0].shape[-1],
+        BLOCK_M=_TILE,
+        BLOCK_C=_TILE,
+        num_warps=_TILE_WARPS,
+    )
     return acc
 
 

@@ -10,13 +10,16 @@ and how often a tensor is passed over:
 - A block that does not keep its set recomputes it in its backward, as a checkpoint would, but per block: a layer can
   keep its attention (the costly part to recompute on a long row) and recompute its MLP, and a recomputed MLP never
   runs its last projection.
-- The input gradient of a projection accumulates in the GEMMs (``addmm_``) and the adapter's share through the
-  dropout's backward and the sum in one kernel.
+- Where memory is left, a layer that keeps both sets also keeps what its adapters read (each projection's dropped
+  input), and its backward then rebuilds nothing.
+- The input gradient of a projection accumulates in the GEMMs (``addmm_``); the adapters' shares are formed, passed
+  through their dropouts' backward and summed in one kernel, for all the projections that read one tensor.
 
 The function is the layer's own: ``h + o(attention(q, k, v))`` then ``h + down(silu(gate) * up)``, each projection
-``W x + scaling * B A dropout(x)``. Values differ from the eager layer by rounding order, and the dropout masks by
-their generator. A layer is taken only when it is exactly this shape (:func:`install_lean_blocks`); any call a block
-does not cover runs the layer's own forward."""
+``W x + scaling * B A dropout(x)``. The forward's values are the eager layer's bit for bit with the dropouts off (each
+sum is rounded where PEFT rounds it); the dropout masks differ by their generator, and the backward by rounding
+order. A layer is taken only when it is exactly this shape (:func:`install_lean_blocks`); any call a block does not
+cover runs the layer's own forward."""
 
 from __future__ import annotations
 
@@ -28,8 +31,17 @@ from types import MethodType
 import torch
 import torch.nn as nn
 
+from halo.env import lean_step_low_rank_add_enabled
 from halo.kernels.rms_norm_backward import rms_norm_backward_
-from halo.kernels.seeded_dropout import salt_of, seeded_dropout, seeded_dropout_add_
+from halo.kernels.seeded_dropout import (
+    can_add_low_rank_dropouts,
+    low_rank_dropouts_add_,
+    salt_of,
+    seeded_dropout,
+    seeded_dropout_add_,
+    seeded_dropouts,
+    seeded_dropouts_add_,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -48,17 +60,29 @@ class BlockRun:
     def __init__(self, seed: torch.Tensor, layers: int):
         self.seed = seed
         self.dropout = True
+        self.low_rank_add = lean_step_low_rank_add_enabled()
         self.keep_attention = [False] * layers
         self.keep_mlp = [False] * layers
+        self.keep_inputs = [False] * layers
         self.attention_bytes = 0
         self.mlp_bytes = 0
+        # Of the adapter inputs each block builds (:class:`_AdapterInputs`), beside the sets above.
+        self.attention_inputs_bytes = 0
+        self.mlp_inputs_bytes = 0
+        # Whether a block that recomputes its set hands its backward the adapter inputs that recompute built. Off for
+        # a pass whose peak a plan is sized from: holding them through one block's backward moves the allocator's
+        # reserved bytes more than its peak (27.0 against 23.2 GiB at 32768 tokens), which a budget scaled by that
+        # ratio reads as fragmentation.
+        self.recompute_inputs = True
 
-    def keep(self, attention_layers: int, mlp_layers: int) -> None:
+    def keep(self, attention_layers: int, mlp_layers: int, input_layers: int = 0) -> None:
         """The last ``attention_layers`` layers keep their attention set and the last ``mlp_layers`` their MLP set:
-        the last, as the backward frees their sets before the first recompute needs room."""
+        the last, as the backward frees their sets before the first recompute needs room. The last ``input_layers``
+        of them keep with each set the adapter inputs its backward would otherwise rebuild."""
         count = len(self.keep_attention)
         self.keep_attention = [index >= count - attention_layers for index in range(count)]
         self.keep_mlp = [index >= count - mlp_layers for index in range(count)]
+        self.keep_inputs = [index >= count - input_layers for index in range(count)]
 
 
 class _Adapted:
@@ -103,10 +127,31 @@ class _LayerState:
 
 
 @dataclass
+class _AdapterInputs:
+    """What a block's adapters read, as they read it (each projection's ``dropout`` of its input, the input itself
+    where the dropout is off), and the scale of the norm ahead of the block's first projections. A backward handed
+    these rebuilds nothing: without them it reruns that norm, the SiLU product and every dropout."""
+
+    dropped: tuple[torch.Tensor, ...]
+    scale: tuple
+
+
+def _storage_bytes(tensors: tuple[torch.Tensor, ...], shared: tuple[torch.Tensor, ...] = ()) -> int:
+    """The bytes ``tensors`` hold, each storage counted once and none that a tensor of ``shared`` holds too."""
+    held = {tensor.untyped_storage()._cdata for tensor in shared}
+    sizes = {
+        tensor.untyped_storage()._cdata: tensor.numel() * tensor.element_size()
+        for tensor in tensors
+        if tensor.untyped_storage()._cdata not in held
+    }
+    return sum(sizes.values())
+
+
+@dataclass
 class _AttentionKept:
     """What an attention block's backward reads: the raw query and key projections and their norms' scales, the
     attention call's graph (its leaves and its output, which hold the kernel's saved tensors) and the rank-r
-    projections of the four adapters."""
+    projections of the four adapters; with ``inputs``, also what the four adapters read."""
 
     q_raw: torch.Tensor
     k_raw: torch.Tensor
@@ -117,6 +162,8 @@ class _AttentionKept:
     v_leaf: torch.Tensor
     out: torch.Tensor
     projected: tuple[torch.Tensor, ...]
+    inputs: _AdapterInputs | None = None
+    inputs_bytes: int = 0
 
     def nbytes(self) -> int:
         tensors = (self.q_raw, self.k_raw, self.q_leaf, self.k_leaf, self.v_leaf, self.out, *self.projected)
@@ -125,11 +172,14 @@ class _AttentionKept:
 
 @dataclass
 class _MlpKept:
-    """The gate and up projections and the rank-r projections of the three adapters."""
+    """The gate and up projections and the rank-r projections of the three adapters; with ``inputs``, also what the
+    three adapters read."""
 
     gate: torch.Tensor
     up: torch.Tensor
     projected: tuple[torch.Tensor, ...]
+    inputs: _AdapterInputs | None = None
+    inputs_bytes: int = 0
 
     def nbytes(self) -> int:
         tensors = (self.gate, self.up, *self.projected)
@@ -146,73 +196,103 @@ def _rms_forward(x: torch.Tensor, norm: nn.Module) -> tuple[torch.Tensor, tuple]
     return y, (rstd, block_size, num_warps, casting_mode)
 
 
-def _rms_backward_(grad: torch.Tensor, x: torch.Tensor, norm: nn.Module, scale: tuple) -> torch.Tensor:
-    """The gradient of ``norm``'s input, written over ``grad``: the norm's weight is frozen, so its gradient, which
-    Liger's backward reduces beside this one, is never formed."""
-    return rms_norm_backward_(grad, x, norm.weight, scale[0], norm.offset)
+def _rms_backward_(
+    grad: torch.Tensor, x: torch.Tensor, norm: nn.Module, scale: tuple, skip: torch.Tensor | None = None
+) -> torch.Tensor:
+    """The gradient of ``norm``'s input, written over ``grad``, plus ``skip`` (the gradient arriving around the
+    norm's branch): the norm's weight is frozen, so its gradient, which Liger's backward reduces beside this one, is
+    never formed."""
+    return rms_norm_backward_(grad, x, norm.weight, scale[0], norm.offset, skip)
 
 
-def _project(x: torch.Tensor, adapted: _Adapted, down: torch.Tensor, up: torch.Tensor, run: BlockRun):
-    """``W x + scaling * B A dropout(x)`` of ``[rows, in]`` rows and the rank-r projection ``A dropout(x)``.
+def _project(x: torch.Tensor, dropped: torch.Tensor, adapted: _Adapted, down: torch.Tensor, up: torch.Tensor):
+    """``W x + scaling * B A dropped`` of ``[rows, in]`` rows, ``dropped`` the adapter's ``dropout(x)``
+    (:func:`_dropped`), and the rank-r projection ``A dropped``.
 
     The base product is rounded to the activations' dtype before the adapter's product is added, as PEFT's forward
     rounds it: an adapter term under half a unit in the last place of the base output is then lost, as it is there.
     Accumulating the base product onto the adapter's instead keeps such terms on average, which is the more exact sum
     and measurably another training run: the loss of the first steps after initialization falls 2% faster
     (measured at 1024, 16384 and 65536 tokens)."""
-    p = adapted.p if run.dropout else 0.0
-    dropped = seeded_dropout(x, run.seed, adapted.salt, p) if p > 0.0 else x
     projected = torch.mm(dropped, down.t())
-    del dropped
     out = torch.mm(x, adapted.weight.t())
     out.addmm_(projected, up.t(), alpha=adapted.scaling)
     return out, projected
 
 
-def _project_backward(
-    grad: torch.Tensor,
-    x: torch.Tensor,
-    projected: torch.Tensor,
-    adapted: _Adapted,
-    down: torch.Tensor,
-    up: torch.Tensor,
-    run: BlockRun,
-    grad_x: torch.Tensor | None,
-    needs_input: bool = True,
-):
-    """``(grad of A, grad of B, grad of x)`` of :func:`_project` from the ``[rows, out]`` gradient of its output. The
-    input's gradient is added to ``grad_x`` where one is given (the projections that read one tensor share it)."""
-    p = adapted.p if run.dropout else 0.0
-    # The scale rides the GEMMs (``beta=0`` ignores the first operand, which only gives the shape).
+def _dropped(x: torch.Tensor, adapteds: tuple[_Adapted, ...], run: BlockRun) -> tuple[torch.Tensor, ...]:
+    """``dropout(x)`` as each of the projections ``adapteds`` reads it, ``x`` itself where a dropout is off: one kernel
+    for all of them where they drop at one rate, each under its own mask."""
+    rates = [adapted.p if run.dropout else 0.0 for adapted in adapteds]
+    if not any(rates):
+        return (x,) * len(adapteds)
+    if len(set(rates)) == 1:
+        return seeded_dropouts(x, run.seed, tuple(adapted.salt for adapted in adapteds), rates[0])
+    return tuple(
+        seeded_dropout(x, run.seed, adapted.salt, rate) if rate > 0.0 else x
+        for adapted, rate in zip(adapteds, rates, strict=True)
+    )
+
+
+def _factor_grads(grad: torch.Tensor, dropped: torch.Tensor, projected: torch.Tensor, adapted: _Adapted, up):
+    """``(grad of the rank-r projection, grad of A, grad of B)`` of :func:`_project` from the ``[rows, out]`` gradient
+    of its output. The scale rides the GEMMs (``beta=0`` ignores the first operand, which only gives the shape)."""
     grad_projected = torch.addmm(projected, grad, up, beta=0, alpha=adapted.scaling)
     grad_up = torch.addmm(up, grad.t(), projected, beta=0, alpha=adapted.scaling)
-    dropped = seeded_dropout(x, run.seed, adapted.salt, p) if p > 0.0 else x
     grad_down = torch.mm(grad_projected.t(), dropped)
-    del dropped
-    if needs_input:
-        if grad_x is None:
-            grad_x = torch.mm(grad, adapted.weight)
-        else:
-            grad_x.addmm_(grad, adapted.weight)
-        if p > 0.0:
-            seeded_dropout_add_(grad_x, torch.mm(grad_projected, down), run.seed, adapted.salt, p)
+    return grad_projected, grad_down, grad_up
+
+
+def _input_grad(
+    grads: tuple[torch.Tensor, ...],
+    grads_projected: tuple[torch.Tensor, ...],
+    adapteds: tuple[_Adapted, ...],
+    downs: tuple[torch.Tensor, ...],
+    run: BlockRun,
+) -> torch.Tensor:
+    """The gradient of the tensor the projections ``adapteds`` read, from the gradients of their outputs and of their
+    rank-r projections: the base terms accumulate in the GEMMs, the adapters' pass their dropouts' backward and join
+    the sum in one kernel where they drop at one rate."""
+    grad_x = torch.mm(grads[0], adapteds[0].weight)
+    for grad, adapted in zip(grads[1:], adapteds[1:], strict=True):
+        grad_x.addmm_(grad, adapted.weight)
+    rates = [adapted.p if run.dropout else 0.0 for adapted in adapteds]
+    if any(rates) and len(set(rates)) == 1:
+        salts = tuple(adapted.salt for adapted in adapteds)
+        if run.low_rank_add and can_add_low_rank_dropouts(grad_x, grads_projected, downs):
+            # The rank-r products formed inside the kernel that masks and adds them: never written, never reread.
+            low_rank_dropouts_add_(grad_x, grads_projected, downs, run.seed, salts, rates[0])
+            return grad_x
+        terms = tuple(torch.mm(grad_projected, down) for grad_projected, down in zip(grads_projected, downs, strict=True))
+        seeded_dropouts_add_(grad_x, terms, run.seed, salts, rates[0])
+        return grad_x
+    for grad_projected, down, adapted, rate in zip(grads_projected, downs, adapteds, rates, strict=True):
+        if rate > 0.0:
+            seeded_dropout_add_(grad_x, torch.mm(grad_projected, down), run.seed, adapted.salt, rate)
         else:
             grad_x.addmm_(grad_projected, down)
-    return grad_down, grad_up, grad_x
+    return grad_x
 
 
-def _attention_pass(state: _LayerState, run: BlockRun, hidden, cos, sin, kwargs: dict, factors: tuple):
-    """The attention block's output ``hidden + o(attention(...))`` and the set its backward reads."""
+def _attention_pass(
+    state: _LayerState, run: BlockRun, hidden, cos, sin, kwargs: dict, factors: tuple, with_inputs: bool
+):
+    """The attention block's output ``hidden + o(attention(...))`` and the set its backward reads, with what its
+    adapters read where ``with_inputs``."""
     from liger_kernel.ops.rope import rope_forward  # noqa: PLC0415 — optional dependency
 
     batch, length, width = hidden.shape
     head_dim = state.head_dim
     x = hidden.reshape(batch * length, width)
     q_down, q_up, k_down, k_up, v_down, v_up, o_down, o_up = factors
-    normed, _ = _rms_forward(x, state.norm1)
-    q_raw, q_projected = _project(normed, state.q, q_down, q_up, run)
-    k_raw, k_projected = _project(normed, state.k, k_down, k_up, run)
-    v, v_projected = _project(normed, state.v, v_down, v_up, run)
+    normed, scale = _rms_forward(x, state.norm1)
+    qkv_dropped = _dropped(normed, (state.q, state.k, state.v), run)
+    q_raw, q_projected = _project(normed, qkv_dropped[0], state.q, q_down, q_up)
+    k_raw, k_projected = _project(normed, qkv_dropped[1], state.k, k_down, k_up)
+    v, v_projected = _project(normed, qkv_dropped[2], state.v, v_down, v_up)
+    inputs_bytes = _storage_bytes(qkv_dropped)
+    if not with_inputs:
+        qkv_dropped = None
     del normed
     q, q_scale = _rms_forward(q_raw.view(-1, head_dim), state.q_norm)
     k, k_scale = _rms_forward(k_raw.view(-1, head_dim), state.k_norm)
@@ -236,10 +316,22 @@ def _attention_pass(state: _LayerState, run: BlockRun, hidden, cos, sin, kwargs:
             **kwargs,
         )[0]
     attended = out.detach().reshape(batch * length, -1)
-    result, o_projected = _project(attended, state.o, o_down, o_up, run)
+    o_dropped = _dropped(attended, (state.o,), run)[0]
+    result, o_projected = _project(attended, o_dropped, state.o, o_down, o_up)
     result.add_(x)
+    inputs_bytes += _storage_bytes((o_dropped,), shared=(out,))
     kept = _AttentionKept(
-        q_raw, k_raw, q_scale, k_scale, q_leaf, k_leaf, v_leaf, out, (q_projected, k_projected, v_projected, o_projected)
+        q_raw,
+        k_raw,
+        q_scale,
+        k_scale,
+        q_leaf,
+        k_leaf,
+        v_leaf,
+        out,
+        (q_projected, k_projected, v_projected, o_projected),
+        _AdapterInputs((*qkv_dropped, o_dropped), scale) if with_inputs else None,
+        inputs_bytes,
     )
     return result.view(batch, length, width), kept
 
@@ -256,11 +348,13 @@ def _attention_backward(
     q_down, q_up, k_down, k_up, v_down, v_up, o_down, o_up = factors
     q_projected, k_projected, v_projected, o_projected = kept.projected
 
+    inputs, kept.inputs = kept.inputs, None
     attended = kept.out.detach().reshape(rows, -1)
-    grad_o_down, grad_o_up, grad_attended = _project_backward(
-        grad, attended, o_projected, state.o, o_down, o_up, run, None
-    )
-    del attended
+    o_dropped = inputs.dropped[3] if inputs is not None else _dropped(attended, (state.o,), run)[0]
+    grad_o_projected, grad_o_down, grad_o_up = _factor_grads(grad, o_dropped, o_projected, state.o, o_up)
+    del attended, o_dropped
+    grad_attended = _input_grad((grad,), (grad_o_projected,), (state.o,), (o_down,), run)
+    del grad_o_projected
     grad_q, grad_k, grad_v = torch.autograd.grad(
         kept.out, (kept.q_leaf, kept.k_leaf, kept.v_leaf), grad_attended.view(kept.out.shape)
     )
@@ -276,44 +370,63 @@ def _attention_backward(
     grad_v = grad_v.transpose(1, 2).reshape(rows, -1)
     kept.q_raw = kept.k_raw = None
 
-    normed, scale = _rms_forward(x, state.norm1)
-    grad_q_down, grad_q_up, grad_normed = _project_backward(
-        grad_q, normed, q_projected, state.q, q_down, q_up, run, None, needs_input
-    )
-    del grad_q
-    grad_k_down, grad_k_up, grad_normed = _project_backward(
-        grad_k, normed, k_projected, state.k, k_down, k_up, run, grad_normed, needs_input
-    )
-    del grad_k
-    grad_v_down, grad_v_up, grad_normed = _project_backward(
-        grad_v, normed, v_projected, state.v, v_down, v_up, run, grad_normed, needs_input
-    )
-    del grad_v, normed
+    readers = (state.q, state.k, state.v)
+    if inputs is not None:
+        (q_dropped, k_dropped, v_dropped), scale = inputs.dropped[:3], inputs.scale
+        inputs = None
+    else:
+        normed, scale = _rms_forward(x, state.norm1)
+        q_dropped, k_dropped, v_dropped = _dropped(normed, readers, run)
+        del normed
+    grad_q_projected, grad_q_down, grad_q_up = _factor_grads(grad_q, q_dropped, q_projected, state.q, q_up)
+    grad_k_projected, grad_k_down, grad_k_up = _factor_grads(grad_k, k_dropped, k_projected, state.k, k_up)
+    grad_v_projected, grad_v_down, grad_v_up = _factor_grads(grad_v, v_dropped, v_projected, state.v, v_up)
+    del q_dropped, k_dropped, v_dropped
     grad_hidden = None
     if needs_input:
-        grad_hidden = _rms_backward_(grad_normed, x, state.norm1, scale)
-        grad_hidden.add_(grad)
-        grad_hidden = grad_hidden.view(batch, length, width)
+        grad_normed = _input_grad(
+            (grad_q, grad_k, grad_v),
+            (grad_q_projected, grad_k_projected, grad_v_projected),
+            readers,
+            (q_down, k_down, v_down),
+            run,
+        )
+        del grad_q, grad_k, grad_v
+        grad_hidden = _rms_backward_(grad_normed, x, state.norm1, scale, grad).view(batch, length, width)
     factor_grads = (grad_q_down, grad_q_up, grad_k_down, grad_k_up, grad_v_down, grad_v_up, grad_o_down, grad_o_up)
     return grad_hidden, factor_grads
 
 
-def _mlp_pass(state: _LayerState, run: BlockRun, hidden, factors: tuple):
-    """The MLP block's output ``hidden + down(silu(gate) * up)`` and the set its backward reads."""
+def _mlp_pass(state: _LayerState, run: BlockRun, hidden, factors: tuple, with_inputs: bool):
+    """The MLP block's output ``hidden + down(silu(gate) * up)`` and the set its backward reads, with what its
+    adapters read where ``with_inputs``."""
     from liger_kernel.ops.swiglu import swiglu_forward  # noqa: PLC0415 — optional dependency
 
     batch, length, width = hidden.shape
     x = hidden.reshape(batch * length, width)
     gate_down, gate_up, up_down, up_up, down_down, down_up = factors
-    normed, _ = _rms_forward(x, state.norm2)
-    gate, gate_projected = _project(normed, state.gate, gate_down, gate_up, run)
-    up, up_projected = _project(normed, state.up, up_down, up_up, run)
+    normed, scale = _rms_forward(x, state.norm2)
+    gate_up_dropped = _dropped(normed, (state.gate, state.up), run)
+    gate, gate_projected = _project(normed, gate_up_dropped[0], state.gate, gate_down, gate_up)
+    up, up_projected = _project(normed, gate_up_dropped[1], state.up, up_down, up_up)
+    inputs_bytes = _storage_bytes(gate_up_dropped)
+    if not with_inputs:
+        gate_up_dropped = None
     del normed
     activated = swiglu_forward(gate, up)[2]
-    result, down_projected = _project(activated, state.down, down_down, down_up, run)
+    down_dropped = _dropped(activated, (state.down,), run)[0]
+    result, down_projected = _project(activated, down_dropped, state.down, down_down, down_up)
     del activated
     result.add_(x)
-    return result.view(batch, length, width), _MlpKept(gate, up, (gate_projected, up_projected, down_projected))
+    inputs_bytes += _storage_bytes((down_dropped,))
+    kept = _MlpKept(
+        gate,
+        up,
+        (gate_projected, up_projected, down_projected),
+        _AdapterInputs((*gate_up_dropped, down_dropped), scale) if with_inputs else None,
+        inputs_bytes,
+    )
+    return result.view(batch, length, width), kept
 
 
 def _mlp_backward(state: _LayerState, run: BlockRun, hidden, kept: _MlpKept, grad_out, factors: tuple, needs_input: bool):
@@ -328,28 +441,42 @@ def _mlp_backward(state: _LayerState, run: BlockRun, hidden, kept: _MlpKept, gra
     gate, up = kept.gate, kept.up
     kept.gate = kept.up = None
 
-    activated = swiglu_forward(gate, up)[2]
-    grad_down_down, grad_down_up, grad_activated = _project_backward(
-        grad, activated, down_projected, state.down, down_down, down_up, run, None
+    inputs, kept.inputs = kept.inputs, None
+    if inputs is not None:
+        down_dropped = inputs.dropped[2]
+    else:
+        activated = swiglu_forward(gate, up)[2]
+        down_dropped = _dropped(activated, (state.down,), run)[0]
+        del activated
+    grad_down_projected, grad_down_down, grad_down_up = _factor_grads(
+        grad, down_dropped, down_projected, state.down, down_up
     )
-    del activated
+    del down_dropped
+    grad_activated = _input_grad((grad,), (grad_down_projected,), (state.down,), (down_down,), run)
+    del grad_down_projected
     # Written over the gate and up projections themselves.
     grad_gate, grad_up = swiglu_backward(gate, up, grad_activated)
     del grad_activated, gate, up
-    normed, scale = _rms_forward(x, state.norm2)
-    grad_gate_down, grad_gate_up, grad_normed = _project_backward(
-        grad_gate, normed, gate_projected, state.gate, gate_down, gate_up, run, None, needs_input
+    readers = (state.gate, state.up)
+    if inputs is not None:
+        (gate_dropped, up_dropped), scale = inputs.dropped[:2], inputs.scale
+        inputs = None
+    else:
+        normed, scale = _rms_forward(x, state.norm2)
+        gate_dropped, up_dropped = _dropped(normed, readers, run)
+        del normed
+    grad_gate_projected, grad_gate_down, grad_gate_up = _factor_grads(
+        grad_gate, gate_dropped, gate_projected, state.gate, gate_up
     )
-    del grad_gate
-    grad_up_down, grad_up_up, grad_normed = _project_backward(
-        grad_up, normed, up_projected, state.up, up_down, up_up, run, grad_normed, needs_input
-    )
-    del grad_up, normed
+    grad_up_projected, grad_up_down, grad_up_up = _factor_grads(grad_up, up_dropped, up_projected, state.up, up_up)
+    del gate_dropped, up_dropped
     grad_hidden = None
     if needs_input:
-        grad_hidden = _rms_backward_(grad_normed, x, state.norm2, scale)
-        grad_hidden.add_(grad)
-        grad_hidden = grad_hidden.view(batch, length, width)
+        grad_normed = _input_grad(
+            (grad_gate, grad_up), (grad_gate_projected, grad_up_projected), readers, (gate_down, up_down), run
+        )
+        del grad_gate, grad_up
+        grad_hidden = _rms_backward_(grad_normed, x, state.norm2, scale, grad).view(batch, length, width)
     return grad_hidden, (grad_gate_down, grad_gate_up, grad_up_down, grad_up_up, grad_down_down, grad_down_up)
 
 
@@ -358,11 +485,14 @@ class _AttentionBlock(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, hidden, state, run, cos, sin, kwargs, *factors):
-        out, kept = _attention_pass(state, run, hidden, cos, sin, kwargs, factors)
-        if run.keep_attention[state.index]:
+        keep = run.keep_attention[state.index]
+        out, kept = _attention_pass(
+            state, run, hidden, cos, sin, kwargs, factors, keep and run.keep_inputs[state.index]
+        )
+        if keep:
             ctx.kept = kept
         else:
-            run.attention_bytes = kept.nbytes()
+            run.attention_bytes, run.attention_inputs_bytes = kept.nbytes(), kept.inputs_bytes
             ctx.kept = None
         ctx.call = (state, run, cos, sin, kwargs)
         ctx.save_for_backward(hidden, *factors)
@@ -374,7 +504,8 @@ class _AttentionBlock(torch.autograd.Function):
         hidden, *factors = ctx.saved_tensors
         kept, ctx.kept = ctx.kept, None
         if kept is None:
-            kept = _attention_pass(state, run, hidden, cos, sin, kwargs, factors)[1]
+            # With the adapters' inputs, which the pass builds anyway and the backward below then does not rebuild.
+            kept = _attention_pass(state, run, hidden, cos, sin, kwargs, factors, run.recompute_inputs)[1]
         grad_hidden, factor_grads = _attention_backward(
             state, run, hidden, cos, sin, kept, grad_out, factors, ctx.needs_input_grad[0]
         )
@@ -386,11 +517,12 @@ class _MlpBlock(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, hidden, state, run, *factors):
-        out, kept = _mlp_pass(state, run, hidden, factors)
-        if run.keep_mlp[state.index]:
+        keep = run.keep_mlp[state.index]
+        out, kept = _mlp_pass(state, run, hidden, factors, keep and run.keep_inputs[state.index])
+        if keep:
             ctx.kept = kept
         else:
-            run.mlp_bytes = kept.nbytes()
+            run.mlp_bytes, run.mlp_inputs_bytes = kept.nbytes(), kept.inputs_bytes
             ctx.kept = None
         ctx.call = (state, run)
         ctx.save_for_backward(hidden, *factors)
@@ -402,7 +534,7 @@ class _MlpBlock(torch.autograd.Function):
         hidden, *factors = ctx.saved_tensors
         kept, ctx.kept = ctx.kept, None
         if kept is None:
-            kept = _mlp_pass(state, run, hidden, factors)[1]
+            kept = _mlp_pass(state, run, hidden, factors, run.recompute_inputs)[1]
         grad_hidden, factor_grads = _mlp_backward(
             state, run, hidden, kept, grad_out, factors, ctx.needs_input_grad[0]
         )

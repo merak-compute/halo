@@ -2,15 +2,22 @@
 trained positions only, and no more recompute than the device needs. It computes what ``Trainer.training_step`` computes
 for the same batch (the token-mean cross-entropy of the shifted labels and its gradients) and records the same metrics.
 
-Three things differ from the stock step, none of them in what is trained:
+These things differ from the stock step, none of them in what is trained:
 
 - the head projects only the hidden states that predict a trained token, a chunk at a time, so the ``[B, S, V]`` logits
   never exist and neither does their fp32 copy;
-- the first step of a batch shape runs fully checkpointed and measures one layer's recompute set; from the next step on,
-  as many trailing decoder layers as the device's memory budget holds run unchecked;
+- a batch of several rows runs as groups of whole rows (``HALO_LEAN_STEP_GROUP_TOKENS`` tokens at most), one forward,
+  head and backward each, their gradients summed: rows share nothing but the loss denominator, and a group keeps the
+  activations the whole batch would have to recompute;
+- the decoder layers run as attention and MLP blocks with a hand-written backward
+  (``halo/models/lean_decoder_blocks.py``), which keep about half of what autograd keeps per layer. The first step of
+  a shape recomputes every block and measures; from the next step on, as many trailing blocks as the device's memory
+  budget holds keep their activations, attention or MLP first by which saves more recompute per byte at that row
+  length. (A model the blocks do not cover keeps its layers' own forward, relaxing their checkpointing the same way);
 - a shape whose every layer fits unchecked, twice over, is captured as two CUDA graphs (the decoder forward, and the
   backward from the hidden state's gradient) around the eager head, and replayed, so the step is bound by the device
-  and not by the host. The capture is held to an eager pass over the same batch before it is trusted.
+  and not by the host. The capture is held to an eager pass over the same batch before it is trusted;
+- the gradient clip hands its coefficient to an optimizer that applies it inside its own step.
 
 Any batch or run the step does not cover takes the stock step, and so does a step that runs out of memory here."""
 
@@ -39,6 +46,7 @@ from halo.env import (
     lean_step_fused_head_enabled,
     lean_step_graphs_enabled,
     lean_step_group_tokens,
+    lean_step_keep_inputs_enabled,
     lean_step_lora_enabled,
     lean_step_strict,
 )
@@ -53,12 +61,7 @@ from halo.models.lean_decoder_blocks import BlockRun, install_lean_blocks, runni
 from halo.models.lean_lora_forward import enable_lean_lora_forward
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.runtime.ranks import get_global_world_size, is_global_main_process
-from halo.trainers.parallelism.grad_clipping import (
-    clip_coefficient,
-    is_clipping_enabled,
-    local_grad_shards,
-    trainable_clip_params,
-)
+from halo.trainers.parallelism.grad_clipping import clip_coefficient, is_clipping_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -112,9 +115,12 @@ class _Plan:
 
     free_layers: int
     graphs: bool
-    # Under the two-block layers: how many trailing layers keep their attention set, and their MLP set.
+    # Under the two-block layers: how many trailing layers keep their attention set, and their MLP set, and how many
+    # of those also keep their adapter inputs, in an eager step and in a captured one.
     kept_attention: int = 0
     kept_mlp: int = 0
+    kept_inputs: int = 0
+    graph_kept_inputs: int = 0
 
 
 @dataclass
@@ -469,6 +475,8 @@ class LeanSFTStep:
         # under the checkpointing plan.
         self._blocks = install_lean_blocks(self._layers) if lean_step_blocks_enabled() else None
         self._block_run: BlockRun | None = None
+        # Layers whose adapter inputs a pass with nothing checkpointed keeps (set from a captured shape's plan).
+        self._unchecked_inputs = 0
         if self._blocks is not None:
             # From the run's seed through a generator of its own, so the draw moves no other stream; advanced before
             # every decoder pass.
@@ -480,8 +488,11 @@ class LeanSFTStep:
                     f"Lean SFT step: {len(self._blocks)} decoder layers run as attention and MLP blocks that keep or "
                     "recompute their own activations."
                 )
-        # The norm of the gradients a replayed step just wrote, for the clip that follows it.
+        # The norm of the gradients a replayed step just wrote, for the clip that follows it; whether the gradients in
+        # place are this step's; and the parameters and optimizer that clip resolved (_clipped_params).
         self._step_grad_norm: torch.Tensor | None = None
+        self._gradients_are_ours = False
+        self._clip_resolved: tuple | None = None
         if lean_step_deferred_clip_enabled():
             self._install_deferred_clip(trainer)
         if lean_step_debug().startswith(("src:", "sig:")):
@@ -498,22 +509,39 @@ class LeanSFTStep:
 
         def clip_grad_norm_(parameters, max_norm, norm_type=2):
             step, owner = step_ref(), trainer_ref()
-            norm = None
+            norm, ours = None, False
             if step is not None:
                 norm, step._step_grad_norm = step._step_grad_norm, None
-            params = trainable_clip_params(parameters)
-            if owner is None or norm_type != 2 or not is_clipping_enabled(max_norm):
-                return stock_clip(params, max_norm, norm_type)
-            optimizer = owner._grad_scale_deferring_optimizer(params)
-            grads = local_grad_shards(params)
+                ours, step._gradients_are_ours = step._gradients_are_ours, False
+            # Only for gradients this step left in place: any other step's clip is the accelerator's.
+            if not ours or owner is None or norm_type != 2 or not is_clipping_enabled(max_norm):
+                return stock_clip(parameters, max_norm, norm_type)
+            params, optimizer = step._clipped_params(owner)
+            grads = [param.grad for param in params if param.grad is not None]
             if optimizer is None or not grads:
-                return stock_clip(params, max_norm, norm_type)
+                return stock_clip(parameters, max_norm, norm_type)
             if norm is None:
                 norm = _global_grad_norm(grads)
             optimizer.defer_grad_scale(clip_coefficient(float(max_norm), norm))
             return norm
 
         trainer.accelerator.clip_grad_norm_ = clip_grad_norm_
+
+    def _clipped_params(self, trainer) -> tuple[list[nn.Parameter], torch.optim.Optimizer | None]:
+        """The trainable parameters and the optimizer that takes their clip's coefficient: one exposing
+        ``defer_grad_scale`` that steps exactly these parameters, since any other set would leave a clipped parameter
+        unclipped or scale one the clip did not select. Walked once per optimizer, as neither set moves in a run."""
+        optimizer = getattr(trainer.optimizer, "optimizer", trainer.optimizer)
+        if self._clip_resolved is None or self._clip_resolved[0] is not optimizer:
+            params = [param for param in self._trainable_params(trainer) if type(param.data) is torch.Tensor]
+            stepped = (
+                {id(param) for group in optimizer.param_groups for param in group["params"]}
+                if optimizer is not None and hasattr(optimizer, "defer_grad_scale")
+                else None
+            )
+            deferring = optimizer if stepped is not None and stepped == {id(param) for param in params} else None
+            self._clip_resolved = (optimizer, params, deferring)
+        return self._clip_resolved[1], self._clip_resolved[2]
 
     @classmethod
     def build(cls, trainer) -> LeanSFTStep | None:
@@ -551,6 +579,7 @@ class LeanSFTStep:
         """The micro-batch's detached loss with its gradients in place, or ``None`` for the stock step: a batch the step
         does not cover, or one that ran out of memory here, whose partial gradients are dropped first."""
         self._step_grad_norm = None
+        self._gradients_are_ours = False
         if self._disabled or not _covers_batch(inputs):
             if lean_step_strict() and not self._disabled:
                 keys = sorted(inputs) if isinstance(inputs, Mapping) else type(inputs).__name__
@@ -562,7 +591,9 @@ class LeanSFTStep:
             self.release()
             return None
         try:
-            return self._step(trainer, model, inputs, num_items_in_batch)
+            loss = self._step(trainer, model, inputs, num_items_in_batch)
+            self._gradients_are_ours = loss is not None
+            return loss
         except torch.OutOfMemoryError as error:
             if lean_step_strict():
                 raise
@@ -608,9 +639,13 @@ class LeanSFTStep:
             param.grad = None
 
     def _step(self, trainer, model, raw_inputs, num_items_in_batch) -> torch.Tensor | None:
-        # Every step, as the stock step does: a wrapper may report training while the layers below it still evaluate
-        # (a freshly loaded base under a new PEFT wrapper), which would switch off checkpointing and dropout.
-        model.train()
+        # As the stock step does, since a wrapper may report training while the layers below it still evaluate (a
+        # freshly loaded base under a new PEFT wrapper), which would switch off checkpointing and dropout. The call
+        # walks every module of the tree, a few milliseconds on an adapter-wrapped model, so under the two-block
+        # layers, whose pass reads no module's mode below the decoder layers, it is made only when the wrapper or
+        # a decoder layer is not in training mode.
+        if self._blocks is None or not model.training or not all(layer.training for layer in self._layers):
+            model.train()
         if callable(getattr(trainer.optimizer, "train", None)):
             trainer.optimizer.train()
         inputs = trainer._prepare_inputs(raw_inputs)
@@ -687,13 +722,21 @@ class LeanSFTStep:
         if plan is None:
             return self._measured_step(trainer, key, backbone_inputs, targets, inv_denominator)
         if plan.graphs and graphs and self._graphs_enabled:
+            self._unchecked_inputs = plan.graph_kept_inputs
             return self._graph_step(trainer, key, backbone_inputs, targets, inv_denominator)
         return self._eager_step(backbone_inputs, targets, inv_denominator, plan)
 
     def _unchecked_plan(self) -> _Plan:
-        """Every layer keeping its activations, without graphs."""
+        """Every layer keeping its activations, without graphs: what a captured shape's passes run with, the adapter
+        inputs kept as its plan sized them for two sets."""
         count = len(self._layers)
-        return _Plan(free_layers=count, graphs=False, kept_attention=count, kept_mlp=count)
+        return _Plan(
+            free_layers=count,
+            graphs=False,
+            kept_attention=count,
+            kept_mlp=count,
+            kept_inputs=self._unchecked_inputs,
+        )
 
     def _decoder_hidden(self, backbone_inputs: dict, plan: _Plan) -> torch.Tensor:
         """The decoder's last hidden state under ``plan``. Through the two-block layers, the last ``kept_attention``
@@ -704,7 +747,7 @@ class LeanSFTStep:
         layers = self._layers
         if self._blocks is not None:
             run = self._block_run
-            run.keep(plan.kept_attention, plan.kept_mlp)
+            run.keep(plan.kept_attention, plan.kept_mlp, plan.kept_inputs)
             run.seed.add_(1)
             with running_blocks(layers, self._blocks, run):
                 return self._backbone(**backbone_inputs).last_hidden_state
@@ -765,8 +808,13 @@ class LeanSFTStep:
         torch.cuda.reset_peak_memory_stats()
         if self._blocks is not None:
             # Every block recomputes, and reports the bytes of the set it would keep.
-            self._block_run.attention_bytes = self._block_run.mlp_bytes = 0
-            sums = self._eager_step(backbone_inputs, targets, inv_denominator, checkpointed)
+            run = self._block_run
+            run.attention_bytes = run.mlp_bytes = 0
+            run.recompute_inputs = False
+            try:
+                sums = self._eager_step(backbone_inputs, targets, inv_denominator, checkpointed)
+            finally:
+                run.recompute_inputs = True
             self._remember_plan(key, self._resolve_block_plan(trainer, backbone_inputs["input_ids"].shape[1]))
             return sums
         probe = _RecomputeProbe(layers)
@@ -801,28 +849,48 @@ class LeanSFTStep:
         else:
             kept_mlp = min(count, room // mlp_bytes)
             kept_attention = min(count, (room - kept_mlp * mlp_bytes) // attention_bytes)
+        kept_bytes = kept_attention * attention_bytes + kept_mlp * mlp_bytes
         all_kept = count * (attention_bytes + mlp_bytes)
-        graphs = kept_mlp == count and base + 2 * all_kept + _GRAPH_HEADROOM_BYTES <= budget
+        # A captured shape holds its sets twice: in the graphs' pool and in the eager pass that checks them.
+        graph_room = budget - base - _GRAPH_HEADROOM_BYTES - 2 * all_kept
+        graphs = kept_attention == count and kept_mlp == count and graph_room >= 0
+        # What is left goes to the adapter inputs of the last layers that keep both sets, which spare their backward
+        # a norm, the SiLU product and every dropout.
+        inputs_bytes = max(run.attention_inputs_bytes + run.mlp_inputs_bytes, 1)
+        kept_inputs = graph_kept_inputs = 0
+        if lean_step_keep_inputs_enabled():
+            kept_inputs = min(kept_attention, kept_mlp, (room - kept_bytes) // inputs_bytes)
+            graph_kept_inputs = min(count, graph_room // (2 * inputs_bytes)) if graphs else 0
         mib = 2**20
         self._plan_report = (
-            f"plan: kept attention={kept_attention}/{count} mlp={kept_mlp}/{count} graphs={graphs} peak={peak // mib} "
+            f"plan: kept attention={kept_attention}/{count} mlp={kept_mlp}/{count} inputs={kept_inputs}"
+            f"/{graph_kept_inputs} graphs={graphs} peak={peak // mib} "
             f"reserved={reserved // mib} total={total // mib} free={free // mib} non_torch={non_torch // mib} "
             f"budget={budget // mib} base={base // mib} attention_set={attention_bytes // mib} "
-            f"mlp_set={mlp_bytes // mib} (MiB)"
+            f"mlp_set={mlp_bytes // mib} inputs_set={inputs_bytes // mib} (MiB)"
         )
         debug = lean_step_debug()
         if debug == "plan" or (debug == "capture" and not (graphs and self._graphs_enabled)):
             _debug_fail(self._plan_report)
         if is_global_main_process():
             gib = 2**30
-            predicted = base + kept_attention * attention_bytes + kept_mlp * mlp_bytes
+            predicted = base + kept_bytes + kept_inputs * inputs_bytes
             logger.info(
                 f"Lean SFT step plan: {kept_attention} of {count} attention blocks and {kept_mlp} MLP blocks keep "
-                f"their activations{', replayed from CUDA graphs' if graphs and self._graphs_enabled else ''} "
+                f"their activations, {kept_inputs} layers their adapter inputs"
+                f"{', replayed from CUDA graphs' if graphs and self._graphs_enabled else ''} "
                 f"(predicted peak {predicted / gib:.2f} GiB against a {budget / gib:.2f} GiB budget; all recomputed "
-                f"{peak / gib:.2f} GiB, one layer's sets {(attention_bytes + mlp_bytes) / gib:.3f} GiB)."
+                f"{peak / gib:.2f} GiB, one layer's sets {(attention_bytes + mlp_bytes) / gib:.3f} GiB and inputs "
+                f"{inputs_bytes / gib:.3f} GiB)."
             )
-        return _Plan(free_layers=0, graphs=graphs, kept_attention=kept_attention, kept_mlp=kept_mlp)
+        return _Plan(
+            free_layers=0,
+            graphs=graphs,
+            kept_attention=kept_attention,
+            kept_mlp=kept_mlp,
+            kept_inputs=kept_inputs,
+            graph_kept_inputs=graph_kept_inputs,
+        )
 
     def _remember_plan(self, key: tuple, plan: _Plan) -> None:
         if len(self._plans) >= _MAX_PLANS:

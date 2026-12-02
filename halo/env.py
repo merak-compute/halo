@@ -123,12 +123,6 @@ def weight_sync_gather_ahead() -> int:
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
 
 
-def adamw_bf16_launch_cache_enabled() -> bool:
-    """Whether ``AdamWBF16`` repeats its last step's fused launches when a step finds the same tensors at the same
-    addresses, instead of rebuilding every launch's tables from its parameters."""
-    return env_flag("HALO_ADAMW_BF16_LAUNCH_CACHE", False)
-
-
 def lean_step_enabled() -> bool:
     """Whether a one-GPU SFT run takes the lean step (``halo/trainers/lean_sft_step.py``) where it applies."""
     return env_flag("HALO_LEAN_STEP", True)
@@ -149,6 +143,18 @@ def lean_step_blocks_enabled() -> bool:
     """Whether the lean step runs a decoder layer it recognizes as two hand-written blocks
     (``halo/models/lean_decoder_blocks.py``), each keeping or recomputing its own activations."""
     return env_flag("HALO_LEAN_STEP_BLOCKS", True)
+
+
+def lean_step_keep_inputs_enabled() -> bool:
+    """Whether a decoder layer that keeps both its sets under the lean step's blocks also keeps what its adapters read
+    (each projection's dropped input), where memory is left for it, instead of rebuilding it in the backward."""
+    return env_flag("HALO_LEAN_STEP_KEEP_INPUTS", True)
+
+
+def lean_step_low_rank_add_enabled() -> bool:
+    """Whether the lean step's blocks form an adapter's input-gradient term (``grad_projected @ A``) inside the kernel
+    that masks and adds it (``low_rank_dropouts_add_``), instead of a GEMM that writes it for that kernel to read."""
+    return env_flag("HALO_LEAN_STEP_LOW_RANK_ADD", True)
 
 
 def lean_step_deferred_clip_enabled() -> bool:
