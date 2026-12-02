@@ -38,6 +38,8 @@ from halo.model_loading.parallel.peft_setup import (
 )
 from halo.models.attention.sdpa_flex_sliding import reject_full_determinism_after_warmup
 from halo.models.families.qwen4_exp.forwards import verify_qwen4_exp_patched
+from halo.models.checkpoint_budget import install_checkpoint_budget
+from halo.models.fused_lora import install_fused_lora
 from halo.models.introspection.config_access import (
     ROUTER_AUX_FIELDS,
     SPECIAL_TOKEN_ID_FIELDS,
@@ -559,7 +561,29 @@ class DistributedTrainerMixin(
         # FSDP2's dynamic subclass is absent from _CAN_RECORD_REGISTRY, so router logits go uncaptured.
         if self._fsdp_wrapped:
             self._register_output_capturing_for_fsdp()
+        self._install_plain_layout_kernels()
         self._apply_torch_compile()
+
+    def _install_plain_layout_kernels(self) -> None:
+        """The fused LoRA node and the checkpointing budget, on plain layouts only: every sharded, expert or pipelined
+        path keeps PEFT's forward and checkpoints every layer."""
+        config = self.parallelism_config
+        if (
+            self._fsdp_wrapped
+            or config.is_tp_mode
+            or config.is_cp_mode
+            or config.has_ep_group
+            or config.pp_size > 1
+            or self._ep_layers()
+        ):
+            return
+        model = self._top_level_model()
+        if find_peft_model(self.model) is not None:
+            install_fused_lora(model)
+        model_config = getattr(model, "config", None)
+        if getattr(self.args, "gradient_checkpointing", False) and model_config is not None:
+            text = model_config.get_text_config() if hasattr(model_config, "get_text_config") else model_config
+            install_checkpoint_budget(model, text)
 
     def _move_model_to_device(self, model, device):
         verify_no_meta_tensors(model)
