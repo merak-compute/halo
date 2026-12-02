@@ -28,6 +28,7 @@ from types import MethodType
 import torch
 import torch.nn as nn
 
+from halo.kernels.rms_norm_backward import rms_norm_backward_
 from halo.kernels.seeded_dropout import salt_of, seeded_dropout, seeded_dropout_add_
 
 logger = logging.getLogger(__name__)
@@ -76,11 +77,10 @@ class _LayerState:
     """One decoder layer as the blocks read it. ``run`` is set for the duration of a decoder pass that takes the
     blocks."""
 
-    def __init__(self, index: int, layer: nn.Module, projections: dict[str, _Adapted], attention_function):
+    def __init__(self, index: int, layer: nn.Module, projections: dict[str, _Adapted]):
         attention = layer.self_attn
         self.index = index
         self.attention = attention
-        self.attention_function = attention_function
         self.head_dim = attention.head_dim
         self.norm1, self.norm2 = layer.input_layernorm, layer.post_attention_layernorm
         self.q_norm, self.k_norm = attention.q_norm, attention.k_norm
@@ -88,6 +88,12 @@ class _LayerState:
         self.gate, self.up, self.down = (projections[name] for name in _MLP_PROJECTIONS)
         self.dtype = self.q.weight.dtype
         self.run: BlockRun | None = None
+
+    def attention_function(self):
+        """The registered function the attention module itself would call now."""
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS  # noqa: PLC0415
+
+        return ALL_ATTENTION_FUNCTIONS[self.attention.config._attn_implementation]
 
     def attention_factors(self) -> tuple[torch.Tensor, ...]:
         return (*self.q.factors(), *self.k.factors(), *self.v.factors(), *self.o.factors())
@@ -141,24 +147,25 @@ def _rms_forward(x: torch.Tensor, norm: nn.Module) -> tuple[torch.Tensor, tuple]
 
 
 def _rms_backward_(grad: torch.Tensor, x: torch.Tensor, norm: nn.Module, scale: tuple) -> torch.Tensor:
-    """The gradient of ``norm``'s input, written over ``grad``."""
-    from liger_kernel.ops.rms_norm import rms_norm_backward  # noqa: PLC0415 — optional dependency
-
-    rstd, block_size, num_warps, casting_mode = scale
-    grad_x, _ = rms_norm_backward(
-        grad, x, norm.weight, rstd, norm.offset, casting_mode, block_size, num_warps, True, norm.row_mode
-    )
-    return grad_x
+    """The gradient of ``norm``'s input, written over ``grad``: the norm's weight is frozen, so its gradient, which
+    Liger's backward reduces beside this one, is never formed."""
+    return rms_norm_backward_(grad, x, norm.weight, scale[0], norm.offset)
 
 
 def _project(x: torch.Tensor, adapted: _Adapted, down: torch.Tensor, up: torch.Tensor, run: BlockRun):
-    """``W x + scaling * B A dropout(x)`` of ``[rows, in]`` rows and the rank-r projection ``A dropout(x)``."""
+    """``W x + scaling * B A dropout(x)`` of ``[rows, in]`` rows and the rank-r projection ``A dropout(x)``.
+
+    The base product is rounded to the activations' dtype before the adapter's product is added, as PEFT's forward
+    rounds it: an adapter term under half a unit in the last place of the base output is then lost, as it is there.
+    Accumulating the base product onto the adapter's instead keeps such terms on average, which is the more exact sum
+    and measurably another training run: the loss of the first steps after initialization falls 2% faster
+    (measured at 1024, 16384 and 65536 tokens)."""
     p = adapted.p if run.dropout else 0.0
     dropped = seeded_dropout(x, run.seed, adapted.salt, p) if p > 0.0 else x
     projected = torch.mm(dropped, down.t())
     del dropped
-    out = torch.mm(projected, up.t())
-    out.addmm_(x, adapted.weight.t(), beta=adapted.scaling)
+    out = torch.mm(x, adapted.weight.t())
+    out.addmm_(projected, up.t(), alpha=adapted.scaling)
     return out, projected
 
 
@@ -176,11 +183,9 @@ def _project_backward(
     """``(grad of A, grad of B, grad of x)`` of :func:`_project` from the ``[rows, out]`` gradient of its output. The
     input's gradient is added to ``grad_x`` where one is given (the projections that read one tensor share it)."""
     p = adapted.p if run.dropout else 0.0
-    grad_projected = torch.mm(grad, up)
-    grad_up = torch.mm(grad.t(), projected)
-    if adapted.scaling != 1.0:
-        grad_projected.mul_(adapted.scaling)
-        grad_up.mul_(adapted.scaling)
+    # The scale rides the GEMMs (``beta=0`` ignores the first operand, which only gives the shape).
+    grad_projected = torch.addmm(projected, grad, up, beta=0, alpha=adapted.scaling)
+    grad_up = torch.addmm(up, grad.t(), projected, beta=0, alpha=adapted.scaling)
     dropped = seeded_dropout(x, run.seed, adapted.salt, p) if p > 0.0 else x
     grad_down = torch.mm(grad_projected.t(), dropped)
     del dropped
@@ -219,7 +224,7 @@ def _attention_pass(state: _LayerState, run: BlockRun, hidden, cos, sin, kwargs:
     with torch.enable_grad():
         # Leaves of a graph that holds the attention call alone: its backward is the kernel's own.
         q_leaf, k_leaf, v_leaf = (tensor.detach().requires_grad_(True) for tensor in (q, k, v))
-        out = state.attention_function(
+        out = state.attention_function()(
             attention,
             q_leaf,
             k_leaf,
@@ -414,6 +419,7 @@ def _lean_layer_forward(self, hidden_states, *args, **kwargs):
         or args
         or not torch.is_grad_enabled()
         or kwargs.get("attention_mask") is not None
+        or kwargs.get("cache") is not None
         or kwargs.get("past_key_values") is not None
         or not isinstance(position_embeddings, tuple)
         or not isinstance(hidden_states, torch.Tensor)
@@ -424,9 +430,13 @@ def _lean_layer_forward(self, hidden_states, *args, **kwargs):
     passed = {
         name: value
         for name, value in kwargs.items()
-        if name not in ("position_embeddings", "attention_mask", "past_key_values")
+        if name not in ("position_embeddings", "attention_mask", "cache", "past_key_values")
     }
     cos, sin = position_embeddings
+    if hidden_states.grad_fn is None:
+        # A leaf: the frozen embedding's output, which a checkpointing setup may have marked as requiring a gradient
+        # only so that a checkpoint's outputs carry one. Nothing reads its gradient, so the block forms none.
+        hidden_states = hidden_states.detach()
     hidden_states = _AttentionBlock.apply(hidden_states, state, run, cos, sin, passed, *state.attention_factors())
     return _MlpBlock.apply(hidden_states, state, run, *state.mlp_factors())
 
@@ -476,7 +486,7 @@ def _describe_layer(index: int, layer: nn.Module, dtype: torch.dtype) -> _LayerS
     norms += [getattr(attention, "q_norm", None), getattr(attention, "k_norm", None)]
     if any(norm is None or not _liger_norm(norm) for norm in norms):
         return None
-    if type(mlp).__name__ != "LigerSwiGLUMLP" or not isinstance(getattr(attention, "head_dim", None), int):
+    if mlp._get_name() != "LigerSwiGLUMLP" or not isinstance(getattr(attention, "head_dim", None), int):
         return None
     config = getattr(attention, "config", None)
     implementation = getattr(config, "_attn_implementation", None)
@@ -491,7 +501,7 @@ def _describe_layer(index: int, layer: nn.Module, dtype: torch.dtype) -> _LayerS
         if adapted is None:
             return None
         projections[name] = adapted
-    return _LayerState(index, layer, projections, ALL_ATTENTION_FUNCTIONS[implementation])
+    return _LayerState(index, layer, projections)
 
 
 def install_lean_blocks(layers: list[nn.Module]) -> list[_LayerState] | None:

@@ -58,6 +58,75 @@ def _seeded_dropout_add_kernel(acc_ptr, t_ptr, seed_ptr, salt, n_elements, thres
     tl.store(acc_ptr + offsets, out.to(acc_ptr.dtype.element_ty), mask=mask)
 
 
+@triton.jit(do_not_specialize=["salt0", "salt1", "salt2", "n_elements", "threshold"])
+def _seeded_dropout_many_kernel(
+    x_ptr,
+    out0_ptr,
+    out1_ptr,
+    out2_ptr,
+    seed_ptr,
+    salt0,
+    salt1,
+    salt2,
+    n_elements,
+    threshold,
+    scale,
+    COUNT: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """``COUNT`` dropouts of one tensor, each under its own salt, from one read of it."""
+    QUARTER: tl.constexpr = BLOCK // 4
+    pid = tl.program_id(0)
+    lane = tl.arange(0, QUARTER)
+    offsets = pid.to(tl.int64) * BLOCK + (lane[:, None] * 4 + tl.arange(0, 4)[None, :])
+    mask = offsets < n_elements
+    lanes = pid * QUARTER + lane
+    scaled = tl.load(x_ptr + offsets, mask=mask).to(tl.float32) * scale
+    keep = _keep_lanes(seed_ptr, salt0, lanes, threshold, QUARTER)
+    tl.store(out0_ptr + offsets, tl.where(keep, scaled, 0.0).to(out0_ptr.dtype.element_ty), mask=mask)
+    if COUNT > 1:
+        keep = _keep_lanes(seed_ptr, salt1, lanes, threshold, QUARTER)
+        tl.store(out1_ptr + offsets, tl.where(keep, scaled, 0.0).to(out1_ptr.dtype.element_ty), mask=mask)
+    if COUNT > 2:
+        keep = _keep_lanes(seed_ptr, salt2, lanes, threshold, QUARTER)
+        tl.store(out2_ptr + offsets, tl.where(keep, scaled, 0.0).to(out2_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit(do_not_specialize=["salt0", "salt1", "salt2", "n_elements", "threshold"])
+def _seeded_dropout_add_many_kernel(
+    acc_ptr,
+    t0_ptr,
+    t1_ptr,
+    t2_ptr,
+    seed_ptr,
+    salt0,
+    salt1,
+    salt2,
+    n_elements,
+    threshold,
+    scale,
+    COUNT: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """``acc += sum_j t_j * mask_j * scale`` over ``COUNT`` addends, each under its own salt's mask."""
+    QUARTER: tl.constexpr = BLOCK // 4
+    pid = tl.program_id(0)
+    lane = tl.arange(0, QUARTER)
+    offsets = pid.to(tl.int64) * BLOCK + (lane[:, None] * 4 + tl.arange(0, 4)[None, :])
+    mask = offsets < n_elements
+    lanes = pid * QUARTER + lane
+    keep = _keep_lanes(seed_ptr, salt0, lanes, threshold, QUARTER)
+    total = tl.where(keep, tl.load(t0_ptr + offsets, mask=mask).to(tl.float32), 0.0)
+    if COUNT > 1:
+        keep = _keep_lanes(seed_ptr, salt1, lanes, threshold, QUARTER)
+        total += tl.where(keep, tl.load(t1_ptr + offsets, mask=mask).to(tl.float32), 0.0)
+    if COUNT > 2:
+        keep = _keep_lanes(seed_ptr, salt2, lanes, threshold, QUARTER)
+        total += tl.where(keep, tl.load(t2_ptr + offsets, mask=mask).to(tl.float32), 0.0)
+    acc = tl.load(acc_ptr + offsets, mask=mask).to(tl.float32)
+    tl.store(acc_ptr + offsets, (acc + total * scale).to(acc_ptr.dtype.element_ty), mask=mask)
+
+
 def dropout_threshold(p: float) -> int:
     """The 32-bit draw below which an element is dropped, for a drop probability ``p`` in ``[0, 1)``."""
     if not 0.0 <= p < 1.0:
@@ -88,6 +157,63 @@ def seeded_dropout(x: torch.Tensor, seed: torch.Tensor, salt: int, p: float) -> 
             x, out, seed, salt, count, dropout_threshold(p), 1.0 / (1.0 - p), BLOCK=_BLOCK, num_warps=_NUM_WARPS
         )
     return out
+
+
+_MOST_AT_ONCE = 3
+
+
+def seeded_dropouts(x: torch.Tensor, seed: torch.Tensor, salts: tuple[int, ...], p: float) -> tuple[torch.Tensor, ...]:
+    """``seeded_dropout(x, seed, salt, p)`` for each of ``salts`` (three at most), from one read of ``x``."""
+    count = _check(x, seed)
+    if not 1 <= len(salts) <= _MOST_AT_ONCE:
+        raise ValueError(f"seeded_dropouts draws one to {_MOST_AT_ONCE} masks at once, got {len(salts)} salts")
+    outs = tuple(torch.empty_like(x) for _ in salts)
+    if count:
+        # A pointer and a salt the kernel does not reach at this COUNT repeat the first.
+        pointers = (*outs, *(outs[0],) * (_MOST_AT_ONCE - len(outs)))
+        padded = (*salts, *(salts[0],) * (_MOST_AT_ONCE - len(salts)))
+        _seeded_dropout_many_kernel[(triton.cdiv(count, _BLOCK),)](
+            x,
+            *pointers,
+            seed,
+            *padded,
+            count,
+            dropout_threshold(p),
+            1.0 / (1.0 - p),
+            COUNT=len(salts),
+            BLOCK=_BLOCK,
+            num_warps=_NUM_WARPS,
+        )
+    return outs
+
+
+def seeded_dropouts_add_(
+    acc: torch.Tensor, addends: tuple[torch.Tensor, ...], seed: torch.Tensor, salts: tuple[int, ...], p: float
+) -> torch.Tensor:
+    """``acc += sum_j addends[j] * mask_j / (1 - p)`` in place, ``mask_j`` the one drawn under ``salts[j]`` (three
+    addends at most). The sum is taken in fp32 and rounded to ``acc``'s dtype once."""
+    if not 1 <= len(addends) <= _MOST_AT_ONCE or len(addends) != len(salts):
+        raise ValueError(f"seeded_dropouts_add_ takes one to {_MOST_AT_ONCE} addends and as many salts")
+    count = _check(addends[0], seed)
+    tensors = (acc, *addends)
+    if any(t.numel() != count or not t.is_contiguous() or t.device != acc.device for t in tensors):
+        raise ValueError("the accumulator and its addends must be contiguous tensors of one element count")
+    if count:
+        pointers = (*addends, *(addends[0],) * (_MOST_AT_ONCE - len(addends)))
+        padded = (*salts, *(salts[0],) * (_MOST_AT_ONCE - len(salts)))
+        _seeded_dropout_add_many_kernel[(triton.cdiv(count, _BLOCK),)](
+            acc,
+            *pointers,
+            seed,
+            *padded,
+            count,
+            dropout_threshold(p),
+            1.0 / (1.0 - p),
+            COUNT=len(addends),
+            BLOCK=_BLOCK,
+            num_warps=_NUM_WARPS,
+        )
+    return acc
 
 
 def seeded_dropout_add_(acc: torch.Tensor, t: torch.Tensor, seed: torch.Tensor, salt: int, p: float) -> torch.Tensor:

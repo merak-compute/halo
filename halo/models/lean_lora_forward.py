@@ -49,12 +49,16 @@ def _lean_forward(self: LoraLinear, x: torch.Tensor, *args, **kwargs) -> torch.T
         return _stock_forward(self, x)
     rows = x.reshape(-1, x.shape[-1])
     if base.bias is None and getattr(self, _BASE_LAST_ATTR, False):
-        # The adapter's scaled product first and the base GEMM accumulated onto it, so that the base GEMM is the
-        # block's last op to save a tensor for the backward (its weight, saved before it runs): a checkpoint's
-        # recompute, which stops at the last saved tensor, then never runs it.
+        # The adapter's scaled product first and the base GEMM after it, so that the base GEMM is the block's last op
+        # to save a tensor for the backward (its weight, saved before it runs): a checkpoint's recompute, which stops
+        # at the last saved tensor, then never runs it. The two products are each rounded and then summed, as PEFT
+        # sums them: accumulating the base GEMM onto the adapter's product (``addmm_``) would keep adapter terms
+        # under half a unit in the last place of the base output, which PEFT's sum loses, and trains measurably
+        # differently in the first steps.
         projected = F.linear(self.lora_dropout[adapter](rows), down.weight)
-        result = torch.mm(projected * self.scaling[adapter], up.weight.t())
-        result.addmm_(rows, weight.t())
+        delta = torch.mm(projected * self.scaling[adapter], up.weight.t())
+        result = torch.mm(rows, weight.t())
+        result.add_(delta)
         return result.view(*x.shape[:-1], result.shape[-1])
     result = F.linear(rows, weight, base.bias)
     projected = F.linear(self.lora_dropout[adapter](rows), down.weight)
