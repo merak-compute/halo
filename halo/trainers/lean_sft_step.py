@@ -33,6 +33,7 @@ from peft.tuners.tuners_utils import BaseTunerLayer
 
 from halo.env import (
     lean_step_blocks_enabled,
+    lean_step_budget_fraction,
     lean_step_debug,
     lean_step_deferred_clip_enabled,
     lean_step_enabled,
@@ -816,7 +817,7 @@ class LeanSFTStep:
         peak, reserved = torch.cuda.max_memory_allocated(), torch.cuda.max_memory_reserved()
         free, total = torch.cuda.mem_get_info()
         non_torch = max(0, (total - free) - torch.cuda.memory_reserved())
-        device_share = int(total * DENSE_BUDGET_FRACTION * self._budget_scale) - non_torch
+        device_share = int(total * lean_step_budget_fraction() * self._budget_scale) - non_torch
         # The measured step runs on an emptied cache, and the blocks' transients leave its reserved bytes well above
         # its peak (17.3 against 15.2 GiB at 16384 tokens) where a planned step's sit within 1 GiB of it (57.9
         # against 57.6): the ratio is taken as measured only down to a floor.

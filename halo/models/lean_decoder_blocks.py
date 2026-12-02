@@ -34,7 +34,13 @@ from types import MethodType
 import torch
 import torch.nn as nn
 
-from halo.env import lean_step_fused_swiglu_enabled, lean_step_low_rank_add_enabled
+from halo.env import (
+    lean_step_fused_lora_swiglu_enabled,
+    lean_step_fused_norm_rope_enabled,
+    lean_step_fused_swiglu_enabled,
+    lean_step_low_rank_add_enabled,
+)
+from halo.kernels.qk_norm_rope import can_fuse_qk_norm_rope, qk_norm_rope, qk_norm_rope_backward_
 from halo.kernels.rms_norm_backward import rms_norm_backward_
 from halo.kernels.seeded_dropout import (
     can_add_low_rank_dropouts,
@@ -47,7 +53,9 @@ from halo.kernels.seeded_dropout import (
 )
 from halo.kernels.seeded_swiglu import (
     can_add_low_rank_dropout_into_swiglu_backward,
+    can_fuse_lora_swiglu,
     can_fuse_swiglu,
+    lora_swiglu_dropout_,
     low_rank_dropout_add_swiglu_backward_,
     swiglu_dropout,
 )
@@ -71,6 +79,8 @@ class BlockRun:
         self.dropout = True
         self.low_rank_add = lean_step_low_rank_add_enabled()
         self.fused_swiglu = lean_step_fused_swiglu_enabled()
+        self.fused_norm_rope = lean_step_fused_norm_rope_enabled()
+        self.fused_lora_swiglu = lean_step_fused_lora_swiglu_enabled()
         self.keep_attention = [False] * layers
         self.keep_mlp = [False] * layers
         self.keep_inputs = [False] * layers
@@ -121,6 +131,7 @@ class _LayerState:
         self.q, self.k, self.v, self.o = (projections[name] for name in _ATTENTION_PROJECTIONS)
         self.gate, self.up, self.down = (projections[name] for name in _MLP_PROJECTIONS)
         self.dtype = self.q.weight.dtype
+        self.norm_rope_fusable = _llama_head_norms(self.q_norm, self.k_norm, self.head_dim, self.dtype)
         self.run: BlockRun | None = None
 
     def attention_function(self):
@@ -134,6 +145,40 @@ class _LayerState:
 
     def mlp_factors(self) -> tuple[torch.Tensor, ...]:
         return (*self.gate.factors(), *self.up.factors(), *self.down.factors())
+
+
+def _llama_head_norms(q_norm: nn.Module, k_norm: nn.Module, head_dim: int, dtype: torch.dtype) -> bool:
+    """Whether the query and key norms are what :mod:`halo.kernels.qk_norm_rope` computes: Liger norms in the llama
+    casting mode over one head, one offset, weights of the activations' dtype."""
+    try:
+        from liger_kernel.ops.rms_norm import _str_to_casting_mode  # noqa: PLC0415 — optional dependency
+    except ImportError:
+        return False
+    llama = _str_to_casting_mode.get("llama")
+    for norm in (q_norm, k_norm):
+        mode = norm.casting_mode
+        mode = _str_to_casting_mode.get(mode, mode) if isinstance(mode, str) else getattr(mode, "value", mode)
+        weight = norm.weight
+        if mode != llama or weight is None or weight.shape != (head_dim,) or weight.dtype != dtype:
+            return False
+        if not weight.is_contiguous() or not isinstance(norm.offset, (int, float)):
+            return False
+    return float(q_norm.offset) == float(k_norm.offset)
+
+
+def _fused_norm_rope(state: _LayerState, run: BlockRun, q_raw, k_raw, cos, sin, batch: int, length: int) -> bool:
+    """Whether this pass's query/key norms and rotary embedding take the fused kernels."""
+    return (
+        run.fused_norm_rope
+        and state.norm_rope_fusable
+        and can_fuse_qk_norm_rope(q_raw, k_raw, cos, state.head_dim)
+        and cos.dtype == q_raw.dtype
+        and sin.shape == cos.shape
+        and sin.stride() == cos.stride()
+        and sin.dtype == cos.dtype
+        and cos.shape[0] in (1, batch)
+        and cos.shape[1] == length
+    )
 
 
 @dataclass
@@ -326,12 +371,34 @@ def _attention_pass(
     if not with_inputs:
         qkv_dropped = None
     del normed
-    q, q_scale = _rms_forward(q_raw.view(-1, head_dim), state.q_norm)
-    k, k_scale = _rms_forward(k_raw.view(-1, head_dim), state.k_norm)
-    q = q.view(batch, length, -1, head_dim).transpose(1, 2)
-    k = k.view(batch, length, -1, head_dim).transpose(1, 2)
-    v = v.view(batch, length, -1, head_dim).transpose(1, 2)
-    q, k = rope_forward(q, k, cos, sin)[:2]
+    if _fused_norm_rope(state, run, q_raw, k_raw, cos, sin, batch, length):
+        q, k, q_rstd, k_rstd = qk_norm_rope(
+            q_raw,
+            k_raw,
+            state.q_norm.weight,
+            state.k_norm.weight,
+            state.q_norm.variance_epsilon,
+            state.k_norm.variance_epsilon,
+            state.q_norm.offset,
+            cos,
+            sin,
+            batch,
+            head_dim,
+            bool(state.q_norm.row_mode),
+            bool(state.k_norm.row_mode),
+        )
+        # What the backward reads of each norm: its rstd, as Liger's forward returns it first.
+        q_scale, k_scale = (q_rstd,), (k_rstd,)
+        q = q.view(batch, length, -1, head_dim).transpose(1, 2)
+        k = k.view(batch, length, -1, head_dim).transpose(1, 2)
+        v = v.view(batch, length, -1, head_dim).transpose(1, 2)
+    else:
+        q, q_scale = _rms_forward(q_raw.view(-1, head_dim), state.q_norm)
+        k, k_scale = _rms_forward(k_raw.view(-1, head_dim), state.k_norm)
+        q = q.view(batch, length, -1, head_dim).transpose(1, 2)
+        k = k.view(batch, length, -1, head_dim).transpose(1, 2)
+        v = v.view(batch, length, -1, head_dim).transpose(1, 2)
+        q, k = rope_forward(q, k, cos, sin)[:2]
     attention = state.attention
     with torch.enable_grad():
         # Leaves of a graph that holds the attention call alone: its backward is the kernel's own.
@@ -395,13 +462,33 @@ def _attention_backward(
     )
     del grad_attended
     kept.out = kept.q_leaf = kept.k_leaf = kept.v_leaf = None
-    grad_q, grad_k = rope_backward(grad_q, grad_k, cos, sin)[:2]
-    grad_q = _rms_backward_(
-        grad_q.transpose(1, 2).reshape(-1, head_dim), kept.q_raw.view(-1, head_dim), state.q_norm, kept.q_scale
-    ).view(rows, -1)
-    grad_k = _rms_backward_(
-        grad_k.transpose(1, 2).reshape(-1, head_dim), kept.k_raw.view(-1, head_dim), state.k_norm, kept.k_scale
-    ).view(rows, -1)
+    if _fused_norm_rope(state, run, kept.q_raw, kept.k_raw, cos, sin, batch, length):
+        # Token-major, as the attention kernel wrote them; a copy only where it did not.
+        grad_q = grad_q.transpose(1, 2).reshape(rows, -1).contiguous()
+        grad_k = grad_k.transpose(1, 2).reshape(rows, -1).contiguous()
+        grad_q, grad_k = qk_norm_rope_backward_(
+            grad_q,
+            grad_k,
+            kept.q_raw,
+            kept.k_raw,
+            state.q_norm.weight,
+            state.k_norm.weight,
+            kept.q_scale[0],
+            kept.k_scale[0],
+            state.q_norm.offset,
+            cos,
+            sin,
+            batch,
+            head_dim,
+        )
+    else:
+        grad_q, grad_k = rope_backward(grad_q, grad_k, cos, sin)[:2]
+        grad_q = _rms_backward_(
+            grad_q.transpose(1, 2).reshape(-1, head_dim), kept.q_raw.view(-1, head_dim), state.q_norm, kept.q_scale
+        ).view(rows, -1)
+        grad_k = _rms_backward_(
+            grad_k.transpose(1, 2).reshape(-1, head_dim), kept.k_raw.view(-1, head_dim), state.k_norm, kept.k_scale
+        ).view(rows, -1)
     grad_v = grad_v.transpose(1, 2).reshape(rows, -1)
     kept.q_raw = kept.k_raw = None
 
@@ -442,13 +529,38 @@ def _mlp_pass(state: _LayerState, run: BlockRun, hidden, factors: tuple, with_in
     gate_down, gate_up, up_down, up_up, down_down, down_up = factors
     normed, scale = _rms_forward(x, state.norm2)
     gate_up_dropped = _dropped(normed, (state.gate, state.up), run)
-    gate, gate_projected = _project(normed, gate_up_dropped[0], state.gate, gate_down, gate_up)
-    up, up_projected = _project(normed, gate_up_dropped[1], state.up, up_down, up_up)
+    rate = state.down.p if run.dropout else 0.0
+    # The base products and rank-r projections as _project forms them; the adapters' terms are added below.
+    gate_projected = torch.mm(gate_up_dropped[0], gate_down.t())
+    gate = torch.mm(normed, state.gate.weight.t())
+    up_projected = torch.mm(gate_up_dropped[1], up_down.t())
+    up = torch.mm(normed, state.up.weight.t())
     inputs_bytes = _storage_bytes(gate_up_dropped)
     if not with_inputs:
         gate_up_dropped = None
     del normed
-    activated, down_dropped = _activated(state, run, gate, up, with_output)
+    if (
+        rate > 0.0
+        and run.fused_swiglu
+        and run.fused_lora_swiglu
+        and can_fuse_lora_swiglu(gate, up, (gate_projected, up_projected), (gate_up, up_up))
+    ):
+        # The two adapters' terms join the products inside the SiLU-mul kernel, which writes the sums back.
+        activated, down_dropped = lora_swiglu_dropout_(
+            gate,
+            up,
+            (gate_projected, up_projected),
+            (gate_up, up_up),
+            (state.gate.scaling, state.up.scaling),
+            run.seed,
+            state.down.salt,
+            rate,
+            with_output,
+        )
+    else:
+        gate.addmm_(gate_projected, gate_up.t(), alpha=state.gate.scaling)
+        up.addmm_(up_projected, up_up.t(), alpha=state.up.scaling)
+        activated, down_dropped = _activated(state, run, gate, up, with_output)
     if with_output:
         result, down_projected = _project(activated, down_dropped, state.down, down_down, down_up)
         result = result.add_(x).view(batch, length, width)

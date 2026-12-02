@@ -170,6 +170,18 @@ def lean_step_fused_swiglu_enabled() -> bool:
     return env_flag("HALO_LEAN_STEP_FUSED_SWIGLU", True)
 
 
+def lean_step_fused_lora_swiglu_enabled() -> bool:
+    """Whether the lean step's MLP blocks add the gate and up adapters' terms inside the SiLU-mul kernel
+    (:func:`halo.kernels.seeded_swiglu.lora_swiglu_dropout_`, same bits) instead of two ``addmm_`` passes before it."""
+    return env_flag("HALO_LEAN_STEP_FUSED_LORA_SWIGLU", True)
+
+
+def lean_step_fused_norm_rope_enabled() -> bool:
+    """Whether the lean step's attention blocks run the query/key norms and the rotary embedding as one kernel each way
+    (:mod:`halo.kernels.qk_norm_rope`) instead of Liger's three."""
+    return env_flag("HALO_LEAN_STEP_FUSED_NORM_ROPE", True)
+
+
 def lean_step_deferred_clip_enabled() -> bool:
     """Whether a run on the lean step hands its gradient clip's coefficient to an optimizer that applies it inside its
     own step (``defer_grad_scale``) instead of scaling every gradient in a pass of its own."""
@@ -185,6 +197,14 @@ def lean_step_lora_enabled() -> bool:
     """Whether a run on the lean step opts its plain LoRA layers into the four-kernel forward
     (``halo/models/lean_lora_forward.py``)."""
     return env_flag("HALO_LEAN_STEP_LORA", True)
+
+
+def lean_step_budget_fraction() -> float:
+    """The share of the device the lean step's block plan may fill (net of the memory outside the allocator), from
+    which it sizes how many layers keep their sets and adapter inputs. Measured on an H100 at 32768-token rows: 0.85
+    peaks at 62.5 GiB reserved, 0.93 at 68.4, 0.97 at 72.0 (the stock step itself peaks at 75.8 GiB at 65536
+    tokens); each extra MLP set kept there saves ~5 ms a row."""
+    return min(env_positive_float("HALO_LEAN_STEP_BUDGET_FRACTION", 0.95), 0.98)
 
 
 def lean_step_strict() -> bool:
