@@ -404,6 +404,57 @@ def gate_backward_(
     return acc, g
 
 
+# ------------------------------------------------------------------------------------------- LoRA up-projection
+@triton.jit(do_not_specialize=["n_rows"])
+def _lora_add_kernel(
+    out_ptr, left_ptr, right_ptr, n_rows, n_cols, scaling,
+    RANK: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_C: tl.constexpr, ROW_AXIS: tl.constexpr,
+):
+    """``out = out + (left @ right.T) * scaling`` on one tile, rounded as PEFT's eager ops round it: the rank-r product,
+    then its scaled copy, then the sum. ``right`` is the adapter's ``[n_cols, RANK]`` up factor."""
+    rows = tl.program_id(ROW_AXIS).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+    cols = tl.program_id(1 - ROW_AXIS) * BLOCK_C + tl.arange(0, BLOCK_C)
+    row_mask = rows < n_rows
+    col_mask = cols < n_cols
+    mask = row_mask[:, None] & col_mask[None, :]
+    ranks = tl.arange(0, RANK)
+    term = tl.dot(
+        tl.load(left_ptr + rows[:, None] * RANK + ranks[None, :], mask=row_mask[:, None], other=0.0),
+        tl.load(right_ptr + cols[None, :].to(tl.int64) * RANK + ranks[:, None], mask=col_mask[None, :], other=0.0),
+    )
+    dtype = out_ptr.dtype.element_ty
+    term = (term.to(dtype).to(tl.float32) * scaling).to(dtype).to(tl.float32)
+    offsets = rows[:, None] * n_cols + cols[None, :]
+    out = tl.load(out_ptr + offsets, mask=mask, other=0.0).to(tl.float32) + term
+    tl.store(out_ptr + offsets, out.to(dtype), mask=mask)
+
+
+def can_lora_add(out: torch.Tensor, left: torch.Tensor, right: torch.Tensor) -> bool:
+    if out.dim() != 2 or left.dim() != 2 or right.dim() != 2 or not out.numel():
+        return False
+    rank = left.shape[1]
+    if rank < 16 or rank & (rank - 1) or out.dtype not in (torch.bfloat16, torch.float16):
+        return False
+    tensors = (out, left, right)
+    return (
+        all(t.is_cuda and t.is_contiguous() and t.dtype == out.dtype and t.device == out.device for t in tensors)
+        and left.shape == (out.shape[0], rank)
+        and right.shape == (out.shape[1], rank)
+    )
+
+
+def lora_add_(out: torch.Tensor, left: torch.Tensor, right: torch.Tensor, scaling: float) -> torch.Tensor:
+    """``out + (left @ right.T) * scaling`` in place, PEFT's rounding, in one pass over ``out``. The operands must pass
+    :func:`can_lora_add`."""
+    n_rows, n_cols = out.shape
+    grid, row_axis = tile_grid(n_rows, n_cols, 64, 64)
+    _lora_add_kernel[grid](
+        out, left, right, n_rows, n_cols, float(scaling), RANK=left.shape[1], BLOCK_M=64, BLOCK_C=64,
+        ROW_AXIS=row_axis, num_warps=4,
+    )
+    return out
+
+
 # ------------------------------------------------------------------------------- softcapped head cross-entropy
 _CE_BLOCK = 32768
 _CE_WARPS = 32

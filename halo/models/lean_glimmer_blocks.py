@@ -24,8 +24,11 @@ from types import MethodType
 import torch
 import torch.nn as nn
 
+from halo.env import lean_step_fa3_enabled
 from halo.kernels.glimmer_kernels import (
+    can_lora_add,
     can_qk_norm_rope,
+    lora_add_,
     gate_backward_,
     gate_dropout,
     qk_norm_rope,
@@ -58,6 +61,8 @@ class BlockRun:
     def __init__(self, seed: torch.Tensor, layers: int):
         self.seed = seed
         self.dropout = True
+        # FlashAttention 3 for the blocks' attention where installed (``HALO_LEAN_STEP_FA3``).
+        self.fa3 = lean_step_fa3_enabled()
         self.accumulate = False
         self.grads_in_place = True
         self.keep_attention = [False] * layers
@@ -134,6 +139,22 @@ class _LayerState:
         return (*self.gate.factors(), *self.up.factors(), *self.down.factors())
 
 
+_FA3: list = []
+
+
+def _fa3_function():
+    """FlashAttention 3's ``flash_attn_func`` where the image has it (Hopper), else ``None``."""
+    if not _FA3:
+        try:
+            from flash_attn_interface import flash_attn_func  # noqa: PLC0415 — optional dependency
+
+            major, _ = torch.cuda.get_device_capability()
+            _FA3.append(flash_attn_func if major == 9 else None)
+        except Exception:  # noqa: BLE001 — any import failure leaves the model's own attention function
+            _FA3.append(None)
+    return _FA3[0]
+
+
 def _as_dtype(factors, dtype: torch.dtype) -> tuple[torch.Tensor, ...]:
     """The adapter factors in the activations' dtype: PEFT may keep them in fp32 (``autocast_adapter_dtype``); the
     blocks then run the rank-r products in the activations' dtype and autograd casts the gradients back."""
@@ -160,7 +181,9 @@ def _dropped(x: torch.Tensor, adapteds: tuple[_Adapted, ...], run: BlockRun) -> 
 
 def _lora_add_(out: torch.Tensor, projected: torch.Tensor, up: torch.Tensor, scaling: float) -> torch.Tensor:
     """``out + (projected @ up.T) * scaling`` as PEFT rounds it: the rank-r product rounded, scaled and rounded,
-    then added and rounded."""
+    then added and rounded (one kernel where it applies)."""
+    if can_lora_add(out, projected, up):
+        return lora_add_(out, projected, up, scaling)
     term = torch.mm(projected, up.t())
     if scaling != 1.0:
         term.mul_(scaling)
@@ -212,12 +235,13 @@ def _add_low_rank_(acc: torch.Tensor, grads_projected, downs, adapteds, run: Blo
 
 
 class _AttentionKept:
-    __slots__ = ("q_raw", "k_raw", "g", "q_leaf", "k_leaf", "v_leaf", "out", "o_out", "projected")
+    __slots__ = ("q_raw", "k_raw", "g", "q_leaf", "k_leaf", "v_leaf", "out", "o_out", "projected", "token_major")
 
     def __init__(self, q_raw, k_raw, g, q_leaf, k_leaf, v_leaf, out, o_out, projected):
         self.q_raw, self.k_raw, self.g = q_raw, k_raw, g
         self.q_leaf, self.k_leaf, self.v_leaf, self.out = q_leaf, k_leaf, v_leaf, out
         self.o_out, self.projected = o_out, projected
+        self.token_major = False
 
     def nbytes(self) -> int:
         tensors = (self.q_raw, self.k_raw, self.g, self.q_leaf, self.k_leaf, self.v_leaf, self.out, self.o_out)
@@ -230,8 +254,9 @@ class _MlpKept:
     def __init__(self, gate, up, m_out, projected):
         self.gate, self.up, self.m_out, self.projected = gate, up, m_out, projected
 
-    def nbytes(self) -> int:
-        return sum(t.numel() * t.element_size() for t in (self.gate, self.up, self.m_out, *self.projected))
+    def nbytes(self, with_output: bool = True) -> int:
+        tensors = (self.gate, self.up, *self.projected) + ((self.m_out,) if with_output else ())
+        return sum(t.numel() * t.element_size() for t in tensors if t is not None)
 
 
 def _attention_pass(state: _LayerState, run: BlockRun, hidden, cos, sin, kwargs: dict, factors: tuple, with_output):
@@ -253,23 +278,39 @@ def _attention_pass(state: _LayerState, run: BlockRun, hidden, cos, sin, kwargs:
         q_raw, k_raw, cos, sin, length, state.q_heads, state.kv_heads, state.head_dim, state.qk_eps, state.qk_scale
     )
     head_dim = state.head_dim
-    q = q.view(batch, length, -1, head_dim).transpose(1, 2)
-    k = k.view(batch, length, -1, head_dim).transpose(1, 2)
-    v = v.view(batch, length, -1, head_dim).transpose(1, 2)
     attention = state.attention
-    with torch.enable_grad():
-        q_leaf, k_leaf, v_leaf = (tensor.detach().requires_grad_(True) for tensor in (q, k, v))
-        out = state.attention_function()(
-            attention,
-            q_leaf,
-            k_leaf,
-            v_leaf,
-            None,
-            dropout=0.0,
-            scaling=attention.scaling,
-            sliding_window=attention.sliding_window,
-            **kwargs,
-        )[0]
+    fa3 = _fa3_function() if run.fa3 else None
+    token_major = fa3 is not None
+    if token_major:
+        # FlashAttention 3 on the token-major [B, S, heads, head_dim] views, the span transformers' wrapper attends:
+        # causal, and (window - 1) tokens back on a sliding layer.
+        q = q.view(batch, length, -1, head_dim)
+        k = k.view(batch, length, -1, head_dim)
+        v = v.view(batch, length, -1, head_dim)
+        window = attention.sliding_window
+        window_size = (window - 1, window - 1) if window is not None and length > window else (-1, -1)
+        with torch.enable_grad():
+            q_leaf, k_leaf, v_leaf = (tensor.detach().requires_grad_(True) for tensor in (q, k, v))
+            out = fa3(q_leaf, k_leaf, v_leaf, softmax_scale=attention.scaling, causal=True, window_size=window_size)
+            if isinstance(out, tuple):
+                out = out[0]
+    else:
+        q = q.view(batch, length, -1, head_dim).transpose(1, 2)
+        k = k.view(batch, length, -1, head_dim).transpose(1, 2)
+        v = v.view(batch, length, -1, head_dim).transpose(1, 2)
+        with torch.enable_grad():
+            q_leaf, k_leaf, v_leaf = (tensor.detach().requires_grad_(True) for tensor in (q, k, v))
+            out = state.attention_function()(
+                attention,
+                q_leaf,
+                k_leaf,
+                v_leaf,
+                None,
+                dropout=0.0,
+                scaling=attention.scaling,
+                sliding_window=attention.sliding_window,
+                **kwargs,
+            )[0]
     attended = out.detach().reshape(rows, -1)
     if not attended.is_contiguous():
         attended = attended.contiguous()
@@ -283,6 +324,7 @@ def _attention_pass(state: _LayerState, run: BlockRun, hidden, cos, sin, kwargs:
     kept = _AttentionKept(
         q_raw, k_raw, g, q_leaf, k_leaf, v_leaf, out, o_out, (q_projected, k_projected, v_projected, o_projected)
     )
+    kept.token_major = token_major
     return result, kept
 
 
@@ -325,9 +367,11 @@ def _attention_backward(state: _LayerState, run: BlockRun, hidden, cos, sin, kep
     )
     del grad_attended
     kept.out = kept.q_leaf = kept.k_leaf = kept.v_leaf = None
-    grad_q = grad_q.transpose(1, 2).reshape(rows, -1)
-    grad_k = grad_k.transpose(1, 2).reshape(rows, -1)
-    grad_v = grad_v.transpose(1, 2).reshape(rows, -1)
+    if not kept.token_major:
+        grad_q, grad_k, grad_v = (grad.transpose(1, 2) for grad in (grad_q, grad_k, grad_v))
+    grad_q = grad_q.reshape(rows, -1)
+    grad_k = grad_k.reshape(rows, -1)
+    grad_v = grad_v.reshape(rows, -1)
     grad_q = grad_q if grad_q.is_contiguous() else grad_q.contiguous()
     grad_k = grad_k if grad_k.is_contiguous() else grad_k.contiguous()
     grad_v = grad_v if grad_v.is_contiguous() else grad_v.contiguous()
@@ -360,7 +404,10 @@ def _attention_backward(state: _LayerState, run: BlockRun, hidden, cos, sin, kep
     return grad_hidden, factor_grads
 
 
-def _mlp_pass(state: _LayerState, run: BlockRun, hidden, factors: tuple, with_output):
+def _mlp_pass(state: _LayerState, run: BlockRun, hidden, factors: tuple, with_output, complete_only: bool = False):
+    """The MLP block's output ``hidden + n4(down(...))`` (``None`` without ``with_output``) and the set its backward
+    reads. ``complete_only`` (a backward that holds the down projection's result) rebuilds the adapted gate and up
+    projections alone: no SiLU product, no down projection."""
     batch, length, width = hidden.shape
     rows = batch * length
     x = hidden.reshape(rows, width)
@@ -374,6 +421,16 @@ def _mlp_pass(state: _LayerState, run: BlockRun, hidden, factors: tuple, with_ou
     up = torch.mm(normed, state.up.weight.t())
     del normed
     rate = _rate(state.down, run)
+    if complete_only:
+        if can_fuse_lora_swiglu(gate, up, (gate_projected, up_projected), (gate_up, up_up)):
+            lora_swiglu_dropout_(
+                gate, up, (gate_projected, up_projected), (gate_up, up_up), (state.gate.scaling, state.up.scaling),
+                run.seed, state.down.salt, rate, complete_only=True,
+            )
+        else:
+            _lora_add_(gate, gate_projected, gate_up, state.gate.scaling)
+            _lora_add_(up, up_projected, up_up, state.up.scaling)
+        return None, _MlpKept(gate, up, None, (gate_projected, up_projected, None))
     if can_fuse_lora_swiglu(gate, up, (gate_projected, up_projected), (gate_up, up_up)):
         product, down_in = lora_swiglu_dropout_(
             gate, up, (gate_projected, up_projected), (gate_up, up_up), (state.gate.scaling, state.up.scaling),
@@ -416,6 +473,8 @@ def _mlp_backward(state: _LayerState, run: BlockRun, hidden, kept: _MlpKept, gra
         down_in = swiglu_dropout(gate, up, run.seed, state.down.salt, rate, with_product=False)[1]
     else:
         down_in = product
+    if down_projected is None:
+        down_projected = torch.mm(down_in, down_down.t())
     grad_down_projected, grad_down_down, grad_down_up = _factor_grads(
         grad_m, down_in, down_projected, state.down, down_up, run
     )
@@ -508,6 +567,62 @@ class _MlpBlock(torch.autograd.Function):
         return (grad_hidden, None, None, *factor_grads)
 
 
+class _LayerBlock(torch.autograd.Function):
+    """The whole layer as one node: ``forward(hidden, state, run, cos, sin, kwargs, *attention factors, *MLP
+    factors)``. It saves the layer's input and the MLP's down projection result (``n4``'s input) always, and each
+    block's set where the run keeps it; the residual between the blocks is rebuilt in the backward from the input
+    and the attention's output projection result, bit for bit, instead of being held."""
+
+    @staticmethod
+    def forward(ctx, hidden, state, run, cos, sin, kwargs, *factors):
+        attention_factors = _as_dtype(factors[:8], state.dtype)
+        mlp_factors = _as_dtype(factors[8:], state.dtype)
+        middle, kept_attention = _attention_pass(state, run, hidden, cos, sin, kwargs, attention_factors, True)
+        out, kept_mlp = _mlp_pass(state, run, middle, mlp_factors, True)
+        del middle
+        index = state.index
+        if run.keep_attention[index]:
+            ctx.kept_attention = kept_attention
+        else:
+            run.attention_bytes = kept_attention.nbytes()
+            ctx.kept_attention = None
+        ctx.m_out = kept_mlp.m_out
+        if run.keep_mlp[index]:
+            ctx.kept_mlp = kept_mlp
+        else:
+            run.mlp_bytes = kept_mlp.nbytes(with_output=False)
+            ctx.kept_mlp = None
+        ctx.call = (state, run, cos, sin, kwargs)
+        ctx.save_for_backward(hidden, *factors)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        state, run, cos, sin, kwargs = ctx.call
+        hidden, *factors = ctx.saved_tensors
+        attention_factors = _as_dtype(factors[:8], state.dtype)
+        mlp_factors = _as_dtype(factors[8:], state.dtype)
+        kept_attention, ctx.kept_attention = ctx.kept_attention, None
+        kept_mlp, ctx.kept_mlp = ctx.kept_mlp, None
+        m_out, ctx.m_out = ctx.m_out, None
+        if kept_attention is None:
+            kept_attention = _attention_pass(state, run, hidden, cos, sin, kwargs, attention_factors, False)[1]
+        batch, length, width = hidden.shape
+        middle = rms_norm_residual(
+            kept_attention.o_out, state.n2.weight, state.n2.eps, hidden.reshape(batch * length, width)
+        ).view(batch, length, width)
+        if kept_mlp is None:
+            kept_mlp = _mlp_pass(state, run, middle, mlp_factors, False, complete_only=True)[1]
+        kept_mlp.m_out = m_out
+        del m_out
+        grad_middle, mlp_grads = _mlp_backward(state, run, middle, kept_mlp, grad_out, mlp_factors, True)
+        del middle, kept_mlp
+        grad_hidden, attention_grads = _attention_backward(
+            state, run, hidden, cos, sin, kept_attention, grad_middle, attention_factors, ctx.needs_input_grad[0]
+        )
+        return (grad_hidden, None, None, None, None, None, *attention_grads, *mlp_grads)
+
+
 def _lean_layer_forward(self, hidden_states, position_embeddings=None, attention_mask=None, position_ids=None,
                         cache=None, **kwargs):
     """The layer through its two blocks while a :class:`BlockRun` is set on it, its own forward otherwise."""
@@ -534,8 +649,9 @@ def _lean_layer_forward(self, hidden_states, position_embeddings=None, attention
     cos, sin = position_embeddings if position_embeddings is not None else (None, None)
     if hidden_states.grad_fn is None:
         hidden_states = hidden_states.detach()
-    hidden_states = _AttentionBlock.apply(hidden_states, state, run, cos, sin, passed, *state.attention_factors())
-    return _MlpBlock.apply(hidden_states, state, run, *state.mlp_factors())
+    return _LayerBlock.apply(
+        hidden_states, state, run, cos, sin, passed, *state.attention_factors(), *state.mlp_factors()
+    )
 
 
 def _plain_adapter(module: nn.Module, dtype: torch.dtype, salt: int) -> _Adapted | None:

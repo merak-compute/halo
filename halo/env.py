@@ -145,6 +145,12 @@ def lean_step_blocks_enabled() -> bool:
     return env_flag("HALO_LEAN_STEP_BLOCKS", True)
 
 
+def lean_step_fa3_enabled() -> bool:
+    """Whether the lean step's Glimmer blocks run their attention on FlashAttention 3 where it is installed (Hopper),
+    instead of the attention function the model resolved."""
+    return env_flag("HALO_LEAN_STEP_FA3", True)
+
+
 def lean_step_deferred_clip_enabled() -> bool:
     """Whether a run on the lean step hands its gradient clip's coefficient to an optimizer that applies it inside its
     own step (``defer_grad_scale``) instead of scaling every gradient in a pass of its own."""

@@ -25,6 +25,7 @@ def _jobs(config, rank: int, p: float, device: torch.device) -> list:
     from halo.kernels.glimmer_kernels import (  # noqa: PLC0415
         gate_backward_,
         gate_dropout,
+        lora_add_,
         qk_norm_rope,
         qk_norm_rope_backward_,
         rms_norm,
@@ -75,6 +76,7 @@ def _jobs(config, rank: int, p: float, device: torch.device) -> list:
             qk_norm_rope_backward_(q.clone(), k.clone(), q, k, c, c, _ROWS, heads, kv_heads, head_dim, 1e-5, 3.87)
 
     def gate():
+        lora_add_(zeros(_ROWS, hidden), zeros(_ROWS, rank), zeros(hidden, rank), 2.0)
         a, g = zeros(_ROWS, heads * head_dim), zeros(_ROWS, heads * head_dim)
         gate_dropout(a, g, seed, salts[0], p)
         gate_dropout(a, g, seed, salts[0], p, with_out=p == 0.0)
@@ -84,6 +86,10 @@ def _jobs(config, rank: int, p: float, device: torch.device) -> list:
         lora_swiglu_dropout_(
             zeros(_ROWS, wide), zeros(_ROWS, wide), (zeros(_ROWS, rank),) * 2, (zeros(wide, rank),) * 2, (1.0, 1.0),
             seed, salts[0], p, True,
+        )
+        lora_swiglu_dropout_(
+            zeros(_ROWS, wide), zeros(_ROWS, wide), (zeros(_ROWS, rank),) * 2, (zeros(wide, rank),) * 2, (1.0, 1.0),
+            seed, salts[0], p, complete_only=True,
         )
         if p > 0.0:
             swiglu_dropout(zeros(_ROWS, wide), zeros(_ROWS, wide), seed, salts[0], p, with_product=False)

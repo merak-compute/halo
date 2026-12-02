@@ -217,25 +217,27 @@ def lora_swiglu_dropout_(
     salt: int,
     p: float,
     with_product: bool = True,
+    complete_only: bool = False,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """``gate`` and ``up`` (the base projections, rounded) completed in place with their adapters' terms, then the
     SiLU product and (where ``p > 0``) its dropped copy, in one pass. Returns ``(product, dropped)``; ``dropped`` is
-    ``None`` at ``p == 0`` (the adapter then reads the product). The operands must pass :func:`can_fuse_lora_swiglu`."""
+    ``None`` at ``p == 0`` (the adapter then reads the product). ``complete_only`` writes the completed ``gate`` and
+    ``up`` alone. The operands must pass :func:`can_fuse_lora_swiglu`."""
     _check(gate, seed)
     if not can_fuse_lora_swiglu(gate, up, lefts, rights):
         raise ValueError("lora_swiglu_dropout_ got operands can_fuse_lora_swiglu refuses")
     n_rows, n_cols = gate.shape
-    with_dropped = p > 0.0
+    with_dropped = p > 0.0 and not complete_only
     dropped = torch.empty_like(gate) if with_dropped else None
-    product = torch.empty_like(gate) if (with_product or not with_dropped) else None
+    product = torch.empty_like(gate) if (not complete_only and (with_product or not with_dropped)) else None
     grid, row_axis = tile_grid(n_rows, n_cols, _LORA_FORWARD_TILE_ROWS, _LORA_FORWARD_TILE_COLS)
     _lora_swiglu_dropout_kernel[grid](
         gate,
         up,
         *lefts,
         *rights,
-        product if product is not None else dropped,
-        dropped if dropped is not None else product,
+        product if product is not None else (dropped if dropped is not None else gate),
+        dropped if dropped is not None else (product if product is not None else gate),
         seed,
         salt,
         n_rows,
