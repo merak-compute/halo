@@ -14,6 +14,9 @@ and how often a tensor is passed over:
   input), and its backward then rebuilds nothing.
 - The input gradient of a projection accumulates in the GEMMs (``addmm_``); the adapters' shares are formed, passed
   through their dropouts' backward and summed in one kernel, for all the projections that read one tensor.
+- The SiLU product and the dropped copy the down projection's adapter reads are written by one kernel, and that
+  adapter's share of the product's gradient joins the SiLU-mul's backward (:mod:`halo.kernels.seeded_swiglu`): the
+  widest tensors of the layer are passed over once less in each direction.
 
 The function is the layer's own: ``h + o(attention(q, k, v))`` then ``h + down(silu(gate) * up)``, each projection
 ``W x + scaling * B A dropout(x)``. The forward's values are the eager layer's bit for bit with the dropouts off (each
@@ -31,7 +34,7 @@ from types import MethodType
 import torch
 import torch.nn as nn
 
-from halo.env import lean_step_low_rank_add_enabled
+from halo.env import lean_step_fused_swiglu_enabled, lean_step_low_rank_add_enabled
 from halo.kernels.rms_norm_backward import rms_norm_backward_
 from halo.kernels.seeded_dropout import (
     can_add_low_rank_dropouts,
@@ -41,6 +44,12 @@ from halo.kernels.seeded_dropout import (
     seeded_dropout_add_,
     seeded_dropouts,
     seeded_dropouts_add_,
+)
+from halo.kernels.seeded_swiglu import (
+    can_add_low_rank_dropout_into_swiglu_backward,
+    can_fuse_swiglu,
+    low_rank_dropout_add_swiglu_backward_,
+    swiglu_dropout,
 )
 
 logger = logging.getLogger(__name__)
@@ -61,6 +70,7 @@ class BlockRun:
         self.seed = seed
         self.dropout = True
         self.low_rank_add = lean_step_low_rank_add_enabled()
+        self.fused_swiglu = lean_step_fused_swiglu_enabled()
         self.keep_attention = [False] * layers
         self.keep_mlp = [False] * layers
         self.keep_inputs = [False] * layers
@@ -274,11 +284,33 @@ def _input_grad(
     return grad_x
 
 
+def _activated(state: _LayerState, run: BlockRun, gate, up, with_product: bool):
+    """``(silu(gate) * up, what the down projection's adapter reads of it)``, the product ``None`` where
+    ``with_product`` is off and the adapter's dropout on (its dropped copy is then all a caller needs): one kernel
+    for both where the dropout is on."""
+    from liger_kernel.ops.swiglu import swiglu_forward  # noqa: PLC0415 — optional dependency
+
+    rate = state.down.p if run.dropout else 0.0
+    if rate > 0.0 and run.fused_swiglu and can_fuse_swiglu(gate, up):
+        return swiglu_dropout(gate, up, run.seed, state.down.salt, rate, with_product)
+    activated = swiglu_forward(gate, up)[2]
+    return activated, _dropped(activated, (state.down,), run)[0]
+
+
 def _attention_pass(
-    state: _LayerState, run: BlockRun, hidden, cos, sin, kwargs: dict, factors: tuple, with_inputs: bool
+    state: _LayerState,
+    run: BlockRun,
+    hidden,
+    cos,
+    sin,
+    kwargs: dict,
+    factors: tuple,
+    with_inputs: bool,
+    with_output: bool = True,
 ):
     """The attention block's output ``hidden + o(attention(...))`` and the set its backward reads, with what its
-    adapters read where ``with_inputs``."""
+    adapters read where ``with_inputs``. Without ``with_output`` (a backward rebuilding its set) the output is
+    ``None`` and the output projection's base product, which no backward reads, is not formed."""
     from liger_kernel.ops.rope import rope_forward  # noqa: PLC0415 — optional dependency
 
     batch, length, width = hidden.shape
@@ -317,8 +349,11 @@ def _attention_pass(
         )[0]
     attended = out.detach().reshape(batch * length, -1)
     o_dropped = _dropped(attended, (state.o,), run)[0]
-    result, o_projected = _project(attended, o_dropped, state.o, o_down, o_up)
-    result.add_(x)
+    if with_output:
+        result, o_projected = _project(attended, o_dropped, state.o, o_down, o_up)
+        result = result.add_(x).view(batch, length, width)
+    else:
+        result, o_projected = None, torch.mm(o_dropped, o_down.t())
     inputs_bytes += _storage_bytes((o_dropped,), shared=(out,))
     kept = _AttentionKept(
         q_raw,
@@ -333,7 +368,7 @@ def _attention_pass(
         _AdapterInputs((*qkv_dropped, o_dropped), scale) if with_inputs else None,
         inputs_bytes,
     )
-    return result.view(batch, length, width), kept
+    return result, kept
 
 
 def _attention_backward(
@@ -397,11 +432,11 @@ def _attention_backward(
     return grad_hidden, factor_grads
 
 
-def _mlp_pass(state: _LayerState, run: BlockRun, hidden, factors: tuple, with_inputs: bool):
+def _mlp_pass(state: _LayerState, run: BlockRun, hidden, factors: tuple, with_inputs: bool, with_output: bool = True):
     """The MLP block's output ``hidden + down(silu(gate) * up)`` and the set its backward reads, with what its
-    adapters read where ``with_inputs``."""
-    from liger_kernel.ops.swiglu import swiglu_forward  # noqa: PLC0415 — optional dependency
-
+    adapters read where ``with_inputs``. Without ``with_output`` (a backward rebuilding its set) the output is
+    ``None`` and the down projection's base product, a third of the block's forward GEMM work that no backward
+    reads, is not formed."""
     batch, length, width = hidden.shape
     x = hidden.reshape(batch * length, width)
     gate_down, gate_up, up_down, up_up, down_down, down_up = factors
@@ -413,11 +448,13 @@ def _mlp_pass(state: _LayerState, run: BlockRun, hidden, factors: tuple, with_in
     if not with_inputs:
         gate_up_dropped = None
     del normed
-    activated = swiglu_forward(gate, up)[2]
-    down_dropped = _dropped(activated, (state.down,), run)[0]
-    result, down_projected = _project(activated, down_dropped, state.down, down_down, down_up)
+    activated, down_dropped = _activated(state, run, gate, up, with_output)
+    if with_output:
+        result, down_projected = _project(activated, down_dropped, state.down, down_down, down_up)
+        result = result.add_(x).view(batch, length, width)
+    else:
+        result, down_projected = None, torch.mm(down_dropped, down_down.t())
     del activated
-    result.add_(x)
     inputs_bytes += _storage_bytes((down_dropped,))
     kept = _MlpKept(
         gate,
@@ -426,11 +463,11 @@ def _mlp_pass(state: _LayerState, run: BlockRun, hidden, factors: tuple, with_in
         _AdapterInputs((*gate_up_dropped, down_dropped), scale) if with_inputs else None,
         inputs_bytes,
     )
-    return result.view(batch, length, width), kept
+    return result, kept
 
 
 def _mlp_backward(state: _LayerState, run: BlockRun, hidden, kept: _MlpKept, grad_out, factors: tuple, needs_input: bool):
-    from liger_kernel.ops.swiglu import swiglu_backward, swiglu_forward  # noqa: PLC0415 — optional dependency
+    from liger_kernel.ops.swiglu import swiglu_backward  # noqa: PLC0415 — optional dependency
 
     batch, length, width = hidden.shape
     rows = batch * length
@@ -445,18 +482,29 @@ def _mlp_backward(state: _LayerState, run: BlockRun, hidden, kept: _MlpKept, gra
     if inputs is not None:
         down_dropped = inputs.dropped[2]
     else:
-        activated = swiglu_forward(gate, up)[2]
-        down_dropped = _dropped(activated, (state.down,), run)[0]
-        del activated
+        down_dropped = _activated(state, run, gate, up, False)[1]
     grad_down_projected, grad_down_down, grad_down_up = _factor_grads(
         grad, down_dropped, down_projected, state.down, down_up
     )
     del down_dropped
-    grad_activated = _input_grad((grad,), (grad_down_projected,), (state.down,), (down_down,), run)
-    del grad_down_projected
-    # Written over the gate and up projections themselves.
-    grad_gate, grad_up = swiglu_backward(gate, up, grad_activated)
-    del grad_activated, gate, up
+    # Both gradients are written over the gate and up projections themselves.
+    rate = state.down.p if run.dropout else 0.0
+    if (
+        rate > 0.0
+        and run.fused_swiglu
+        and run.low_rank_add
+        # The product's gradient has the gate's shape, dtype and layout.
+        and can_add_low_rank_dropout_into_swiglu_backward(gate, grad_down_projected, down_down, gate, up)
+    ):
+        # The adapter's share joins the base product inside the kernel that runs the SiLU-mul's backward.
+        grad_activated = torch.mm(grad, state.down.weight)
+        grad_gate, grad_up = low_rank_dropout_add_swiglu_backward_(
+            grad_activated, grad_down_projected, down_down, gate, up, run.seed, state.down.salt, rate
+        )
+    else:
+        grad_activated = _input_grad((grad,), (grad_down_projected,), (state.down,), (down_down,), run)
+        grad_gate, grad_up = swiglu_backward(gate, up, grad_activated)
+    del grad_activated, grad_down_projected, gate, up
     readers = (state.gate, state.up)
     if inputs is not None:
         (gate_dropped, up_dropped), scale = inputs.dropped[:2], inputs.scale
@@ -505,7 +553,7 @@ class _AttentionBlock(torch.autograd.Function):
         kept, ctx.kept = ctx.kept, None
         if kept is None:
             # With the adapters' inputs, which the pass builds anyway and the backward below then does not rebuild.
-            kept = _attention_pass(state, run, hidden, cos, sin, kwargs, factors, run.recompute_inputs)[1]
+            kept = _attention_pass(state, run, hidden, cos, sin, kwargs, factors, run.recompute_inputs, False)[1]
         grad_hidden, factor_grads = _attention_backward(
             state, run, hidden, cos, sin, kept, grad_out, factors, ctx.needs_input_grad[0]
         )
@@ -534,7 +582,7 @@ class _MlpBlock(torch.autograd.Function):
         hidden, *factors = ctx.saved_tensors
         kept, ctx.kept = ctx.kept, None
         if kept is None:
-            kept = _mlp_pass(state, run, hidden, factors, run.recompute_inputs)[1]
+            kept = _mlp_pass(state, run, hidden, factors, run.recompute_inputs, False)[1]
         grad_hidden, factor_grads = _mlp_backward(
             state, run, hidden, kept, grad_out, factors, ctx.needs_input_grad[0]
         )

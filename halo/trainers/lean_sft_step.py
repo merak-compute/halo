@@ -77,6 +77,8 @@ _FUSED_CHECK_ROWS = 64
 _GRAPH_HEADROOM_BYTES = 2 << 30
 # The row length from which a kept attention set saves more recompute per byte than a kept MLP set.
 _ATTENTION_FIRST_ROW_LENGTH = 8192
+# The least allocated-to-reserved ratio a block plan's budget is scaled by.
+_MIN_ALLOCATED_SHARE = 0.95
 # Shapes whose plan is kept; a run with more distinct shapes than this re-measures the oldest.
 _MAX_PLANS = 64
 # A run whose shapes keep changing stops capturing after this many captures.
@@ -840,7 +842,11 @@ class LeanSFTStep:
         free, total = torch.cuda.mem_get_info()
         non_torch = max(0, (total - free) - torch.cuda.memory_reserved())
         device_share = int(total * DENSE_BUDGET_FRACTION * self._budget_scale) - non_torch
-        budget = device_share * peak // max(reserved, peak, 1)
+        # The measured step runs on an emptied cache, and the blocks' transients leave its reserved bytes well above
+        # its peak (17.3 against 15.2 GiB at 16384 tokens) where a planned step's sit within 1 GiB of it (57.9
+        # against 57.6): the ratio is taken as measured only down to a floor.
+        allocated_share = max(peak / max(reserved, peak, 1), _MIN_ALLOCATED_SHARE)
+        budget = int(device_share * allocated_share)
         base = peak + self._pending_optimizer_bytes(trainer)
         room = max(0, budget - base)
         if row_length >= _ATTENTION_FIRST_ROW_LENGTH:

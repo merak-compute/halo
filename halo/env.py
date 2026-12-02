@@ -157,6 +157,13 @@ def lean_step_low_rank_add_enabled() -> bool:
     return env_flag("HALO_LEAN_STEP_LOW_RANK_ADD", True)
 
 
+def lean_step_fused_swiglu_enabled() -> bool:
+    """Whether the lean step's MLP blocks run the SiLU-mul and the dropout of the adapter reading its product as one
+    kernel in the forward, and that adapter's input-gradient add and the SiLU-mul's backward as one in the backward
+    (:mod:`halo.kernels.seeded_swiglu`), instead of the separate kernels (same values)."""
+    return env_flag("HALO_LEAN_STEP_FUSED_SWIGLU", True)
+
+
 def lean_step_deferred_clip_enabled() -> bool:
     """Whether a run on the lean step hands its gradient clip's coefficient to an optimizer that applies it inside its
     own step (``defer_grad_scale``) instead of scaling every gradient in a pass of its own."""
