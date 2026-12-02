@@ -54,6 +54,7 @@ _ROW_WD_FACTOR = tl.constexpr(5)
 # is off by that rounding over 1 - beta (1.3e-5 relative at beta2 0.999), which the bias correction does not cancel.
 _ROW_ONE_MINUS_BETA1 = tl.constexpr(6)
 _ROW_ONE_MINUS_BETA2 = tl.constexpr(7)
+_HPARAM_ROWS = _ROW_ONE_MINUS_BETA2.value + 1
 # Each program binary-searches its launch's first-program row, one probe per halving: 8 probes at this cap.
 _MAX_TENSORS_PER_LAUNCH = 256
 # H100, B200 and B300, where the multi-tensor launch is measured. Elsewhere each launch steps one tensor at
@@ -249,10 +250,10 @@ def _specialization(divisible: Iterable[tuple[bool, ...]]) -> dict[str, bool]:
 def _fused_update(p: Tensor, name: str, state: dict, group: dict) -> _FusedUpdate:
     tensors = (to_local(p), to_local(p.grad), to_local(state["exp_avg"]), to_local(state["exp_avg_sq"]))
     step = state["step"]
-    # The kernel derives both noise streams from the first seed.
-    seed = sr_seed_pair(_SR_KEY, step, sr_param_index(name))[0]
     beta1, beta2 = group["betas"]
     hparams = (*_step_hparams(group, step), 1.0 - beta1, 1.0 - beta2)
+    # The kernel derives both noise streams from the first seed.
+    seed = sr_seed_pair(_SR_KEY, step, sr_param_index(name))[0]
     return _FusedUpdate(p, tensors, hparams, seed, _divisibility(tensors))
 
 

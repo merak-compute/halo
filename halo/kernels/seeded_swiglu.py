@@ -20,7 +20,7 @@ from halo.kernels.seeded_dropout import (
     _BLOCK,
     _NUM_WARPS,
     _check,
-    _keep_lanes,
+    _keep,
     _masked_low_rank_term,
     can_add_low_rank_dropouts,
     dropout_threshold,
@@ -54,7 +54,7 @@ def _swiglu_dropout_kernel(
     lane = tl.arange(0, QUARTER)
     offsets = pid.to(tl.int64) * BLOCK + (lane[:, None] * 4 + tl.arange(0, 4)[None, :])
     mask = offsets < n_elements
-    keep = _keep_lanes(seed_ptr, salt, pid * QUARTER + lane, threshold, QUARTER)
+    keep = _keep(seed_ptr, salt, offsets, threshold)
     gate = tl.load(gate_ptr + offsets, mask=mask, other=0).to(tl.float32)
     up = tl.load(up_ptr + offsets, mask=mask, other=0)
     # Liger's expression, rounding included: silu in fp32, cast to the activations' dtype, times up in that dtype.
@@ -88,12 +88,11 @@ def _low_rank_dropout_add_swiglu_backward_kernel(
     cols = first_col + tl.arange(0, BLOCK_C)
     row_mask = rows < n_rows
     col_mask = cols < n_cols
-    lanes = ((rows[:, None] * n_cols + first_col) // 4 + tl.arange(0, BLOCK_C // 4)[None, :]).to(tl.int32)
+    offsets = rows[:, None] * n_cols + cols[None, :]
     term = _masked_low_rank_term(
-        left_ptr, right_ptr, seed_ptr, salt, rows, cols, row_mask, col_mask, n_cols, threshold, lanes,
+        left_ptr, right_ptr, seed_ptr, salt, rows, cols, row_mask, col_mask, n_cols, threshold, offsets,
         RANK, BLOCK_M, BLOCK_C,
     )
-    offsets = rows[:, None] * n_cols + cols[None, :]
     mask = row_mask[:, None] & col_mask[None, :]
     acc = tl.load(acc_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
     # The product's gradient as the separate add stores it and the separate backward loads it.
@@ -164,16 +163,13 @@ def _lora_swiglu_dropout_kernel(
     up = (tl.load(up_ptr + offsets, mask=mask, other=0.0).to(tl.float32) + up_term).to(dtype)
     tl.store(gate_ptr + offsets, gate, mask=mask)
     tl.store(up_ptr + offsets, up, mask=mask)
-    lanes = ((rows[:, None] * n_cols + first_col) // 4 + tl.arange(0, BLOCK_C // 4)[None, :]).to(tl.int32)
-    seed = tl.load(seed_ptr) + salt
-    r0, r1, r2, r3 = tl.randint4x(seed, lanes)
-    bits = tl.reshape(tl.join(tl.join(r0, r1), tl.join(r2, r3)), (BLOCK_M, BLOCK_C)).to(tl.uint32, bitcast=True)
+    keep = _keep(seed_ptr, salt, offsets, threshold)
     gate = gate.to(tl.float32)
     # Liger's expression, rounding included: silu in fp32, cast to the activations' dtype, times up in that dtype.
     product = (gate * tl.sigmoid(gate)).cast(up.dtype) * up
     if WITH_PRODUCT:
         tl.store(product_ptr + offsets, product, mask=mask)
-    dropped = tl.where(bits >= threshold.to(tl.uint32), product.to(tl.float32) * scale, 0.0)
+    dropped = tl.where(keep, product.to(tl.float32) * scale, 0.0)
     tl.store(dropped_ptr + offsets, dropped.to(dropped_ptr.dtype.element_ty), mask=mask)
 
 
@@ -188,7 +184,7 @@ def can_fuse_lora_swiglu(
 ) -> bool:
     """Whether :func:`lora_swiglu_dropout_` takes these operands: ``gate`` and ``up`` as :func:`can_fuse_swiglu`
     takes them, each adapter's ``[rows, r]`` projection and ``[cols, r]`` up factor of one rank (a power of two from
-    16) and dtype, contiguous, and a column count the Philox lanes divide."""
+    16) and dtype, contiguous, and a column count four divides."""
     if not can_fuse_swiglu(gate, up) or gate.dim() != 2 or len(lefts) != 2 or len(rights) != 2:
         return False
     n_rows, n_cols = gate.shape

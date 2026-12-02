@@ -40,13 +40,14 @@ from halo.env import (
     lean_step_fused_norm_rope_enabled,
     lean_step_fused_residual_enabled,
     lean_step_fused_swiglu_enabled,
+    lean_step_grads_in_place_enabled,
     lean_step_low_rank_add_enabled,
 )
 from halo.kernels.qk_norm_rope import can_fuse_qk_norm_rope, qk_norm_rope, qk_norm_rope_backward_
 from halo.kernels.rms_norm_backward import rms_norm_backward_
 from halo.kernels.seeded_dropout import (
-    can_add_lora_residual,
     can_add_low_rank_dropouts,
+    can_add_lora_residual,
     lora_residual_add_,
     low_rank_dropouts_add_,
     salt_of,
@@ -86,7 +87,10 @@ class BlockRun:
         self.fused_norm_rope = lean_step_fused_norm_rope_enabled()
         self.fused_lora_swiglu = lean_step_fused_lora_swiglu_enabled()
         self.fused_residual = lean_step_fused_residual_enabled()
-        self.batched = lean_step_batched_lora_enabled()
+        # Set by the caller around a backward whose adapter gradients may be added into those already in place (an
+        # eager row group's): each is then added inside its GEMM and the block returns none for autograd to add.
+        self.accumulate = False
+        self.grads_in_place = lean_step_grads_in_place_enabled()
         self.keep_attention = [False] * layers
         self.keep_mlp = [False] * layers
         self.keep_inputs = [False] * layers
@@ -139,6 +143,8 @@ class _LayerState:
         self.dtype = self.q.weight.dtype
         self.norm_rope_fusable = _llama_head_norms(self.q_norm, self.k_norm, self.head_dim, self.dtype)
         self.run: BlockRun | None = None
+        # The stacked factors of the projections that read one tensor (:func:`_restack`), where restacked.
+        self.qkv_down = self.gate_up_down = self.gate_up_up = None
 
     def attention_function(self):
         """The registered function the attention module itself would call now."""
@@ -198,7 +204,8 @@ class _AdapterInputs:
 
 
 def _storage_bytes(tensors: tuple[torch.Tensor, ...], shared: tuple[torch.Tensor, ...] = ()) -> int:
-    """The bytes ``tensors`` hold, each storage counted once and none that a tensor of ``shared`` holds too."""
+    """The bytes ``tensors`` hold, each storage counted once and whole (slices of one buffer hold all of it), and none
+    that a tensor of ``shared`` holds too."""
     held = {tensor.untyped_storage()._cdata for tensor in shared}
     sizes = {
         tensor.untyped_storage()._cdata: tensor.untyped_storage().nbytes()
@@ -206,32 +213,6 @@ def _storage_bytes(tensors: tuple[torch.Tensor, ...], shared: tuple[torch.Tensor
         if tensor.untyped_storage()._cdata not in held
     }
     return sum(sizes.values())
-
-
-def _stacked(tensors: tuple[torch.Tensor, ...]) -> torch.Tensor | None:
-    """One ``[n, ...]`` view of ``tensors`` where they are the consecutive slices of one buffer (the outputs of a
-    multi-output kernel or a batched GEMM, restacked adapter factors), else ``None``."""
-    first = tensors[0]
-    storage, start, step = first.untyped_storage()._cdata, first.storage_offset(), first.numel()
-    for index, tensor in enumerate(tensors):
-        if (
-            tensor.shape != first.shape
-            or not tensor.is_contiguous()
-            or tensor.untyped_storage()._cdata != storage
-            or tensor.storage_offset() != start + index * step
-        ):
-            return None
-    return first.as_strided((len(tensors), *first.shape), (step, *first.stride()))
-
-
-def _restack(params: list[nn.Parameter]) -> None:
-    """Move same-shaped parameters into the consecutive slices of one buffer, which each then holds in place of its
-    own storage, so that a batched GEMM takes them as one operand without a copy."""
-    if len({(param.shape, param.dtype, param.device) for param in params}) != 1:
-        return
-    buffer = torch.stack([param.data for param in params])
-    for index, param in enumerate(params):
-        param.data = buffer[index]
 
 
 @dataclass
@@ -292,43 +273,97 @@ def _rms_backward_(
     return rms_norm_backward_(grad, x, norm.weight, scale[0], norm.offset, skip)
 
 
-def _project(x: torch.Tensor, projected: torch.Tensor, adapted: _Adapted, up: torch.Tensor) -> torch.Tensor:
-    """``W x + scaling * B projected`` of ``[rows, in]`` rows, ``projected`` the adapter's rank-r projection
-    ``A dropout(x)`` (:func:`_projections`).
+def _project(
+    x: torch.Tensor,
+    dropped: torch.Tensor,
+    adapted: _Adapted,
+    down: torch.Tensor,
+    up: torch.Tensor,
+    residual: torch.Tensor | None = None,
+    run: BlockRun | None = None,
+    projected: torch.Tensor | None = None,
+):
+    """``W x + scaling * B A dropped`` of ``[rows, in]`` rows (plus ``residual``, in one kernel with the adapter's
+    term where the run allows), ``dropped`` the adapter's ``dropout(x)`` (:func:`_dropped`), and the rank-r
+    projection ``A dropped`` (formed here unless given).
 
     The base product is rounded to the activations' dtype before the adapter's product is added, as PEFT's forward
     rounds it: an adapter term under half a unit in the last place of the base output is then lost, as it is there.
     Accumulating the base product onto the adapter's instead keeps such terms on average, which is the more exact sum
     and measurably another training run: the loss of the first steps after initialization falls 2% faster
     (measured at 1024, 16384 and 65536 tokens)."""
-    return torch.mm(x, adapted.weight.t()).addmm_(projected, up.t(), alpha=adapted.scaling)
-
-
-def _projections(dropped: tuple[torch.Tensor, ...], downs: tuple[torch.Tensor, ...], run: BlockRun) -> tuple:
-    """Each adapter's rank-r projection ``A dropped``: one batched GEMM where the dropped inputs are the slices of one
-    buffer and the factors of another (:func:`_stacked`), which a pass of a few thousand rows spends on launches."""
-    if run.batched and len(dropped) > 1:
-        rows, factors = _stacked(dropped), _stacked(downs)
-        if rows is not None and factors is not None:
-            return torch.bmm(rows, factors.transpose(1, 2)).unbind(0)
-    return tuple(torch.mm(rows, down.t()) for rows, down in zip(dropped, downs, strict=True))
-
-
-def _project_onto(residual, x, dropped, adapted: _Adapted, down, up, run: BlockRun):
-    """``residual + _project(x, A dropped, ...)`` and the rank-r projection ``A dropped``: the adapter's term and the
-    residual join the base product in one kernel where it takes them (the same bits)."""
-    projected = torch.mm(dropped, down.t())
+    if projected is None:
+        projected = torch.mm(dropped, down.t())
     out = torch.mm(x, adapted.weight.t())
-    if run.fused_residual and can_add_lora_residual(out, projected, up, residual):
-        lora_residual_add_(out, projected, up, adapted.scaling, residual)
-    else:
-        out.addmm_(projected, up.t(), alpha=adapted.scaling).add_(residual)
+    if residual is not None and run.fused_residual and can_add_lora_residual(out, projected, up, residual):
+        return lora_residual_add_(out, projected, up, adapted.scaling, residual), projected
+    out.addmm_(projected, up.t(), alpha=adapted.scaling)
+    if residual is not None:
+        out.add_(residual)
     return out, projected
+
+
+def _weight_grad(param: torch.Tensor, left: torch.Tensor, right: torch.Tensor, alpha: float, run: BlockRun):
+    """``alpha * left @ right``, the gradient of the adapter factor ``param``: added into ``param.grad`` inside the
+    GEMM (``None`` returned) where the run accumulates and one is in place, else formed."""
+    held = param.grad if run.accumulate else None
+    if held is not None and held.dtype == left.dtype and held.is_contiguous() and held.shape == param.shape:
+        held.addmm_(left, right, alpha=alpha)
+        return None
+    if alpha == 1.0:
+        return torch.mm(left, right)
+    return torch.addmm(param, left, right, beta=0, alpha=alpha)
+
+
+def _stacked(tensors: tuple[torch.Tensor, ...]) -> torch.Tensor | None:
+    """The contiguous ``[n, ...]`` tensor whose consecutive slices ``tensors`` are, or ``None``."""
+    first = tensors[0]
+    base = first._base
+    if base is None or not base.is_contiguous() or tuple(base.shape) != (len(tensors), *first.shape):
+        return None
+    step = first.numel() * first.element_size()
+    if all(t.data_ptr() == base.data_ptr() + i * step for i, t in enumerate(tensors)):
+        return base
+    return None
+
+
+def _restack(weights: list[torch.Tensor]) -> torch.Tensor | None:
+    """Same-shaped factors moved into the slices of one ``[n, ...]`` buffer (returned) for batched GEMMs."""
+    first = weights[0]
+    if any(w.shape != first.shape or w.dtype != first.dtype or w.device != first.device for w in weights):
+        return None
+    with torch.no_grad():
+        stack = torch.stack([w.detach() for w in weights])
+        for weight, part in zip(weights, stack.unbind(0), strict=True):
+            weight.data = part
+    return stack
+
+
+def _factor_stack(stack: torch.Tensor | None, factors: tuple[torch.Tensor, ...]) -> torch.Tensor | None:
+    """``stack`` (:func:`_restack`) while ``factors`` still live in its slices, in order."""
+    if stack is None:
+        return None
+    step = stack[0].numel() * stack.element_size()
+    ok = all(factor.data_ptr() == stack.data_ptr() + i * step for i, factor in enumerate(factors))
+    return stack if ok else None
+
+
+def _batched_projected(dropped: tuple[torch.Tensor, ...], stack: torch.Tensor | None):
+    """Every ``A_j dropped_j`` in one batched GEMM where inputs and factors are stacked; else ``None``."""
+    inputs = _stacked(dropped) if stack is not None else None
+    if inputs is None:
+        return None
+    return torch.bmm(inputs, stack.transpose(1, 2)).unbind(0)
+
+
+def _holds_grads(run: BlockRun, adapteds: tuple[_Adapted, ...]) -> bool:
+    """Whether some factor of ``adapteds`` takes its gradient in place (:func:`_weight_grad`) in this backward."""
+    return run.accumulate and any(a.down.weight.grad is not None or a.up.weight.grad is not None for a in adapteds)
 
 
 def _dropped(x: torch.Tensor, adapteds: tuple[_Adapted, ...], run: BlockRun) -> tuple[torch.Tensor, ...]:
     """``dropout(x)`` as each of the projections ``adapteds`` reads it, ``x`` itself where a dropout is off: one kernel
-    for all of them where they drop at one rate, each under its own mask."""
+    for all of them where they drop at one rate, each under its own mask, written as slices of one buffer."""
     rates = [adapted.p if run.dropout else 0.0 for adapted in adapteds]
     if not any(rates):
         return (x,) * len(adapteds)
@@ -340,56 +375,35 @@ def _dropped(x: torch.Tensor, adapteds: tuple[_Adapted, ...], run: BlockRun) -> 
     )
 
 
-def _factor_grads(grad: torch.Tensor, dropped: torch.Tensor, projected: torch.Tensor, adapted: _Adapted, up):
+def _factor_grads(
+    grad: torch.Tensor,
+    dropped: torch.Tensor,
+    projected: torch.Tensor,
+    adapted: _Adapted,
+    up,
+    run: BlockRun,
+    out: torch.Tensor | None = None,
+):
     """``(grad of the rank-r projection, grad of A, grad of B)`` of :func:`_project` from the ``[rows, out]`` gradient
-    of its output. The scale rides the GEMMs (``beta=0`` ignores the first operand, which only gives the shape)."""
+    of its output, A's and B's ``None`` where :func:`_weight_grad` added them in place. The scale rides the GEMMs
+    (``beta=0`` ignores the first operand, which only gives the shape). With ``out`` (a slice of a stacked buffer)
+    the projection's gradient is written there and A's is left to one batched GEMM (``None`` here)."""
+    if out is not None:
+        torch.addmm(projected, grad, up, beta=0, alpha=adapted.scaling, out=out)
+        return out, None, _weight_grad(adapted.up.weight, grad.t(), projected, adapted.scaling, run)
     grad_projected = torch.addmm(projected, grad, up, beta=0, alpha=adapted.scaling)
-    grad_up = torch.addmm(up, grad.t(), projected, beta=0, alpha=adapted.scaling)
-    grad_down = torch.mm(grad_projected.t(), dropped)
+    grad_up = _weight_grad(adapted.up.weight, grad.t(), projected, adapted.scaling, run)
+    grad_down = _weight_grad(adapted.down.weight, grad_projected.t(), dropped, 1.0, run)
     return grad_projected, grad_down, grad_up
 
 
-# The most rows at which the rank-r projections' gradients of two wide outputs take one batched GEMM (measured on an
-# H100: 28% faster at 1024 rows, slower than two past 8192).
+# The most rows at which the rank-r projections' gradients of two wide outputs take one batched GEMM.
 _BATCHED_PROJECTION_GRAD_ROWS = 8192
 
 
-def _factor_grads_of(
-    grads: tuple[torch.Tensor, ...],
-    dropped: tuple[torch.Tensor, ...],
-    projected: tuple[torch.Tensor, ...],
-    adapteds: tuple[_Adapted, ...],
-    ups: tuple[torch.Tensor, ...],
-    run: BlockRun,
-) -> tuple[tuple, tuple, tuple]:
-    """:func:`_factor_grads` for the adapters reading one tensor, as ``(grads of the rank-r projections, grads of
-    the A factors, grads of the B factors)``: batched GEMMs wherever the operands of a kind are the slices of one
-    buffer (:func:`_stacked`), the same products one launch each otherwise."""
-    count, scaling = len(grads), adapteds[0].scaling
-    wide = factors = kept = None
-    if run.batched and count > 1 and all(adapted.scaling == scaling for adapted in adapteds):
-        wide, factors, kept = _stacked(grads), _stacked(ups), _stacked(projected)
-    if wide is not None and factors is not None and kept is not None:
-        grads_up = torch.baddbmm(factors, wide.transpose(1, 2), kept, beta=0, alpha=scaling).unbind(0)
-    else:
-        wide = None
-        grads_up = tuple(
-            torch.addmm(up, grad.t(), rows, beta=0, alpha=adapted.scaling)
-            for up, grad, rows, adapted in zip(ups, grads, projected, adapteds, strict=True)
-        )
-    if wide is not None and wide.shape[1] <= _BATCHED_PROJECTION_GRAD_ROWS:
-        buffer = torch.baddbmm(kept, wide, factors, beta=0, alpha=scaling)
-    else:
-        buffer = projected[0].new_empty((count, *projected[0].shape))
-        for index, (grad, up, adapted) in enumerate(zip(grads, ups, adapteds, strict=True)):
-            buffer[index].addmm_(grad, up, beta=0, alpha=adapted.scaling)
-    grads_projected = buffer.unbind(0)
-    rows = _stacked(dropped) if run.batched and count > 1 else None
-    if rows is not None:
-        grads_down = torch.bmm(buffer.transpose(1, 2), rows).unbind(0)
-    else:
-        grads_down = tuple(torch.mm(grad.t(), rows) for grad, rows in zip(grads_projected, dropped, strict=True))
-    return grads_projected, grads_down, grads_up
+def _batched_down_grads(grads_projected: torch.Tensor, dropped: tuple[torch.Tensor, ...]) -> tuple:
+    """Every A gradient ``grad_projected_j.T @ dropped_j`` in one batched GEMM over stacked operands."""
+    return torch.bmm(grads_projected.transpose(1, 2), _stacked(dropped)).unbind(0)
 
 
 def _input_grad(
@@ -458,10 +472,11 @@ def _attention_pass(
     q_down, q_up, k_down, k_up, v_down, v_up, o_down, o_up = factors
     normed, scale = _rms_forward(x, state.norm1)
     qkv_dropped = _dropped(normed, (state.q, state.k, state.v), run)
-    q_projected, k_projected, v_projected = _projections(qkv_dropped, (q_down, k_down, v_down), run)
-    q_raw = _project(normed, q_projected, state.q, q_up)
-    k_raw = _project(normed, k_projected, state.k, k_up)
-    v = _project(normed, v_projected, state.v, v_up)
+    stack = _factor_stack(state.qkv_down, (q_down, k_down, v_down))
+    projections = _batched_projected(qkv_dropped, stack) or (None,) * 3
+    q_raw, q_projected = _project(normed, qkv_dropped[0], state.q, q_down, q_up, projected=projections[0])
+    k_raw, k_projected = _project(normed, qkv_dropped[1], state.k, k_down, k_up, projected=projections[1])
+    v, v_projected = _project(normed, qkv_dropped[2], state.v, v_down, v_up, projected=projections[2])
     inputs_bytes = _storage_bytes(qkv_dropped)
     if not with_inputs:
         qkv_dropped = None
@@ -512,7 +527,7 @@ def _attention_pass(
     attended = out.detach().reshape(batch * length, -1)
     o_dropped = _dropped(attended, (state.o,), run)[0]
     if with_output:
-        result, o_projected = _project_onto(x, attended, o_dropped, state.o, o_down, o_up, run)
+        result, o_projected = _project(attended, o_dropped, state.o, o_down, o_up, x, run)
         result = result.view(batch, length, width)
     else:
         result, o_projected = None, torch.mm(o_dropped, o_down.t())
@@ -548,7 +563,7 @@ def _attention_backward(
     inputs, kept.inputs = kept.inputs, None
     attended = kept.out.detach().reshape(rows, -1)
     o_dropped = inputs.dropped[3] if inputs is not None else _dropped(attended, (state.o,), run)[0]
-    grad_o_projected, grad_o_down, grad_o_up = _factor_grads(grad, o_dropped, o_projected, state.o, o_up)
+    grad_o_projected, grad_o_down, grad_o_up = _factor_grads(grad, o_dropped, o_projected, state.o, o_up, run)
     del attended, o_dropped
     grad_attended = _input_grad((grad,), (grad_o_projected,), (state.o,), (o_down,), run)
     del grad_o_projected
@@ -595,15 +610,28 @@ def _attention_backward(
         normed, scale = _rms_forward(x, state.norm1)
         q_dropped, k_dropped, v_dropped = _dropped(normed, readers, run)
         del normed
-    grads = (grad_q, grad_k, grad_v)
-    grads_projected, (grad_q_down, grad_k_down, grad_v_down), (grad_q_up, grad_k_up, grad_v_up) = _factor_grads_of(
-        grads, (q_dropped, k_dropped, v_dropped), (q_projected, k_projected, v_projected), readers, (q_up, k_up, v_up), run
-    )
-    del q_dropped, k_dropped, v_dropped
+    dropped = (q_dropped, k_dropped, v_dropped)
+    # The A gradients as one batched GEMM where the dropped inputs are one buffer and none is added in place.
+    outs = (None,) * 3
+    if _stacked(dropped) is not None and not _holds_grads(run, readers):
+        stacked_grads = q_projected.new_empty((3, *q_projected.shape))
+        outs = stacked_grads.unbind(0)
+    grad_q_projected, grad_q_down, grad_q_up = _factor_grads(grad_q, q_dropped, q_projected, state.q, q_up, run, outs[0])
+    grad_k_projected, grad_k_down, grad_k_up = _factor_grads(grad_k, k_dropped, k_projected, state.k, k_up, run, outs[1])
+    grad_v_projected, grad_v_down, grad_v_up = _factor_grads(grad_v, v_dropped, v_projected, state.v, v_up, run, outs[2])
+    if outs[0] is not None:
+        grad_q_down, grad_k_down, grad_v_down = _batched_down_grads(stacked_grads, dropped)
+    del q_dropped, k_dropped, v_dropped, dropped
     grad_hidden = None
     if needs_input:
-        grad_normed = _input_grad(grads, grads_projected, readers, (q_down, k_down, v_down), run)
-        del grads, grad_q, grad_k, grad_v
+        grad_normed = _input_grad(
+            (grad_q, grad_k, grad_v),
+            (grad_q_projected, grad_k_projected, grad_v_projected),
+            readers,
+            (q_down, k_down, v_down),
+            run,
+        )
+        del grad_q, grad_k, grad_v
         grad_hidden = _rms_backward_(grad_normed, x, state.norm1, scale, grad).view(batch, length, width)
     factor_grads = (grad_q_down, grad_q_up, grad_k_down, grad_k_up, grad_v_down, grad_v_up, grad_o_down, grad_o_up)
     return grad_hidden, factor_grads
@@ -620,16 +648,19 @@ def _mlp_pass(state: _LayerState, run: BlockRun, hidden, factors: tuple, with_in
     normed, scale = _rms_forward(x, state.norm2)
     gate_up_dropped = _dropped(normed, (state.gate, state.up), run)
     rate = state.down.p if run.dropout else 0.0
-    # The base products and rank-r projections as _project forms them; the adapters' terms are added below. The two
-    # products are the halves of one buffer, so that their gradients, written over them, batch too.
-    gate_projected, up_projected = _projections(gate_up_dropped, (gate_down, up_down), run)
-    gate_weight, up_weight = state.gate.weight, state.up.weight
-    if run.batched and gate_weight.shape == up_weight.shape:
-        gate, up = normed.new_empty((2, normed.shape[0], gate_weight.shape[0])).unbind(0)
-        torch.mm(normed, gate_weight.t(), out=gate)
-        torch.mm(normed, up_weight.t(), out=up)
+    # The base products and rank-r projections as _project forms them; the adapters' terms are added below. Gate and
+    # up are the slices of one buffer, and so are the gradients the backward writes over them, which then take their
+    # factor gradients in batched GEMMs.
+    projections = _batched_projected(gate_up_dropped, _factor_stack(state.gate_up_down, (gate_down, up_down)))
+    if projections is None:
+        projections = (torch.mm(gate_up_dropped[0], gate_down.t()), torch.mm(gate_up_dropped[1], up_down.t()))
+    gate_projected, up_projected = projections
+    if state.gate.weight.shape == state.up.weight.shape:
+        gate, up = normed.new_empty((2, normed.shape[0], state.gate.weight.shape[0])).unbind(0)
+        torch.mm(normed, state.gate.weight.t(), out=gate)
+        torch.mm(normed, state.up.weight.t(), out=up)
     else:
-        gate, up = torch.mm(normed, gate_weight.t()), torch.mm(normed, up_weight.t())
+        gate, up = torch.mm(normed, state.gate.weight.t()), torch.mm(normed, state.up.weight.t())
     inputs_bytes = _storage_bytes(gate_up_dropped)
     if not with_inputs:
         gate_up_dropped = None
@@ -657,7 +688,7 @@ def _mlp_pass(state: _LayerState, run: BlockRun, hidden, factors: tuple, with_in
         up.addmm_(up_projected, up_up.t(), alpha=state.up.scaling)
         activated, down_dropped = _activated(state, run, gate, up, with_output)
     if with_output:
-        result, down_projected = _project_onto(x, activated, down_dropped, state.down, down_down, down_up, run)
+        result, down_projected = _project(activated, down_dropped, state.down, down_down, down_up, x, run)
         result = result.view(batch, length, width)
     else:
         result, down_projected = None, torch.mm(down_dropped, down_down.t())
@@ -691,7 +722,7 @@ def _mlp_backward(state: _LayerState, run: BlockRun, hidden, kept: _MlpKept, gra
     else:
         down_dropped = _activated(state, run, gate, up, False)[1]
     grad_down_projected, grad_down_down, grad_down_up = _factor_grads(
-        grad, down_dropped, down_projected, state.down, down_up
+        grad, down_dropped, down_projected, state.down, down_up, run
     )
     del down_dropped
     # Both gradients are written over the gate and up projections themselves.
@@ -720,15 +751,43 @@ def _mlp_backward(state: _LayerState, run: BlockRun, hidden, kept: _MlpKept, gra
         normed, scale = _rms_forward(x, state.norm2)
         gate_dropped, up_dropped = _dropped(normed, readers, run)
         del normed
-    grads = (grad_gate, grad_up)
-    grads_projected, (grad_gate_down, grad_up_down), (grad_gate_up, grad_up_up) = _factor_grads_of(
-        grads, (gate_dropped, up_dropped), (gate_projected, up_projected), readers, (gate_up, up_up), run
-    )
-    del gate_dropped, up_dropped
+    grads, projected = _stacked((grad_gate, grad_up)), _stacked((gate_projected, up_projected))
+    ups = _factor_stack(state.gate_up_up, (gate_up, up_up))
+    dropped = _stacked((gate_dropped, up_dropped))
+    if (
+        grads is not None
+        and projected is not None
+        and ups is not None
+        and dropped is not None
+        and state.gate.scaling == state.up.scaling
+        and not _holds_grads(run, readers)
+    ):
+        # Both adapters' three factor products as one batched GEMM each: the scale rides the first two. The
+        # projections' gradients batch only up to 8192 rows (on an H100 28% faster at 1024 rows, slower past 8192).
+        scaling = state.gate.scaling
+        if rows <= _BATCHED_PROJECTION_GRAD_ROWS:
+            stacked_grads = torch.baddbmm(projected, grads, ups, beta=0, alpha=scaling)
+        else:
+            stacked_grads = projected.new_empty(projected.shape)
+            for index, (part, up_factor) in enumerate(zip((grad_gate, grad_up), (gate_up, up_up), strict=True)):
+                stacked_grads[index].addmm_(part, up_factor, beta=0, alpha=scaling)
+        grad_gate_projected, grad_up_projected = stacked_grads.unbind(0)
+        grad_gate_up, grad_up_up = torch.baddbmm(ups, grads.transpose(1, 2), projected, beta=0, alpha=scaling).unbind(0)
+        grad_gate_down, grad_up_down = _batched_down_grads(stacked_grads, (gate_dropped, up_dropped))
+    else:
+        grad_gate_projected, grad_gate_down, grad_gate_up = _factor_grads(
+            grad_gate, gate_dropped, gate_projected, state.gate, gate_up, run
+        )
+        grad_up_projected, grad_up_down, grad_up_up = _factor_grads(
+            grad_up, up_dropped, up_projected, state.up, up_up, run
+        )
+    del gate_dropped, up_dropped, dropped
     grad_hidden = None
     if needs_input:
-        grad_normed = _input_grad(grads, grads_projected, readers, (gate_down, up_down), run)
-        del grads, grad_gate, grad_up
+        grad_normed = _input_grad(
+            (grad_gate, grad_up), (grad_gate_projected, grad_up_projected), readers, (gate_down, up_down), run
+        )
+        del grad_gate, grad_up
         grad_hidden = _rms_backward_(grad_normed, x, state.norm2, scale, grad).view(batch, length, width)
     return grad_hidden, (grad_gate_down, grad_gate_up, grad_up_down, grad_up_up, grad_down_down, grad_down_up)
 
@@ -915,11 +974,9 @@ def install_lean_blocks(layers: list[nn.Module]) -> list[_LayerState] | None:
         layer.__dict__[_STATE_ATTR] = state
         layer.forward = MethodType(_lean_layer_forward, layer)
         if lean_step_batched_lora_enabled():
-            # The factors a batched GEMM takes together: the down factors of the projections reading one tensor, and
-            # the up factors of the two wide MLP projections.
-            _restack([adapted.down.weight for adapted in (state.q, state.k, state.v)])
-            _restack([adapted.down.weight for adapted in (state.gate, state.up)])
-            _restack([adapted.up.weight for adapted in (state.gate, state.up)])
+            state.qkv_down = _restack([adapted.down.weight for adapted in (state.q, state.k, state.v)])
+            state.gate_up_down = _restack([adapted.down.weight for adapted in (state.gate, state.up)])
+            state.gate_up_up = _restack([adapted.up.weight for adapted in (state.gate, state.up)])
     return states
 
 

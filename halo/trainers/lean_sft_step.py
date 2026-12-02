@@ -40,7 +40,6 @@ from halo.env import (
     lean_step_graphs_enabled,
     lean_step_group_tokens,
     lean_step_keep_inputs_enabled,
-    lean_step_lora_enabled,
     lean_step_strict,
 )
 from halo.kernels.lean_warm_up import join_lean_kernel_warm_up
@@ -52,7 +51,6 @@ from halo.models.gradient_checkpointing_plan import DENSE_BUDGET_FRACTION, plan_
 from halo.models.head_transform import IDENTITY_HEAD_TRANSFORM, resolve_head_transform
 from halo.models.introspection.module_tree import hidden_state_backbone
 from halo.models.lean_decoder_blocks import BlockRun, install_lean_blocks, running_blocks
-from halo.models.lean_lora_forward import enable_lean_lora_forward
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.runtime.ranks import get_global_world_size, is_global_main_process
 from halo.trainers.parallelism.grad_clipping import (
@@ -435,10 +433,6 @@ class LeanSFTStep:
         self._pending_sums: list[tuple[torch.Tensor, int, int]] = []
         self.defers_log = lean_step_defer_log_enabled()
         LeanSFTStep._live.add(self)
-        if lean_step_lora_enabled():
-            adapted = enable_lean_lora_forward(model, self._layers)
-            if adapted and is_global_main_process():
-                logger.info(f"Lean SFT step: {adapted} LoRA layers accumulate their adapter in the base output's GEMM.")
         # The two-block layers, where every decoder layer is the shape they compute; else the layers' own forward
         # under the checkpointing plan.
         self._blocks = install_lean_blocks(self._layers) if lean_step_blocks_enabled() else None
@@ -770,7 +764,16 @@ class LeanSFTStep:
             hidden.detach().reshape(-1, width), self._head_weight, targets, inv_denominator, grad_hidden.view(-1, width)
         )
         self._head_phase_peak = torch.cuda.max_memory_allocated()
-        hidden.backward(grad_hidden)
+        run = self._block_run
+        if run is None:
+            hidden.backward(grad_hidden)
+            return sums
+        # An earlier row group's adapter gradients, where in place, take this group's inside the GEMMs.
+        run.accumulate = run.grads_in_place
+        try:
+            hidden.backward(grad_hidden)
+        finally:
+            run.accumulate = False
         return sums
 
     def _measured_step(

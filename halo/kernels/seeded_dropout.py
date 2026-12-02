@@ -1,7 +1,8 @@
 """Dropout whose mask is a function of a seed and the element's index, so that a backward (or a checkpoint's
-recompute) draws the mask its forward drew without anyone keeping it: Philox-4x32 keyed by ``seed + salt``, one call
-per lane of four elements, each element kept when its 32-bit draw is at least ``p * 2**32``. The seed is read on the
-device, so a kernel captured in a CUDA graph draws a new mask at every replay once the seed tensor is advanced.
+recompute) draws the mask its forward drew without anyone keeping it: a 32-bit integer hash of the element's flat
+index keyed by ``seed + salt`` (:func:`_keep`), each element kept when its draw is at least ``p * 2**32``. The seed is
+read on the device, so a kernel captured in a CUDA graph draws a new mask at every replay once the seed tensor is
+advanced.
 
 torch's dropout keeps a byte mask and its consumer the dropped copy, 3 bytes an element between them, for the backward;
 these keep nothing. :func:`seeded_dropout` writes ``x * mask / (1 - p)`` rounded once from fp32, as torch's fused
@@ -14,21 +15,37 @@ import torch
 import triton
 import triton.language as tl
 
-# Elements one program draws and writes: 256 Philox lanes.
+# Elements one program draws and writes.
 _BLOCK = 1024
 _NUM_WARPS = 8
-# A salt sits above the seed's 32 bits, so two salts never share a Philox key at any seed.
+# A salt sits above the seed's 32 bits, so two salts never share a key at any seed.
 SALT_SHIFT = 32
-_MAX_ELEMENTS = 1 << 33
+# The hash takes the element's index in 32 bits.
+_MAX_ELEMENTS = 1 << 32
 
 
 @triton.jit
-def _keep_lanes(seed_ptr, salt, lane_index, threshold, QUARTER: tl.constexpr):
-    """``[QUARTER, 4]`` booleans, true where the element is kept."""
-    seed = tl.load(seed_ptr) + salt
-    r0, r1, r2, r3 = tl.randint4x(seed, lane_index)
-    bits = tl.reshape(tl.join(tl.join(r0, r1), tl.join(r2, r3)), (QUARTER, 4)).to(tl.uint32, bitcast=True)
-    return bits >= threshold.to(tl.uint32)
+def _mix(x):
+    """A 32-bit integer hash (lowbias32: two multiply-xorshift rounds; every input bit moves every output bit)."""
+    x ^= x >> 16
+    x *= 0x7FEB352D
+    x ^= x >> 15
+    x *= 0x846CA68B
+    x ^= x >> 16
+    return x
+
+
+@triton.jit
+def _keep(seed_ptr, salt, offsets, threshold):
+    """True where the element at flat index ``offsets`` (any shape) is kept: its index hashed under a key that mixes
+    the device seed and the salt, against the threshold. Measured on 4M elements: keep fraction 0.9500 at p = 0.05,
+    drop sets of two salts, two seeds or two neighbours overlap as independent ones (ratio 0.99-1.00), per-row drop
+    counts spread as a binomial's. Per element, in the layout the caller holds: a third of the time of Philox lanes of
+    four in a kernel that joins masks with rank-r dots, where the lanes' reshuffle dominated."""
+    key = tl.load(seed_ptr) + salt
+    k = _mix((key >> 32).to(tl.uint32) ^ 0x5BD1E995)
+    k = _mix((key & 0xFFFFFFFF).to(tl.uint32) ^ k)
+    return _mix(offsets.to(tl.uint32) * 0x9E3779B1 + k) >= threshold.to(tl.uint32)
 
 
 @triton.jit(do_not_specialize=["salt", "n_elements", "threshold"])
@@ -38,7 +55,7 @@ def _seeded_dropout_kernel(x_ptr, out_ptr, seed_ptr, salt, n_elements, threshold
     lane = tl.arange(0, QUARTER)
     offsets = pid.to(tl.int64) * BLOCK + (lane[:, None] * 4 + tl.arange(0, 4)[None, :])
     mask = offsets < n_elements
-    keep = _keep_lanes(seed_ptr, salt, pid * QUARTER + lane, threshold, QUARTER)
+    keep = _keep(seed_ptr, salt, offsets, threshold)
     x = tl.load(x_ptr + offsets, mask=mask).to(tl.float32)
     out = tl.where(keep, x * scale, 0.0)
     tl.store(out_ptr + offsets, out.to(out_ptr.dtype.element_ty), mask=mask)
@@ -51,14 +68,14 @@ def _seeded_dropout_add_kernel(acc_ptr, t_ptr, seed_ptr, salt, n_elements, thres
     lane = tl.arange(0, QUARTER)
     offsets = pid.to(tl.int64) * BLOCK + (lane[:, None] * 4 + tl.arange(0, 4)[None, :])
     mask = offsets < n_elements
-    keep = _keep_lanes(seed_ptr, salt, pid * QUARTER + lane, threshold, QUARTER)
+    keep = _keep(seed_ptr, salt, offsets, threshold)
     acc = tl.load(acc_ptr + offsets, mask=mask).to(tl.float32)
     t = tl.load(t_ptr + offsets, mask=mask).to(tl.float32)
     out = acc + tl.where(keep, t * scale, 0.0)
     tl.store(acc_ptr + offsets, out.to(acc_ptr.dtype.element_ty), mask=mask)
 
 
-@triton.jit(do_not_specialize=["salt0", "salt1", "salt2", "n_elements", "threshold"])
+@triton.jit(do_not_specialize=["salt0", "salt1", "salt2", "n_elements", "threshold", "COUNT"])
 def _seeded_dropout_many_kernel(
     x_ptr,
     out0_ptr,
@@ -71,24 +88,24 @@ def _seeded_dropout_many_kernel(
     n_elements,
     threshold,
     scale,
-    COUNT: tl.constexpr,
+    COUNT,
     BLOCK: tl.constexpr,
 ):
-    """``COUNT`` dropouts of one tensor, each under its own salt, from one read of it."""
+    """``COUNT`` dropouts of one tensor, each under its own salt, from one read of it. ``COUNT`` is read at run time:
+    one binary for every count, as fast as one per count (each binary is a cold compile at a run's first step)."""
     QUARTER: tl.constexpr = BLOCK // 4
     pid = tl.program_id(0)
     lane = tl.arange(0, QUARTER)
     offsets = pid.to(tl.int64) * BLOCK + (lane[:, None] * 4 + tl.arange(0, 4)[None, :])
     mask = offsets < n_elements
-    lanes = pid * QUARTER + lane
     scaled = tl.load(x_ptr + offsets, mask=mask).to(tl.float32) * scale
-    keep = _keep_lanes(seed_ptr, salt0, lanes, threshold, QUARTER)
+    keep = _keep(seed_ptr, salt0, offsets, threshold)
     tl.store(out0_ptr + offsets, tl.where(keep, scaled, 0.0).to(out0_ptr.dtype.element_ty), mask=mask)
     if COUNT > 1:
-        keep = _keep_lanes(seed_ptr, salt1, lanes, threshold, QUARTER)
+        keep = _keep(seed_ptr, salt1, offsets, threshold)
         tl.store(out1_ptr + offsets, tl.where(keep, scaled, 0.0).to(out1_ptr.dtype.element_ty), mask=mask)
     if COUNT > 2:
-        keep = _keep_lanes(seed_ptr, salt2, lanes, threshold, QUARTER)
+        keep = _keep(seed_ptr, salt2, offsets, threshold)
         tl.store(out2_ptr + offsets, tl.where(keep, scaled, 0.0).to(out2_ptr.dtype.element_ty), mask=mask)
 
 
@@ -114,14 +131,13 @@ def _seeded_dropout_add_many_kernel(
     lane = tl.arange(0, QUARTER)
     offsets = pid.to(tl.int64) * BLOCK + (lane[:, None] * 4 + tl.arange(0, 4)[None, :])
     mask = offsets < n_elements
-    lanes = pid * QUARTER + lane
-    keep = _keep_lanes(seed_ptr, salt0, lanes, threshold, QUARTER)
+    keep = _keep(seed_ptr, salt0, offsets, threshold)
     total = tl.where(keep, tl.load(t0_ptr + offsets, mask=mask).to(tl.float32), 0.0)
     if COUNT > 1:
-        keep = _keep_lanes(seed_ptr, salt1, lanes, threshold, QUARTER)
+        keep = _keep(seed_ptr, salt1, offsets, threshold)
         total += tl.where(keep, tl.load(t1_ptr + offsets, mask=mask).to(tl.float32), 0.0)
     if COUNT > 2:
-        keep = _keep_lanes(seed_ptr, salt2, lanes, threshold, QUARTER)
+        keep = _keep(seed_ptr, salt2, offsets, threshold)
         total += tl.where(keep, tl.load(t2_ptr + offsets, mask=mask).to(tl.float32), 0.0)
     acc = tl.load(acc_ptr + offsets, mask=mask).to(tl.float32)
     tl.store(acc_ptr + offsets, (acc + total * scale).to(acc_ptr.dtype.element_ty), mask=mask)
@@ -129,18 +145,15 @@ def _seeded_dropout_add_many_kernel(
 
 @triton.jit
 def _masked_low_rank_term(
-    left_ptr, right_ptr, seed_ptr, salt, rows, cols, row_mask, col_mask, n_cols, threshold, lanes,
+    left_ptr, right_ptr, seed_ptr, salt, rows, cols, row_mask, col_mask, n_cols, threshold, offsets,
     RANK: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_C: tl.constexpr,
 ):
-    """``(left @ right)[rows, cols]`` in fp32, zero where the dropout under ``salt`` drops the element."""
+    """``(left @ right)[rows, cols]`` in fp32, zero where the dropout under ``salt`` drops the element (at flat index
+    ``offsets``)."""
     ranks = tl.arange(0, RANK)
     left = tl.load(left_ptr + rows[:, None] * RANK + ranks[None, :], mask=row_mask[:, None], other=0.0)
     right = tl.load(right_ptr + ranks[:, None].to(tl.int64) * n_cols + cols[None, :], mask=col_mask[None, :], other=0.0)
-    term = tl.dot(left, right)
-    seed = tl.load(seed_ptr) + salt
-    r0, r1, r2, r3 = tl.randint4x(seed, lanes)
-    bits = tl.reshape(tl.join(tl.join(r0, r1), tl.join(r2, r3)), (BLOCK_M, BLOCK_C)).to(tl.uint32, bitcast=True)
-    return tl.where(bits >= threshold.to(tl.uint32), term, 0.0)
+    return tl.where(_keep(seed_ptr, salt, offsets, threshold), tl.dot(left, right), 0.0)
 
 
 @triton.jit(do_not_specialize=["salt0", "salt1", "salt2", "n_rows", "threshold"])
@@ -173,23 +186,22 @@ def _low_rank_dropout_add_kernel(
     cols = first_col + tl.arange(0, BLOCK_C)
     row_mask = rows < n_rows
     col_mask = cols < n_cols
-    # The lane of four elements each element's draw comes from, by its flat index, as the elementwise kernels key it.
-    lanes = ((rows[:, None] * n_cols + first_col) // 4 + tl.arange(0, BLOCK_C // 4)[None, :]).to(tl.int32)
+    # Each element's draw is keyed by its flat index, as the elementwise kernels key it.
+    offsets = rows[:, None] * n_cols + cols[None, :]
     total = _masked_low_rank_term(
-        left0_ptr, right0_ptr, seed_ptr, salt0, rows, cols, row_mask, col_mask, n_cols, threshold, lanes,
+        left0_ptr, right0_ptr, seed_ptr, salt0, rows, cols, row_mask, col_mask, n_cols, threshold, offsets,
         RANK, BLOCK_M, BLOCK_C,
     )
     if COUNT > 1:
         total += _masked_low_rank_term(
-            left1_ptr, right1_ptr, seed_ptr, salt1, rows, cols, row_mask, col_mask, n_cols, threshold, lanes,
+            left1_ptr, right1_ptr, seed_ptr, salt1, rows, cols, row_mask, col_mask, n_cols, threshold, offsets,
             RANK, BLOCK_M, BLOCK_C,
         )
     if COUNT > 2:
         total += _masked_low_rank_term(
-            left2_ptr, right2_ptr, seed_ptr, salt2, rows, cols, row_mask, col_mask, n_cols, threshold, lanes,
+            left2_ptr, right2_ptr, seed_ptr, salt2, rows, cols, row_mask, col_mask, n_cols, threshold, offsets,
             RANK, BLOCK_M, BLOCK_C,
         )
-    offsets = rows[:, None] * n_cols + cols[None, :]
     mask = row_mask[:, None] & col_mask[None, :]
     acc = tl.load(acc_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
     tl.store(acc_ptr + offsets, (acc + total * scale).to(acc_ptr.dtype.element_ty), mask=mask)
@@ -210,7 +222,7 @@ def salt_of(index: int) -> int:
 def _check(x: torch.Tensor, seed: torch.Tensor) -> int:
     count = x.numel()
     if not x.is_cuda or not x.is_contiguous() or count >= _MAX_ELEMENTS:
-        raise ValueError(f"a seeded dropout takes a contiguous CUDA tensor under 2**33 elements, got {tuple(x.shape)}")
+        raise ValueError(f"a seeded dropout takes a contiguous CUDA tensor under 2**32 elements, got {tuple(x.shape)}")
     if seed.dtype != torch.int64 or seed.numel() != 1 or seed.device != x.device:
         raise ValueError("a seeded dropout reads its seed from a one-element int64 tensor on the input's device")
     return count
@@ -231,8 +243,8 @@ _MOST_AT_ONCE = 3
 
 
 def seeded_dropouts(x: torch.Tensor, seed: torch.Tensor, salts: tuple[int, ...], p: float) -> tuple[torch.Tensor, ...]:
-    """``seeded_dropout(x, seed, salt, p)`` for each of ``salts`` (three at most), from one read of ``x``. The outputs
-    are the slices of one ``[len(salts), *x.shape]`` buffer, so a batched GEMM takes them together."""
+    """``seeded_dropout(x, seed, salt, p)`` for each of ``salts`` (three at most), from one read of ``x``, as the
+    consecutive slices of one ``[len(salts), *x.shape]`` buffer (which batched GEMMs read whole)."""
     count = _check(x, seed)
     if not 1 <= len(salts) <= _MOST_AT_ONCE:
         raise ValueError(f"seeded_dropouts draws one to {_MOST_AT_ONCE} masks at once, got {len(salts)} salts")
@@ -362,51 +374,38 @@ def low_rank_dropouts_add_(
 
 @triton.jit(do_not_specialize=["n_rows"])
 def _lora_residual_add_kernel(
-    out_ptr,
-    left_ptr,
-    right_ptr,
-    residual_ptr,
-    n_rows,
-    n_cols,
-    scaling,
-    RANK: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_C: tl.constexpr,
-    ROW_AXIS: tl.constexpr,
+    out_ptr, left_ptr, right_ptr, residual_ptr, n_rows, n_cols, scaling,
+    RANK: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_C: tl.constexpr, ROW_AXIS: tl.constexpr,
 ):
-    """``out = (out + scaling * left @ right.T) + residual`` on one tile, rounded where ``addmm_`` and the ``add_``
-    after it round: the scaled term, the first sum and the second, each to the output's dtype. ``right`` is the
-    adapter's ``[n_cols, RANK]`` up factor."""
+    """``out = out + scaling * left @ right.T + residual`` on one tile, each sum rounded as ``addmm_`` (the scaled
+    term rounded first) and ``add_`` round theirs. ``right`` is the adapter's ``[n_cols, RANK]`` up factor."""
     rows = tl.program_id(ROW_AXIS).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
     cols = tl.program_id(1 - ROW_AXIS) * BLOCK_C + tl.arange(0, BLOCK_C)
     row_mask = rows < n_rows
     col_mask = cols < n_cols
     mask = row_mask[:, None] & col_mask[None, :]
     ranks = tl.arange(0, RANK)
-    offsets = rows[:, None] * n_cols + cols[None, :]
     term = tl.dot(
         tl.load(left_ptr + rows[:, None] * RANK + ranks[None, :], mask=row_mask[:, None], other=0.0),
         tl.load(right_ptr + cols[None, :].to(tl.int64) * RANK + ranks[:, None], mask=col_mask[None, :], other=0.0),
     )
     dtype = out_ptr.dtype.element_ty
-    term = (scaling * term).to(dtype).to(tl.float32)
-    out = (tl.load(out_ptr + offsets, mask=mask, other=0.0).to(tl.float32) + term).to(dtype).to(tl.float32)
-    out += tl.load(residual_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    offsets = rows[:, None] * n_cols + cols[None, :]
+    out = tl.load(out_ptr + offsets, mask=mask, other=0.0).to(tl.float32) + (scaling * term).to(dtype).to(tl.float32)
+    out = out.to(dtype).to(tl.float32) + tl.load(residual_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
     tl.store(out_ptr + offsets, out.to(dtype), mask=mask)
 
 
 def can_add_lora_residual(out: torch.Tensor, left: torch.Tensor, right: torch.Tensor, residual: torch.Tensor) -> bool:
-    """Whether :func:`lora_residual_add_` takes these operands: contiguous half-precision CUDA tensors, ``left``
-    ``[rows, r]`` and ``right`` ``[cols, r]`` of a power-of-two rank from 16, ``residual`` of ``out``'s shape."""
-    if out.dim() != 2 or not out.numel() or out.dtype not in (torch.bfloat16, torch.float16):
+    """Whether :func:`lora_residual_add_` takes these operands."""
+    if out.dim() != 2 or left.dim() != 2 or right.dim() != 2 or not out.numel():
         return False
-    rank = left.shape[-1]
+    rank = left.shape[1]
+    if rank < 16 or rank & (rank - 1) or out.dtype not in (torch.bfloat16, torch.float16):
+        return False
     tensors = (out, left, right, residual)
-    if any(not t.is_cuda or not t.is_contiguous() or t.dtype != out.dtype or t.device != out.device for t in tensors):
-        return False
     return (
-        rank >= 16
-        and not rank & (rank - 1)
+        all(t.is_cuda and t.is_contiguous() and t.dtype == out.dtype and t.device == out.device for t in tensors)
         and left.shape == (out.shape[0], rank)
         and right.shape == (out.shape[1], rank)
         and residual.shape == out.shape
@@ -416,23 +415,13 @@ def can_add_lora_residual(out: torch.Tensor, left: torch.Tensor, right: torch.Te
 def lora_residual_add_(
     out: torch.Tensor, left: torch.Tensor, right: torch.Tensor, scaling: float, residual: torch.Tensor
 ) -> torch.Tensor:
-    """``out.addmm_(left, right.t(), alpha=scaling).add_(residual)`` in one pass over ``out``, the same bits. The
-    operands must pass :func:`can_add_lora_residual`."""
+    """``out.addmm_(left, right.t(), alpha=scaling).add_(residual)`` in one pass, same bits: a LoRA projection's
+    adapter term and the residual around its block. The operands must pass :func:`can_add_lora_residual`."""
     n_rows, n_cols = out.shape
     grid, row_axis = tile_grid(n_rows, n_cols, _TILE, _TILE)
     _lora_residual_add_kernel[grid](
-        out,
-        left,
-        right,
-        residual,
-        n_rows,
-        n_cols,
-        float(scaling),
-        RANK=left.shape[-1],
-        BLOCK_M=_TILE,
-        BLOCK_C=_TILE,
-        ROW_AXIS=row_axis,
-        num_warps=_TILE_WARPS,
+        out, left, right, residual, n_rows, n_cols, float(scaling),
+        RANK=left.shape[1], BLOCK_M=_TILE, BLOCK_C=_TILE, ROW_AXIS=row_axis, num_warps=_TILE_WARPS,
     )
     return out
 

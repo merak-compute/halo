@@ -170,18 +170,6 @@ def lean_step_fused_lora_swiglu_enabled() -> bool:
     return env_flag("HALO_LEAN_STEP_FUSED_LORA_SWIGLU", True)
 
 
-def lean_step_batched_lora_enabled() -> bool:
-    """Whether the lean step's blocks hold the adapter factors of the projections that read one tensor in one buffer
-    and run their rank-r GEMMs batched (one launch for the group) instead of one launch a projection."""
-    return env_flag("HALO_LEAN_STEP_BATCHED_LORA", True)
-
-
-def lean_step_fused_residual_enabled() -> bool:
-    """Whether the lean step's blocks add a block's last adapter term and its residual in one kernel
-    (:func:`halo.kernels.seeded_dropout.lora_residual_add_`, same bits) instead of an ``addmm_`` and an ``add_``."""
-    return env_flag("HALO_LEAN_STEP_FUSED_RESIDUAL", True)
-
-
 def lean_step_fused_norm_rope_enabled() -> bool:
     """Whether the lean step's attention blocks run the query/key norms and the rotary embedding as one kernel each way
     (:mod:`halo.kernels.qk_norm_rope`) instead of Liger's three."""
@@ -199,18 +187,12 @@ def lean_step_fused_head_enabled() -> bool:
     return env_flag("HALO_LEAN_STEP_FUSED_HEAD", True)
 
 
-def lean_step_lora_enabled() -> bool:
-    """Whether a run on the lean step opts its plain LoRA layers into the four-kernel forward
-    (``halo/models/lean_lora_forward.py``)."""
-    return env_flag("HALO_LEAN_STEP_LORA", True)
-
-
 def lean_step_budget_fraction() -> float:
     """The share of the device the lean step's block plan may fill (net of the memory outside the allocator), from
     which it sizes how many layers keep their sets and adapter inputs. Measured on an H100 at 32768-token rows: 0.85
     peaks at 62.5 GiB reserved, 0.93 at 68.4, 0.97 at 72.0 (the stock step itself peaks at 75.8 GiB at 65536
     tokens); each extra MLP set kept there saves ~5 ms a row."""
-    return min(env_positive_float("HALO_LEAN_STEP_BUDGET_FRACTION", 0.95), 0.98)
+    return min(env_positive_float("HALO_LEAN_STEP_BUDGET_FRACTION", 0.97), 0.98)
 
 
 def lean_step_defer_log_enabled() -> bool:
@@ -228,6 +210,21 @@ def lean_step_warm_kernels_enabled() -> bool:
 def lean_step_strict() -> bool:
     """Raise where the lean step would otherwise fall back to the stock step (a refusal, a failed capture)."""
     return env_flag("HALO_LEAN_STEP_STRICT", False)
+
+
+def lean_step_fused_residual_enabled() -> bool:
+    """Adapter term and residual in one kernel (``lora_residual_add_``)."""
+    return env_flag("HALO_LEAN_STEP_FUSED_RESIDUAL", True)
+
+
+def lean_step_batched_lora_enabled() -> bool:
+    """Batched rank-r GEMMs for the projections reading one tensor."""
+    return env_flag("HALO_LEAN_STEP_BATCHED_LORA", True)
+
+
+def lean_step_grads_in_place_enabled() -> bool:
+    """A row group's adapter gradients added inside their GEMMs to those in place."""
+    return env_flag("HALO_LEAN_STEP_GRADS_IN_PLACE", True)
 
 
 def watchdog_bounded_seconds() -> float:
