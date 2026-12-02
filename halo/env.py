@@ -123,6 +123,12 @@ def weight_sync_gather_ahead() -> int:
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
 
 
+def adamw_bf16_launch_cache_enabled() -> bool:
+    """Whether ``AdamWBF16`` repeats its last step's fused launches when a step finds the same tensors at the same
+    addresses, instead of rebuilding every launch's tables from its parameters."""
+    return env_flag("HALO_ADAMW_BF16_LAUNCH_CACHE", False)
+
+
 def lean_step_enabled() -> bool:
     """Whether a one-GPU SFT run takes the lean step (``halo/trainers/lean_sft_step.py``) where it applies."""
     return env_flag("HALO_LEAN_STEP", True)

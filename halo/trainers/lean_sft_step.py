@@ -2,22 +2,15 @@
 trained positions only, and no more recompute than the device needs. It computes what ``Trainer.training_step`` computes
 for the same batch (the token-mean cross-entropy of the shifted labels and its gradients) and records the same metrics.
 
-These things differ from the stock step, none of them in what is trained:
+Three things differ from the stock step, none of them in what is trained:
 
 - the head projects only the hidden states that predict a trained token, a chunk at a time, so the ``[B, S, V]`` logits
   never exist and neither does their fp32 copy;
-- a batch of several rows runs as groups of whole rows (``HALO_LEAN_STEP_GROUP_TOKENS`` tokens at most), one forward,
-  head and backward each, their gradients summed: rows share nothing but the loss denominator, and a group keeps the
-  activations the whole batch would have to recompute;
-- the decoder layers run as attention and MLP blocks with a hand-written backward
-  (``halo/models/lean_decoder_blocks.py``), which keep about half of what autograd keeps per layer. The first step of
-  a shape recomputes every block and measures; from the next step on, as many trailing blocks as the device's memory
-  budget holds keep their activations, attention or MLP first by which saves more recompute per byte at that row
-  length. (A model the blocks do not cover keeps its layers' own forward, relaxing their checkpointing the same way);
+- the first step of a batch shape runs fully checkpointed and measures one layer's recompute set; from the next step on,
+  as many trailing decoder layers as the device's memory budget holds run unchecked;
 - a shape whose every layer fits unchecked, twice over, is captured as two CUDA graphs (the decoder forward, and the
   backward from the hidden state's gradient) around the eager head, and replayed, so the step is bound by the device
-  and not by the host. The capture is held to an eager pass over the same batch before it is trusted;
-- the gradient clip hands its coefficient to an optimizer that applies it inside its own step.
+  and not by the host. The capture is held to an eager pass over the same batch before it is trusted.
 
 Any batch or run the step does not cover takes the stock step, and so does a step that runs out of memory here."""
 
@@ -61,7 +54,12 @@ from halo.models.lean_decoder_blocks import BlockRun, install_lean_blocks, runni
 from halo.models.lean_lora_forward import enable_lean_lora_forward
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.runtime.ranks import get_global_world_size, is_global_main_process
-from halo.trainers.parallelism.grad_clipping import clip_coefficient, is_clipping_enabled
+from halo.trainers.parallelism.grad_clipping import (
+    clip_coefficient,
+    is_clipping_enabled,
+    local_grad_shards,
+    trainable_clip_params,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -490,11 +488,8 @@ class LeanSFTStep:
                     f"Lean SFT step: {len(self._blocks)} decoder layers run as attention and MLP blocks that keep or "
                     "recompute their own activations."
                 )
-        # The norm of the gradients a replayed step just wrote, for the clip that follows it; whether the gradients in
-        # place are this step's; and the parameters and optimizer that clip resolved (_clipped_params).
+        # The norm of the gradients a replayed step just wrote, for the clip that follows it.
         self._step_grad_norm: torch.Tensor | None = None
-        self._gradients_are_ours = False
-        self._clip_resolved: tuple | None = None
         if lean_step_deferred_clip_enabled():
             self._install_deferred_clip(trainer)
         if lean_step_debug().startswith(("src:", "sig:")):
@@ -511,39 +506,22 @@ class LeanSFTStep:
 
         def clip_grad_norm_(parameters, max_norm, norm_type=2):
             step, owner = step_ref(), trainer_ref()
-            norm, ours = None, False
+            norm = None
             if step is not None:
                 norm, step._step_grad_norm = step._step_grad_norm, None
-                ours, step._gradients_are_ours = step._gradients_are_ours, False
-            # Only for gradients this step left in place: any other step's clip is the accelerator's.
-            if not ours or owner is None or norm_type != 2 or not is_clipping_enabled(max_norm):
-                return stock_clip(parameters, max_norm, norm_type)
-            params, optimizer = step._clipped_params(owner)
-            grads = [param.grad for param in params if param.grad is not None]
+            params = trainable_clip_params(parameters)
+            if owner is None or norm_type != 2 or not is_clipping_enabled(max_norm):
+                return stock_clip(params, max_norm, norm_type)
+            optimizer = owner._grad_scale_deferring_optimizer(params)
+            grads = local_grad_shards(params)
             if optimizer is None or not grads:
-                return stock_clip(parameters, max_norm, norm_type)
+                return stock_clip(params, max_norm, norm_type)
             if norm is None:
                 norm = _global_grad_norm(grads)
             optimizer.defer_grad_scale(clip_coefficient(float(max_norm), norm))
             return norm
 
         trainer.accelerator.clip_grad_norm_ = clip_grad_norm_
-
-    def _clipped_params(self, trainer) -> tuple[list[nn.Parameter], torch.optim.Optimizer | None]:
-        """The trainable parameters and the optimizer that takes their clip's coefficient: one exposing
-        ``defer_grad_scale`` that steps exactly these parameters, since any other set would leave a clipped parameter
-        unclipped or scale one the clip did not select. Walked once per optimizer, as neither set moves in a run."""
-        optimizer = getattr(trainer.optimizer, "optimizer", trainer.optimizer)
-        if self._clip_resolved is None or self._clip_resolved[0] is not optimizer:
-            params = [param for param in self._trainable_params(trainer) if type(param.data) is torch.Tensor]
-            stepped = (
-                {id(param) for group in optimizer.param_groups for param in group["params"]}
-                if optimizer is not None and hasattr(optimizer, "defer_grad_scale")
-                else None
-            )
-            deferring = optimizer if stepped is not None and stepped == {id(param) for param in params} else None
-            self._clip_resolved = (optimizer, params, deferring)
-        return self._clip_resolved[1], self._clip_resolved[2]
 
     @classmethod
     def build(cls, trainer) -> LeanSFTStep | None:
@@ -581,7 +559,6 @@ class LeanSFTStep:
         """The micro-batch's detached loss with its gradients in place, or ``None`` for the stock step: a batch the step
         does not cover, or one that ran out of memory here, whose partial gradients are dropped first."""
         self._step_grad_norm = None
-        self._gradients_are_ours = False
         if self._disabled or not _covers_batch(inputs):
             if lean_step_strict() and not self._disabled:
                 keys = sorted(inputs) if isinstance(inputs, Mapping) else type(inputs).__name__
@@ -593,9 +570,7 @@ class LeanSFTStep:
             self.release()
             return None
         try:
-            loss = self._step(trainer, model, inputs, num_items_in_batch)
-            self._gradients_are_ours = loss is not None
-            return loss
+            return self._step(trainer, model, inputs, num_items_in_batch)
         except torch.OutOfMemoryError as error:
             if lean_step_strict():
                 raise
@@ -866,7 +841,10 @@ class LeanSFTStep:
         kept_inputs = graph_kept_inputs = 0
         if lean_step_keep_inputs_enabled():
             kept_inputs = min(kept_attention, kept_mlp, (room - kept_bytes) // inputs_bytes)
-            graph_kept_inputs = min(count, graph_room // (2 * inputs_bytes)) if graphs else 0
+            # Where every dropout is seeded the check recomputes its sets and holds no second copy of the capture's.
+            copies = 1 if self._draws_seeded_masks_only() else 2
+            graph_inputs_room = graph_room + (2 - copies) * all_kept
+            graph_kept_inputs = min(count, graph_inputs_room // (copies * inputs_bytes)) if graphs else 0
         mib = 2**20
         self._plan_report = (
             f"plan: kept attention={kept_attention}/{count} mlp={kept_mlp}/{count} inputs={kept_inputs}"
@@ -1002,10 +980,24 @@ class LeanSFTStep:
             return self._eager_step(backbone_inputs, targets, inv_denominator, self._unchecked_plan())
         self._captures += 1
         captured = sums = None
+        started = time.perf_counter()
         try:
-            failure = self._disagreement_without_dropout(key, backbone_inputs, targets, inv_denominator, params)
-            if failure is None:
+            if self._draws_seeded_masks_only():
+                # One capture, as the step trains it, held to an eager pass that redraws its masks from its seed.
                 captured, sums = self._capture_graphs(key, backbone_inputs, targets, inv_denominator, params)
+                captured_at = time.perf_counter()
+                failure = self._disagreement_with_eager(
+                    captured, backbone_inputs, targets, inv_denominator, sums, same_masks=True
+                )
+                if is_global_main_process():
+                    logger.info(
+                        f"Lean SFT step: captured in {captured_at - started:.2f} s, checked in "
+                        f"{time.perf_counter() - captured_at:.2f} s."
+                    )
+            else:
+                failure = self._disagreement_without_dropout(key, backbone_inputs, targets, inv_denominator, params)
+                if failure is None:
+                    captured, sums = self._capture_graphs(key, backbone_inputs, targets, inv_denominator, params)
         except torch.OutOfMemoryError:
             raise
         except Exception as error:
@@ -1033,6 +1025,25 @@ class LeanSFTStep:
         gc.collect()
         torch.cuda.empty_cache()
         return self._eager_step(backbone_inputs, targets, inv_denominator, self._unchecked_plan())
+
+    def _draws_seeded_masks_only(self) -> bool:
+        """Whether every dropout a decoder pass draws is one the blocks draw from their seed: the blocks are on, and
+        the only dropout modules live below the backbone are the adapters' own, which a block pass never calls. A
+        pass over the same batch at the same seed then redraws the same masks, so a capture can be checked as it
+        trains."""
+        if self._blocks is None or self._block_run is None:
+            return False
+        owned = set()
+        for layer in self._layers:
+            for module in layer.modules():
+                dropouts = getattr(module, "lora_dropout", None)
+                if isinstance(dropouts, nn.ModuleDict):
+                    owned.update(id(dropout) for dropout in dropouts.values())
+        return all(
+            id(module) in owned
+            for module in self._backbone.modules()
+            if isinstance(module, nn.modules.dropout._DropoutNd) and module.training and module.p > 0
+        )
 
     def _disagreement_without_dropout(
         self, key: tuple, backbone_inputs: dict, targets: _Targets, inv_denominator: torch.Tensor, params: list
@@ -1152,12 +1163,20 @@ class LeanSFTStep:
         targets: _Targets,
         inv_denominator: torch.Tensor,
         sums: _HeadSums,
+        same_masks: bool = False,
     ) -> str | None:
         """How the capture's loss and gradients disagree with an eager pass over the batch it just ran, ``None`` when
         they agree. Both passes run the same kernels on the same inputs, so they are held to a gradient cosine, a norm
         ratio and a loss deviation at the kernels' own run-to-run noise; a kernel missing from a graph, or one reading a
-        stale tensor, leaves them by orders."""
-        hidden = self._unchecked_hidden(backbone_inputs)
+        stale tensor, leaves them by orders. With ``same_masks`` (every dropout seeded, the capture taken with them
+        on) the eager pass runs at the seed the replay ran at, and every block recomputes its set, so the check
+        holds one layer's activations and not a second copy of the capture's."""
+        if same_masks:
+            # The pass advances the seed by one before it reads it, as the replayed forward did.
+            self._block_run.seed.sub_(1)
+            hidden = self._decoder_hidden(backbone_inputs, _Plan(free_layers=0, graphs=False))
+        else:
+            hidden = self._unchecked_hidden(backbone_inputs)
         grad_hidden = torch.zeros_like(hidden)
         width = hidden.shape[-1]
         reference_sums = masked_head_loss(
@@ -1196,6 +1215,7 @@ class LeanSFTStep:
             and 1 / _MAX_GRADIENT_NORM_RATIO <= norm_ratio <= _MAX_GRADIENT_NORM_RATIO
             and loss_deviation <= _MAX_LOSS_DEVIATION
         )
+        masks = "the same masks" if same_masks else "dropout off"
         if is_global_main_process():
-            logger.info(f"Lean SFT step: CUDA graphs against an eager pass over the same batch, dropout off: {verdict}.")
-        return None if agrees else f"against an eager pass over the same batch, dropout off: {verdict}"
+            logger.info(f"Lean SFT step: CUDA graphs against an eager pass over the same batch, {masks}: {verdict}.")
+        return None if agrees else f"against an eager pass over the same batch, {masks}: {verdict}"
