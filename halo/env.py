@@ -123,6 +123,39 @@ def weight_sync_gather_ahead() -> int:
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
 
 
+def lean_step_enabled() -> bool:
+    """Whether a one-GPU SFT run takes the lean step (``halo/trainers/lean_sft_step.py``) where it applies."""
+    return env_flag("HALO_LEAN_STEP", True)
+
+
+def lean_step_graphs_enabled() -> bool:
+    """Whether the lean step replays CUDA graphs for the batch shapes that fit without checkpointing."""
+    return env_flag("HALO_LEAN_STEP_GRAPHS", True)
+
+
+def lean_step_fused_head_enabled() -> bool:
+    """Whether the lean step's head runs the one-kernel row cross-entropy once it has matched the eager chain."""
+    return env_flag("HALO_LEAN_STEP_FUSED_HEAD", True)
+
+
+def lean_step_lora_enabled() -> bool:
+    """Whether a run on the lean step opts its plain LoRA layers into the four-kernel forward
+    (``halo/models/lean_lora_forward.py``)."""
+    return env_flag("HALO_LEAN_STEP_LORA", True)
+
+
+def lean_step_strict() -> bool:
+    """Raise where the lean step would otherwise fall back to the stock step (a refusal, a failed capture)."""
+    return env_flag("HALO_LEAN_STEP_STRICT", False)
+
+
+def lean_step_debug() -> str:
+    """``plan`` or ``capture``: the lean step logs what it measured at that point and raises, to read off a failed
+    launch's log tail. ``src:<module>:<qualified name>[:<first line>[:<lines>]]`` logs that slice of an installed
+    object's source instead, ``sig:<module>:<qualified name>`` its signature."""
+    return (env_str("HALO_LEAN_STEP_DEBUG") or "").strip()
+
+
 def watchdog_bounded_seconds() -> float:
     """Longest a rank may block in one rollout call, since every peer waits at the next collective."""
     return nccl_timeout().total_seconds() * WATCHDOG_WARN_FRACTION

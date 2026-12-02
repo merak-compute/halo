@@ -252,20 +252,10 @@ def _with_gradient_carrying_input(layer: GradientCheckpointingLayer, args: tuple
 
 _stock_layer_call = GradientCheckpointingLayer.__call__
 
-# Set per forward by the checkpointing budget (halo/models/checkpoint_budget.py): this layer keeps its activations.
-CHECKPOINT_SKIP_ATTR = "_halo_gc_skip"
-
 
 @functools.wraps(_stock_layer_call)
 def _call_with_gradient_carrying_input(self, *args, **kwargs):
     if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
-        if getattr(self, CHECKPOINT_SKIP_ATTR, False):
-            # The same forward with its activations kept: the flag is read inside the stock call only.
-            self.gradient_checkpointing = False
-            try:
-                return _stock_layer_call(self, *args, **kwargs)
-            finally:
-                self.gradient_checkpointing = True
         args, kwargs = _with_gradient_carrying_input(self, args, kwargs)
     return _stock_layer_call(self, *args, **kwargs)
 
