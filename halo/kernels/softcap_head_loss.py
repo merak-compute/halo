@@ -20,6 +20,12 @@ _BLOCK = 4096
 
 @triton.jit
 def _round(x, DT: tl.constexpr):
+    """``x`` rounded to ``DT`` and back. bf16 rounds on the bits (nearest, ties to even): the compiler folds a
+    ``to(bf16).to(fp32)`` pair away, which would skip the eager ops' roundings. Finite inputs only."""
+    if DT == tl.bfloat16:
+        bits = x.to(tl.uint32, bitcast=True)
+        bits = (bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000
+        return bits.to(tl.float32, bitcast=True)
     return x.to(DT).to(tl.float32)
 
 
@@ -94,15 +100,31 @@ def _softcap_ce_kernel(
         tl.store(ptr + c, g.to(DT), mask=inside)
 
 
+@triton.jit
+def _scale_unless_one_kernel(G, SCALE, n, BLOCK: tl.constexpr):
+    """``G *= scale`` in place, rounded to G's dtype, unless ``scale`` is exactly one (then nothing is read or written):
+    the loss's incoming gradient decides on the device, so the backward reads nothing back to the host."""
+    scale = tl.load(SCALE).to(tl.float32)
+    if scale != 1.0:
+        offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n
+        g = tl.load(G + offs, mask=mask).to(tl.float32)
+        tl.store(G + offs, (g * scale).to(G.dtype.element_ty), mask=mask)
+
+
 class _SoftcapHeadLoss(torch.autograd.Function):
     """``hidden [N, H]``, ``weight [V, H]``, the supervised rows ``rows [n]`` and their targets ``[n]``; returns the mean
     cross-entropy over the ``n`` rows and, without gradient, the per-row arg-max ``[n]`` and entropy sum."""
 
     @staticmethod
     def forward(ctx, hidden, weight, rows, targets, cap: float):
-        selected = hidden.index_select(0, rows)
-        logits = torch.mm(selected, weight.t())
         count = rows.numel()
+        # The supervised row count changes every step; the buffers are sized by every row instead, so the allocator
+        # serves the same blocks each step rather than splitting its cache over a new plane size each time.
+        selected = hidden.new_empty(hidden.shape)[:count]
+        torch.index_select(hidden, 0, rows, out=selected)
+        logits = hidden.new_empty((hidden.shape[0], weight.shape[0]))[:count]
+        torch.mm(selected, weight.t(), out=logits)
         loss_rows = torch.empty(count, device=hidden.device, dtype=torch.float32)
         entropy = torch.empty_like(loss_rows)
         predicted = torch.empty(count, device=hidden.device, dtype=torch.int64)
@@ -128,8 +150,11 @@ class _SoftcapHeadLoss(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_loss, _grad_predicted, _grad_entropy):
         selected, weight, rows, grad_logits = ctx.saved_tensors
-        if grad_loss is not None and grad_loss.item() != 1.0:
-            grad_logits = grad_logits * grad_loss.to(grad_logits.dtype)
+        if grad_loss is not None and grad_logits.numel():
+            block = 4096
+            _scale_unless_one_kernel[(triton.cdiv(grad_logits.numel(), block),)](
+                grad_logits, grad_loss.detach().reshape(1), grad_logits.numel(), BLOCK=block
+            )
         grad_hidden = grad_weight = None
         if ctx.needs_input_grad[0]:
             grad_hidden = selected.new_zeros((ctx.num_rows, selected.shape[1]))

@@ -14,7 +14,7 @@ import functools
 
 import torch
 
-from halo.env import env_flag
+from halo.env import env_flag, env_int
 
 _PATCHED_ATTR = "_halo_mlp_overlap"
 _side_streams: dict[int, torch.cuda.Stream] = {}
@@ -22,6 +22,12 @@ _side_streams: dict[int, torch.cuda.Stream] = {}
 
 def gemma4_mlp_overlap_enabled() -> bool:
     return env_flag("HALO_GEMMA4_MLP_OVERLAP", True)
+
+
+def gemma4_mlp_overlap_min_tokens() -> int:
+    """Tokens per rank from which the side stream pays: measured (8x H200, Gemma 4 26B EP8) 6% faster at 8,192 and 3%
+    slower at 2,048, where the dense MLP is too short to fill the dispatch and the stream joins cost host time."""
+    return env_int("HALO_GEMMA4_MLP_OVERLAP_MIN_TOKENS", 4096)
 
 
 def _side_stream(device: torch.device) -> torch.cuda.Stream:
@@ -50,6 +56,7 @@ def _overlapped_forward(original):
             or getattr(self, "hidden_size_per_layer_input", 0)
             or not hidden_states.is_cuda
             or not gemma4_mlp_overlap_enabled()
+            or hidden_states.shape[:-1].numel() < gemma4_mlp_overlap_min_tokens()
             or torch.cuda.is_current_stream_capturing()
         ):
             return original(
