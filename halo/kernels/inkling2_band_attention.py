@@ -257,6 +257,7 @@ def _band_bwd_dq_kernel(
     m64 = offs_m.to(tl.int64)
     if SHEARED:
         sheared_rows = Bias + b64 * SB + h * WR + m64 * (H * WR)
+        sheared_drows = DBias + b64 * SB + h * WR + m64 * (H * WR)
     q = tl.load(Q + b64 * sqb + m64[:, None] * sqs + h * sqh + offs_d[None, :], mask=m_ok[:, None], other=0.0)
     do = tl.load(DO + ((b64 * S + m64[:, None]) * H + h) * D + offs_d[None, :], mask=m_ok[:, None], other=0.0)
     lse = tl.load(Lse + (b64 * H + h) * S + offs_m, mask=m_ok, other=0.0) * 1.4426950408889634
@@ -279,13 +280,18 @@ def _band_bwd_dq_kernel(
         bias_ptrs = row_offset[:, None] + dist
         if SHEARED:
             col0 = tl.multiple_of(_SHEAR_OFFSET + 1 - BN - start_n, 8)
-            bias = tl.load(sheared_rows[:, None] + (col0 + rn)[None, :]).to(tl.float32)
+            cols = (col0 + rn)[None, :]
+            bias = tl.load(sheared_rows[:, None] + cols).to(tl.float32)
         else:
             bias = tl.load(Bias + bias_ptrs, mask=valid, other=0.0).to(tl.float32)
         p = tl.where(valid, tl.exp2(qk * qk_scale + bias * 1.4426950408889634 - lse[:, None]), 0.0)
         dp = tl.dot(do, tl.trans(v))
         ds = p * (dp - di[:, None])
-        tl.store(DBias + bias_ptrs, ds.to(DBias.dtype.element_ty), mask=valid)
+        if SHEARED:
+            # Out-of-band entries are zeros landing in the gaps between rows (row width E + 128 >= BM + BN).
+            tl.store(sheared_drows[:, None] + cols, ds.to(DBias.dtype.element_ty), mask=m_ok[:, None])
+        else:
+            tl.store(DBias + bias_ptrs, ds.to(DBias.dtype.element_ty), mask=valid)
         dq = tl.dot(ds.to(k.dtype), k, dq)
     dq = dq * scale
     tl.store(DQ + ((b64 * S + m64[:, None]) * H + h) * D + offs_d[None, :], dq.to(DQ.dtype.element_ty), mask=m_ok[:, None])
@@ -313,6 +319,23 @@ def _strides(t: torch.Tensor) -> tuple[int, int, int]:
 # rows of a tile start one element apart, so no load vectorizes): with padding around the storage, the band kernels
 # read whole tiles unmasked and drop what lies outside the band with the score mask they apply anyway.
 _SHEAR_PAD = 256  # >= BM + BN of any tile config
+SHEAR_BUILD_CONFIG = (16, 1024, 8)  # queries per program, column block, num_warps (tools/buildbench.py)
+REL_GRAD_CONFIG = (32, 64, 2)  # the same for the relative logits' gradient (tools/relgradbench.py)
+
+
+@triton.jit
+def _sheared_bias_block(
+    rel, rr, Proj, Out, base, q_first, q_ok, e_first, H: tl.constexpr, E: tl.constexpr, WR: tl.constexpr,
+    BQ: tl.constexpr, BE: tl.constexpr,
+):
+    offs_e = e_first + tl.arange(0, BE)
+    e_ok = (offs_e >= 0) & (offs_e < E)
+    proj = tl.load(Proj + rr[:, None] * E + offs_e[None, :], mask=e_ok[None, :], other=0.0)
+    logits = tl.dot(rel, proj)
+    first = q_first.to(tl.int64) * (H * WR - 1) + _SHEAR_OFFSET + e_first
+    rows = (8 * (H * WR - 1)) * tl.arange(0, BQ).to(tl.int64)
+    out = Out + base + first + rows[:, None] + tl.arange(0, BE)[None, :]
+    tl.store(out, logits.to(Out.dtype.element_ty), mask=q_ok[:, None] & e_ok[None, :])
 
 
 @triton.jit(do_not_specialize=["S", "SB"])
@@ -321,7 +344,9 @@ def _sheared_bias_kernel(
     BQ: tl.constexpr, BE: tl.constexpr,
 ):
     """``rel @ proj`` into the sheared layout. A program takes BQ queries of one residue modulo 8 (8 apart), whose
-    rows start at one alignment, and stores its column block shifted so that every row's run starts 16-byte aligned."""
+    rows start at one alignment, and a column block shifted to start each row's run on that alignment: ``E / BE``
+    blocks from the first aligned distance (0 to 7), and one 16-wide block for the distances before it. (Stores the
+    compiler can prove 16-byte aligned measured 3x slower here; these are not hinted.)"""
     pid_q = tl.program_id(0)
     pid_bh = tl.program_id(1)
     pid_e = tl.program_id(2)
@@ -334,49 +359,96 @@ def _sheared_bias_kernel(
     q64 = offs_q.to(tl.int64)
     rr = tl.arange(0, R)
     rel = tl.load(Rel + ((b.to(tl.int64) * S + q64[:, None]) * H + h) * R + rr[None, :], mask=q_ok[:, None], other=0.0)
+    base = b.to(tl.int64) * SB + h * WR
     # A row's distance e sits at q * (H * WR - 1) + OFFSET + e: aligned where e = q - OFFSET (mod 8).
-    e_first = (residue + 8 - _SHEAR_OFFSET) % 8 - 8 + pid_e * BE
-    offs_e = e_first + tl.arange(0, BE)
-    e_ok = (offs_e >= 0) & (offs_e < E)
-    proj = tl.load(Proj + rr[:, None] * E + offs_e[None, :], mask=e_ok[None, :], other=0.0)
-    logits = tl.dot(rel, proj)
-    first = tl.multiple_of(q_first.to(tl.int64) * (H * WR - 1) + _SHEAR_OFFSET + e_first, 8)
-    rows = (8 * (H * WR - 1)) * tl.arange(0, BQ).to(tl.int64)
-    out = Out + b.to(tl.int64) * SB + h * WR + first + rows[:, None] + tl.arange(0, BE)[None, :]
-    tl.store(out, logits.to(Out.dtype.element_ty), mask=q_ok[:, None] & e_ok[None, :])
+    aligned = (residue + 8 - _SHEAR_OFFSET) % 8
+    if pid_e * BE < E:
+        _sheared_bias_block(rel, rr, Proj, Out, base, q_first, q_ok, aligned + pid_e * BE, H, E, WR, BQ, BE)
+    else:
+        _sheared_bias_block(rel, rr, Proj, Out, base, q_first, q_ok, aligned - 16, H, E, WR, BQ, 16)
 
 
 class _ShearedBias:
     """``rel_states @ proj`` (``[B, S, H, R] @ [R, E]``) in the sheared layout: ``data`` (the storage past its front
-    padding), the batch stride and the row width."""
+    padding), the batch stride and the row width. ``build=False`` leaves it unwritten (the bias gradient's buffer)."""
 
-    def __init__(self, rel_states: torch.Tensor, proj: torch.Tensor):
-        batch, length, heads, rank = rel_states.shape
-        extent = proj.shape[-1]
+    def __init__(self, shape: tuple, device: torch.device, dtype: torch.dtype):
+        batch, length, heads, extent = shape
         self.extent = extent
-        self.row = extent + 8
+        # Rows E + 128 apart: the dQ kernel's out-of-band (zero) gradient stores land in the gaps.
+        self.row = extent + 128
         self.batch_stride = length * heads * self.row
-        self.dtype = rel_states.dtype
-        self.shape = (batch, length, heads, extent)
+        self.dtype = dtype
+        self.shape = tuple(shape)
         # Back padding: unmasked tiles run up to a tile past the last query.
         total = _SHEAR_PAD + batch * self.batch_stride + 128 * heads * self.row + _SHEAR_PAD
-        storage = torch.empty(total, device=rel_states.device, dtype=rel_states.dtype)
+        storage = torch.empty(total, device=device, dtype=dtype)
         self.data = storage[_SHEAR_PAD:]
+
+    @classmethod
+    def build(cls, rel_states: torch.Tensor, proj: torch.Tensor) -> "_ShearedBias":
+        batch, length, heads, rank = rel_states.shape
+        extent = proj.shape[-1]
+        self = cls((batch, length, heads, extent), rel_states.device, rel_states.dtype)
         rel = rel_states.contiguous()
-        bq, be = 32, 128
+        bq, be, warps = SHEAR_BUILD_CONFIG
         groups = triton.cdiv(length, 8 * bq) * 8
-        _sheared_bias_kernel[(groups, batch * heads, triton.cdiv(extent + 8, be))](
+        _sheared_bias_kernel[(groups, batch * heads, triton.cdiv(extent, be) + 1)](
             rel, proj.contiguous(), self.data, length, self.batch_stride, H=heads, E=extent, R=rank, WR=self.row,
-            BQ=bq, BE=be, num_warps=4,
+            BQ=bq, BE=be, num_warps=warps,
         )
+        return self
+
+
+@triton.jit(do_not_specialize=["S", "SB"])
+def _sheared_rel_grad_kernel(
+    DBias, Proj, DRel, S, SB, H: tl.constexpr, E: tl.constexpr, R: tl.constexpr, WR: tl.constexpr,
+    BQ: tl.constexpr, BE: tl.constexpr,
+):
+    """``d_rel[b, q, h] = dbias[b, q, h, :q + 1] @ proj[:, :q + 1].T`` from the sheared bias gradient (distances past
+    the query were never written), BQ queries of one residue modulo 8 per program, as the builder reads its rows."""
+    pid_q = tl.program_id(0)
+    pid_bh = tl.program_id(1)
+    b = pid_bh // H
+    h = pid_bh - b * H
+    residue = pid_q % 8
+    q_first = (pid_q // 8) * (8 * BQ) + residue
+    offs_q = q_first + 8 * tl.arange(0, BQ)
+    q_ok = offs_q < S
+    rr = tl.arange(0, R)
+    first = b.to(tl.int64) * SB + h * WR + q_first.to(tl.int64) * (H * WR - 1) + _SHEAR_OFFSET
+    rows = DBias + first + ((8 * (H * WR - 1)) * tl.arange(0, BQ).to(tl.int64))[:, None]
+    aligned = (residue + 8 - _SHEAR_OFFSET) % 8
+    acc = tl.zeros([BQ, R], tl.float32)
+    for e0 in range(aligned - BE, E, BE):
+        offs_e = e0 + tl.arange(0, BE)
+        ok = q_ok[:, None] & (offs_e[None, :] >= 0) & (offs_e[None, :] < E) & (offs_e[None, :] <= offs_q[:, None])
+        d = tl.load(rows + offs_e[None, :], mask=ok, other=0.0)
+        proj_t = tl.load(Proj + rr[None, :] * E + offs_e[:, None], mask=(offs_e[:, None] >= 0) & (offs_e[:, None] < E), other=0.0)
+        acc = tl.dot(d, proj_t, acc)
+    out = DRel + ((b.to(tl.int64) * S + offs_q.to(tl.int64)[:, None]) * H + h) * R + rr[None, :]
+    tl.store(out, acc.to(DRel.dtype.element_ty), mask=q_ok[:, None])
+
+
+def _sheared_rel_grad(dbias: "_ShearedBias", proj: torch.Tensor) -> torch.Tensor:
+    batch, length, heads, extent = dbias.shape
+    rank = proj.shape[0]
+    d_rel = torch.empty((batch, length, heads, rank), device=proj.device, dtype=dbias.dtype)
+    bq, be, warps = REL_GRAD_CONFIG
+    _sheared_rel_grad_kernel[(triton.cdiv(length, 8 * bq) * 8, batch * heads)](
+        dbias.data, proj.contiguous(), d_rel, length, dbias.batch_stride, H=heads, E=extent, R=rank, WR=dbias.row,
+        BQ=bq, BE=be, num_warps=warps,
+    )
+    return d_rel
 
 
 def _relative_logits(rel_states: torch.Tensor, proj: torch.Tensor):
     """The band's relative logits: sheared above LARGE_TOKENS tokens (with the tile configs those calls run), the
     plain ``[B, S, H, E]`` product at and below it."""
     batch, length = rel_states.shape[:2]
-    if batch * length > LARGE_TOKENS and rel_states.shape[-1] >= 16 and proj.shape[-1] % 8 == 0:
-        return _ShearedBias(rel_states, proj)
+    # (A trained projection takes the plain path: its gradient reads the plain bias gradient.)
+    if batch * length > LARGE_TOKENS and rel_states.shape[-1] >= 16 and proj.shape[-1] % 8 == 0 and not proj.requires_grad:
+        return _ShearedBias.build(rel_states, proj)
     return rel_states @ proj
 
 
@@ -445,11 +517,17 @@ def _band_backward(q, k, v, bias, d_out, lse, delta, scale, window):
     dq = torch.empty((batch, length, heads, dim), device=q.device, dtype=q.dtype)
     dk = torch.empty((batch, length, kv_heads, dim), device=q.device, dtype=k.dtype)
     dv = torch.empty((batch, length, kv_heads, dim), device=q.device, dtype=v.dtype)
-    # The dQ kernel writes every distance a query reaches; only the first ``window - 1`` queries reach fewer than all.
     extent = bias.shape[-1]
-    dbias = torch.empty((batch, length, heads, extent), device=q.device, dtype=bias.dtype)
-    dbias[:, : min(length, window)].zero_()
     data, batch_stride, row, sheared = _bias_args(bias)
+    if sheared:
+        # Read back by _sheared_rel_grad only at the distances each query reaches.
+        dbias = _ShearedBias(bias.shape, q.device, bias.dtype)
+        dbias_data = dbias.data
+    else:
+        # The dQ kernel writes every distance a query reaches; only the first ``window - 1`` queries reach fewer.
+        dbias = torch.empty((batch, length, heads, extent), device=q.device, dtype=bias.dtype)
+        dbias[:, : min(length, window)].zero_()
+        dbias_data = dbias
     bm, bn, warps, stages = DKDV_CONFIG
     _band_bwd_dkdv_kernel[(triton.cdiv(length, bn), batch * kv_heads)](
         q, k, v, data, d_out, lse, delta, dk, dv, *_strides(q), *_strides(k), *_strides(v), length, batch_stride,
@@ -458,7 +536,7 @@ def _band_backward(q, k, v, bias, d_out, lse, delta, scale, window):
     )
     bm, bn, warps, stages = DQ_CONFIG_LARGE if sheared else DQ_CONFIG
     _band_bwd_dq_kernel[(triton.cdiv(length, bm), batch * heads)](
-        q, k, v, data, d_out, lse, delta, dq, dbias, *_strides(q), *_strides(k), *_strides(v), length, batch_stride,
+        q, k, v, data, d_out, lse, delta, dq, dbias_data, *_strides(q), *_strides(k), *_strides(v), length, batch_stride,
         scale, H=heads, GROUP=group, E=extent, W=window, D=dim, BM=bm, BN=bn, SHEARED=sheared, WR=row,
         num_warps=warps, num_stages=stages,
     )
@@ -547,7 +625,12 @@ class _BandAttention(torch.autograd.Function):
             dq[:, extent:] += dq_far
             dk[:, :-extent] += dk_far
             dv[:, :-extent] += dv_far
-        d_rel = dbias @ proj.t() if ctx.needs_input_grad[3] else None
+        if not ctx.needs_input_grad[3]:
+            d_rel = None
+        elif isinstance(dbias, _ShearedBias):
+            d_rel = _sheared_rel_grad(dbias, proj)
+        else:
+            d_rel = dbias @ proj.t()
         d_proj = None
         if ctx.needs_input_grad[4]:
             d_proj = rel_states.reshape(-1, rel_states.shape[-1]).t() @ dbias.reshape(-1, dbias.shape[-1])
