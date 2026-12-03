@@ -177,8 +177,7 @@ def _weighted_gather_kernel(g_ptr, idx_ptr, w_ptr, out_ptr, rows_total, H: tl.co
 class _FrozenMoETail(torch.autograd.Function):
     @staticmethod
     def forward(ctx, gate_up, down, offs, weights, sorted_token_idx, inv_map, gate_cap, up_cap, stash):
-        import torch.nn.functional as F  # noqa: PLC0415
-
+        from halo.kernels.inkling2_expert_gemm import forward_mm  # noqa: PLC0415
         from halo.kernels.moe_permute import gather_reduce_rows  # noqa: PLC0415
 
         offs = offs.to(torch.int32)
@@ -194,7 +193,7 @@ class _FrozenMoETail(torch.autograd.Function):
                 _swiglu_fwd_kernel[(triton.cdiv(total, _ELEMENTWISE_BLOCK),)](
                     gate_up, activation, total, m, gate_cap, up_cap, BLOCK=_ELEMENTWISE_BLOCK, num_warps=4
                 )
-            out = gather_reduce_rows(F.grouped_mm(activation, down, offs=offs).contiguous(), inv_map, weights)
+            out = gather_reduce_rows(forward_mm(activation, down, offs).contiguous(), inv_map, weights)
             if stash is not None and not torch.is_grad_enabled():
                 stash["moe"] = out
         ctx.save_for_backward(gate_up, down, offs, weights, sorted_token_idx.contiguous())
@@ -203,7 +202,7 @@ class _FrozenMoETail(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out):
-        import torch.nn.functional as F  # noqa: PLC0415
+        from halo.kernels.inkling2_expert_gemm import backward_mm  # noqa: PLC0415
 
         gate_up, down, offs, weights, sorted_token_idx = ctx.saved_tensors
         gate_cap, up_cap = ctx.caps
@@ -219,7 +218,7 @@ class _FrozenMoETail(torch.autograd.Function):
             _weighted_gather_kernel[(rows, triton.cdiv(hidden, 1024))](
                 grad_out, sorted_token_idx, weights, weighted, rows, H=hidden, BLOCK=1024, num_warps=4
             )
-            grad_activation = F.grouped_mm(weighted, down.transpose(-2, -1), offs=offs)
+            grad_activation = backward_mm(weighted, down, offs)
             del weighted
             _moe_tail_bwd_kernel[(triton.cdiv(rows, 8),)](
                 gate_up, grad_activation, weights, d_gate_up, d_weights, rows, M=m, GATE_CAP=gate_cap,

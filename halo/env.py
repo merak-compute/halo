@@ -157,6 +157,12 @@ def inkling2_moe_tail_enabled() -> bool:
     return env_flag("HALO_INKLING2_MOE_TAIL", True)
 
 
+def inkling2_expert_gemm_enabled() -> bool:
+    """Whether Inkling-2-Mini's frozen bf16 expert GEMMs run Halo's Triton grouped GEMM (bit-identical to torch's) on
+    steps with few routed rows per expert (``halo/kernels/inkling2_expert_gemm.py``)."""
+    return env_flag("HALO_INKLING2_EXPERT_GEMM", True)
+
+
 def inkling2_lean_kept_calls_enabled() -> bool:
     """Whether, on a step above 4096 tokens (where the checkpoint plan cannot keep every decoder call), the calls that
     keep their activations hold less and rebuild it, bit for bit, in the backward: the message-gate logits and the fp32

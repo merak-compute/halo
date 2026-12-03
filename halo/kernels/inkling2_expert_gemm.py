@@ -1,0 +1,164 @@
+"""Grouped GEMMs over a frozen bf16 expert bank for steps with few routed rows per expert.
+
+At a few dozen to a few hundred rows per expert a grouped expert GEMM streams its whole bank (Inkling-2-Mini's
+gate/up bank is 1.36 GB) and the device's read rate bounds it; torch's grouped GEMM (CUTLASS) reads it at ~3.1 TB/s.
+Here one program takes one row tile of one expert (found from the group ends) and one column tile, the row tiles of an
+expert launched next to each other so they share its weight tile in L2. Each output is accumulated in fp32 over the
+reduction dim in order, as CUTLASS does: the outputs are bit for bit F.grouped_mm's (checked at every shape and tile
+they run)."""
+
+from __future__ import annotations
+
+import torch
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _row_tile(Offs, t, E: tl.constexpr, BM: tl.constexpr):
+    """``(expert, first row, end row)`` of the ``t``-th row tile over all experts (``BM`` rows of one expert); the
+    expert is ``E`` past the last tile."""
+    ex = tl.arange(0, E)
+    ends = tl.load(Offs + ex)
+    starts = tl.load(Offs + ex - 1, mask=ex > 0, other=0)
+    tiles = (ends - starts + BM - 1) // BM
+    cum = tl.cumsum(tiles, 0)
+    e = tl.sum((cum <= t).to(tl.int32), 0)
+    pick = ex == e
+    first_tile = tl.sum(tl.where(pick, cum - tiles, 0), 0)
+    m0 = tl.sum(tl.where(pick, starts, 0), 0) + (t - first_tile) * BM
+    return e, m0, tl.sum(tl.where(pick, ends, 0), 0)
+
+
+# K and N are runtime values (Mini's gate/up and down shapes share one binary per kernel).
+@triton.jit
+def _gmm_kernel(X, W, Offs, Y, N, K, E: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+                CHUNK: tl.constexpr):
+    """``Y[rows of e] = X[rows of e] @ W[e]``: ``X`` ``[rows, K]``, ``W`` ``[E, K, N]``, ``Y`` ``[rows, N]``; a
+    program takes up to ``CHUNK`` row tiles of one expert in turn (the later ones read the weight tile from L2)."""
+    e, m_first, end = _row_tile(Offs, tl.program_id(1), E, BM * CHUNK)
+    if e < E:
+        w_base = W + e.to(tl.int64) * K * N
+        cols = tl.program_id(0) * BN + tl.arange(0, BN)
+        for m0 in range(m_first, tl.minimum(m_first + BM * CHUNK, end), BM):
+            rows = m0 + tl.arange(0, BM)
+            ok = rows < end
+            r64 = rows.to(tl.int64)
+            acc = tl.zeros([BM, BN], tl.float32)
+            for k0 in range(0, K, BK):
+                k = k0 + tl.arange(0, BK)
+                x = tl.load(X + r64[:, None] * K + k[None, :], mask=ok[:, None], other=0.0)
+                w = tl.load(w_base + k[:, None] * N + cols[None, :])
+                acc = tl.dot(x, w, acc)
+            tl.store(Y + r64[:, None] * N + cols[None, :], acc.to(Y.dtype.element_ty), mask=ok[:, None])
+
+
+@triton.jit
+def _gmm_t_kernel(X, W, Offs, Y, N, K, E: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr, BN: tl.constexpr,
+                  CHUNK: tl.constexpr):
+    """``Y[rows of e] = X[rows of e] @ W[e].T``: ``X`` ``[rows, N]``, ``W`` ``[E, K, N]``, ``Y`` ``[rows, K]``."""
+    e, m_first, end = _row_tile(Offs, tl.program_id(1), E, BM * CHUNK)
+    if e < E:
+        w_base = W + e.to(tl.int64) * K * N
+        cols = tl.program_id(0) * BK + tl.arange(0, BK)
+        for m0 in range(m_first, tl.minimum(m_first + BM * CHUNK, end), BM):
+            rows = m0 + tl.arange(0, BM)
+            ok = rows < end
+            r64 = rows.to(tl.int64)
+            acc = tl.zeros([BM, BK], tl.float32)
+            for n0 in range(0, N, BN):
+                n = n0 + tl.arange(0, BN)
+                x = tl.load(X + r64[:, None] * N + n[None, :], mask=ok[:, None], other=0.0)
+                w = tl.load(w_base + cols[None, :] * N + n[:, None])
+                acc = tl.dot(x, w, acc)
+            tl.store(Y + r64[:, None] * K + cols[None, :], acc.to(Y.dtype.element_ty), mask=ok[:, None])
+
+
+# (BM, BN, BK, num_warps, num_stages, CHUNK); for the transposed product (BM, BK out, BN reduced, ...). Gate/up
+# (2304 x 2304) and down (1152 x 2304) banks, skewed top-8 routing, ms against torch's:
+#   1,024 tokens: forward 0.352 / 0.213 (0.473 / 0.281), transposed 0.388 / 0.213 (0.467 / 0.260)
+#   2,048 tokens: forward 0.433 / 0.250 (0.604 / 0.325), transposed 0.505 / 0.269 (0.604 / 0.309)
+#   4,096 tokens: forward 0.745 / 0.406 (0.822 / 0.434), transposed 0.912 / 0.436 (0.808 / 0.450)
+FWD_CONFIG = (128, 256, 64, 8, 4, 1)
+BWD_CONFIG = (128, 128, 64, 8, 3, 1)
+# Routed rows up to which each direction runs here (4,096 and 2,048 tokens at top-8), torch's grouped GEMM above.
+FWD_MAX_ROWS = 32768
+BWD_MAX_ROWS = 16384
+
+
+def covers(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    """bf16 CUDA operands, a contiguous ``[E, K, N]`` weight of a power-of-two expert count, and K, N divided by both
+    kernels' tiles."""
+    if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16 or weight.dim() != 3 or x.dim() != 2:
+        return False
+    if not (x.is_cuda and weight.is_cuda and weight.is_contiguous()):
+        return False
+    experts, k, n = weight.shape
+    if experts & (experts - 1) or experts > 1024:
+        return False
+    return n % FWD_CONFIG[1] == 0 and k % FWD_CONFIG[2] == 0 and k % BWD_CONFIG[1] == 0 and n % BWD_CONFIG[2] == 0
+
+
+def gmm(x: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor, config=None) -> torch.Tensor:
+    """``F.grouped_mm(x, weight, offs=offs)`` for ``x`` ``[rows, K]``, ``weight`` ``[E, K, N]``, int32 ``offs``."""
+    bm, bn, bk, warps, stages, chunk = config or FWD_CONFIG
+    experts, k, n = weight.shape
+    x = x.contiguous()
+    y = torch.empty((x.shape[0], n), device=x.device, dtype=x.dtype)
+    if x.shape[0]:
+        # Column tiles fastest: the programs running together read whole rows of one expert's weight.
+        grid = (n // bn, triton.cdiv(x.shape[0], bm * chunk) + experts)
+        _gmm_kernel[grid](x, weight, offs, y, n, k, E=experts, BM=bm, BN=bn, BK=bk, CHUNK=chunk, num_warps=warps,
+                          num_stages=stages)
+    return y
+
+
+def gmm_t(x: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor, config=None) -> torch.Tensor:
+    """``F.grouped_mm(x, weight.transpose(-2, -1), offs=offs)`` for ``x`` ``[rows, N]``, ``weight`` ``[E, K, N]``."""
+    bm, bk, bn, warps, stages, chunk = config or BWD_CONFIG
+    experts, k, n = weight.shape
+    x = x.contiguous()
+    y = torch.empty((x.shape[0], k), device=x.device, dtype=x.dtype)
+    if x.shape[0]:
+        grid = (k // bk, triton.cdiv(x.shape[0], bm * chunk) + experts)
+        _gmm_t_kernel[grid](x, weight, offs, y, n, k, E=experts, BM=bm, BK=bk, BN=bn, CHUNK=chunk, num_warps=warps,
+                            num_stages=stages)
+    return y
+
+
+def _enabled() -> bool:
+    from halo.env import inkling2_expert_gemm_enabled, inkling2_fused_enabled  # noqa: PLC0415
+
+    return inkling2_fused_enabled() and inkling2_expert_gemm_enabled()
+
+
+def forward_mm(x: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
+    """``F.grouped_mm(x, weight, offs=offs)``, here where it is faster."""
+    if x.shape[0] <= FWD_MAX_ROWS and _enabled() and covers(x, weight):
+        return gmm(x, weight, offs)
+    return torch.nn.functional.grouped_mm(x, weight, offs=offs)
+
+
+def backward_mm(grad: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
+    """``F.grouped_mm(grad, weight.transpose(-2, -1), offs=offs)``, here where it is faster."""
+    if grad.shape[0] <= BWD_MAX_ROWS and _enabled() and covers(grad, weight):
+        return gmm_t(grad, weight, offs)
+    return torch.nn.functional.grouped_mm(grad.contiguous(), weight.transpose(-2, -1), offs=offs)
+
+
+class _FrozenGroupedMM(torch.autograd.Function):
+    """``x @ weight[expert]`` with a frozen ``weight``: no weight gradient, nothing but ``offs`` held."""
+
+    @staticmethod
+    def forward(ctx, x, weight, offs):
+        ctx.save_for_backward(weight, offs)
+        return forward_mm(x, weight, offs)
+
+    @staticmethod
+    def backward(ctx, grad):
+        weight, offs = ctx.saved_tensors
+        return backward_mm(grad, weight, offs), None, None
+
+
+def frozen_grouped_mm(x: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
+    return _FrozenGroupedMM.apply(x, weight, offs.to(torch.int32))

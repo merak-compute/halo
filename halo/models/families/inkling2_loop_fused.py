@@ -24,6 +24,7 @@ from halo.env import (
     inkling2_band_attention_enabled,
     inkling2_checkpoint_plan_enabled,
     inkling2_cuda_graphs_enabled,
+    inkling2_expert_gemm_enabled,
     inkling2_fused_enabled,
     inkling2_fused_head_enabled,
     inkling2_lean_kept_calls_enabled,
@@ -176,6 +177,18 @@ def _warm_jobs(text, device: torch.device) -> list:
         )
         run(out, [gate_up, weights])
 
+    def expert_gemm():
+        if not inkling2_expert_gemm_enabled():
+            return
+        from halo.kernels import inkling2_expert_gemm as eg  # noqa: PLC0415
+
+        # One binary per kernel serves every K, N divisible by 16 (the expert count is compiled in).
+        experts = getattr(text, "num_experts", None) or getattr(text, "n_routed_experts", None) or 128
+        weight = torch.zeros((experts, 128, 256), device=device, dtype=bf16)
+        offs = torch.arange(1, experts + 1, device=device, dtype=torch.int32)
+        eg.gmm(torch.zeros((experts, 128), device=device, dtype=bf16), weight, offs)
+        eg.gmm_t(torch.zeros((experts, 256), device=device, dtype=bf16), weight, offs)
+
     def head():
         if not inkling2_fused_head_enabled():
             return
@@ -185,7 +198,7 @@ def _warm_jobs(text, device: torch.device) -> list:
         grad = torch.zeros(tokens, hidden, device=device, dtype=bf16)
         flce.fused_linear_cross_entropy_backward(torch.ones((), device=device), grad, None, None)
 
-    return [swiglu, residuals, convolutions, head_norms, gates, band, moe_tail, head]
+    return [expert_gemm, swiglu, residuals, convolutions, head_norms, gates, band, moe_tail, head]
 
 
 def _warm(text, device: torch.device) -> None:
@@ -863,10 +876,8 @@ class _CheckpointPlan:
     measurement did not finish keeps its last plan, or none."""
 
     # Left free of the allocator's peak: other allocations, the allocator's own slack and the optimizer's first step.
-    # (The unchanged source itself peaks at 137.7 GiB reserved of the card's 139.8 at 4096x5; with 6 GiB + 3% the
-    # plan stopped at 45 of 48 calls at 16384x1, 3 calls / ~5 GiB short.)
-    _MARGIN_BYTES = 2 << 30
-    _MARGIN_FRACTION = 0.015
+    _MARGIN_BYTES = 6 << 30
+    _MARGIN_FRACTION = 0.03
     # Over the measured call in the first plan, which costs every kept call as that one.
     _FIRST_FACTOR = 1.15
     # Over the largest measured call of a kind, for calls of that kind the second step did not keep.
@@ -1126,6 +1137,43 @@ def _install_moe_tail(ep_cls) -> None:
 
     setattr(_compute_experts_grouped, _MARK, True)
     ep_cls._compute_experts_grouped = _compute_experts_grouped
+
+
+# Routed rows up to which a frozen bf16 expert GEMM takes Halo's Triton grouped GEMM (4,096 tokens at top-8; its
+# backward to 2,048): there it streams the bank faster than torch's, bit for bit the same.
+_EXPERT_GEMM_MAX_ROWS = 32768
+
+
+def _expert_gemm_covers(self, x: torch.Tensor, weight, offs, out_dtype) -> bool:
+    return (
+        x.shape[0] <= _EXPERT_GEMM_MAX_ROWS
+        and offs is not None
+        and inkling2_fused_enabled()
+        and inkling2_expert_gemm_enabled()
+        and getattr(self, "_lowp", None) is None
+        and isinstance(weight, torch.Tensor)
+        and not weight.requires_grad
+        and weight.dtype == out_dtype == x.dtype
+    )
+
+
+def _install_expert_gemm(ep_cls) -> None:
+    if getattr(ep_cls._expert_base_proj, _MARK, False):
+        return
+    upstream = ep_cls._expert_base_proj
+
+    @functools.wraps(upstream)
+    def _expert_base_proj(self, x, weight_attr, offs, out_dtype):
+        weight = getattr(self, weight_attr, None)
+        if _expert_gemm_covers(self, x, weight, offs, out_dtype):
+            from halo.kernels import inkling2_expert_gemm as expert_gemm  # noqa: PLC0415
+
+            if expert_gemm.covers(x, weight):
+                return expert_gemm.frozen_grouped_mm(x, weight, offs)
+        return upstream(self, x, weight_attr, offs, out_dtype)
+
+    setattr(_expert_base_proj, _MARK, True)
+    ep_cls._expert_base_proj = _expert_base_proj
 
 
 def _install_glu(ep_cls) -> None:
@@ -1397,6 +1445,7 @@ def install_inkling2_loop_fused() -> None:
 
     _install_glu(EPInkling2LoopMoELayer)
     _install_moe_tail(EPInkling2LoopMoELayer)
+    _install_expert_gemm(EPInkling2LoopMoELayer)
     head_cls = loop_modeling.Inkling2LoopForConditionalGeneration
     if not getattr(head_cls.forward, _MARK, False):
         head_cls.forward = _head_forward(head_cls.forward)
