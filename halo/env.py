@@ -123,6 +123,12 @@ def weight_sync_gather_ahead() -> int:
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
 
 
+def inkling2_fused_kernels_enabled() -> bool:
+    """Whether Inkling 2's and Inkling-2-Mini's elementwise chains (the softcapped SwiGLU, the block and message
+    residuals, the message gates, the short convolutions) run their fused kernels on CUDA instead of the eager ops."""
+    return env_flag("HALO_INKLING2_FUSED_KERNELS", True)
+
+
 def watchdog_bounded_seconds() -> float:
     """Longest a rank may block in one rollout call, since every peer waits at the next collective."""
     return nccl_timeout().total_seconds() * WATCHDOG_WARN_FRACTION
