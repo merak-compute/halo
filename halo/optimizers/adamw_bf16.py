@@ -56,10 +56,9 @@ _ROW_ONE_MINUS_BETA1 = tl.constexpr(6)
 _ROW_ONE_MINUS_BETA2 = tl.constexpr(7)
 # Each program binary-searches its launch's first-program row, one probe per halving: 8 probes at this cap.
 _MAX_TENSORS_PER_LAUNCH = 256
-# Hopper (H100/H200), B200 and B300, where the multi-tensor launch is measured. Elsewhere each launch steps one tensor
-# at TABLE_SIZE 1, which compiles to a lone tensor's per-element code. On H200, 240 LoRA tensors over 8 steps match
-# their lone launches bit for bit (weights and both moments), and the step takes 2.5 ms instead of 23.3 ms of host
-# launches.
+# B200 and B300, where the multi-tensor launch is measured, and H100/H200, where it steps a LoRA run's 240 adapter
+# tensors bit-identically to their lone launches in one launch instead of 240 (each with its own pinned table copy).
+# Elsewhere each launch steps one tensor at TABLE_SIZE 1, which compiles to a lone tensor's per-element code.
 _MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(9, 0), (10, 0), (10, 3)})
 # A program's lookup and table reads run once for all its blocks (the two 1 - beta reads run per block), so a block
 # costs about what a lone launch's program does; more would leave a launch of small tensors too few programs to fill

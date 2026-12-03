@@ -1,6 +1,7 @@
 """The trainer spine every distributed trainer composes before its TRL/HF base; each concern lives in a sibling
 module."""
 
+import contextlib
 import logging
 from typing import Any, ClassVar, Literal
 
@@ -49,7 +50,6 @@ from halo.models.introspection.context_window import bounded_row_length
 from halo.models.introspection.unwrapping import find_peft_model, unwrap_framework_wrappers
 from halo.models.moe.config_fields import resolve_active_router_aux_loss_coef
 from halo.models.moe.router_logits import mark_router_logits_forced_off
-from halo.models.train_mode import install_fast_train_mode
 from halo.optimizers.registry import (
     NAMED_OPTIMIZER_BUILDERS,
     optim_name,
@@ -106,9 +106,28 @@ from halo.trainers.parallelism.tp_leader import TPLeaderBroadcastMixin
 
 logger = logging.getLogger(__name__)
 
-# At import, as every trainer imports this module: transformers' training_step calls model.train() before each step,
-# a walk over every module with the device idle (halo/models/train_mode.py).
-install_fast_train_mode()
+_TRAIN_WALKED_ATTR = "_halo_train_walked"
+
+
+@contextlib.contextmanager
+def _train_mode_kept(model):
+    """HF's ``training_step`` opens with ``model.train()``, a walk over every submodule (thousands in a large model)
+    on the host each step. Once a step's own call has walked the model into training mode, a later step whose model is
+    still in training mode skips the walk; ``eval()`` (or ``train(False)``) on the model clears it, so the next step
+    walks again."""
+    if not isinstance(model, nn.Module):
+        yield
+        return
+    skip = model.training and model.__dict__.get(_TRAIN_WALKED_ATTR, False)
+    if skip:
+        model.__dict__["train"] = lambda mode=True: model if mode else nn.Module.train(model, mode)
+    try:
+        yield
+    finally:
+        if skip:
+            model.__dict__.pop("train", None)
+        model.__dict__[_TRAIN_WALKED_ATTR] = model.training
+
 
 # Peak-allocated device fraction: a rank this close to full after the first optimizer step OOMs on a later backward.
 MEMORY_MARGIN_WARN_RATIO = 0.92
@@ -632,7 +651,8 @@ class DistributedTrainerMixin(
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
         try:
-            loss = super().training_step(model, inputs, num_items_in_batch)
+            with _train_mode_kept(model):
+                loss = super().training_step(model, inputs, num_items_in_batch)
         except torch.OutOfMemoryError as e:
             # The peers die on launch failures in whatever kernel is on-stream (DeepEP combine, cuBLAS; Xid 43),
             # which read like a compute bug, so the rank that ran out of memory says so, whichever rank it is.

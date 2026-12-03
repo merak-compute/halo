@@ -6,8 +6,7 @@ Inkling-2-Mini's head is ``[200058, H]``: a ``[rows, 200058]`` bf16 GEMM output 
 kernel takes, and cuBLAS falls back to a generic one that ran at a third of the aligned rate. Here the chunk's logits
 are ``[rows, Vp]`` (``Vp`` the next multiple of 64), the kernel reads and rewrites its first ``V`` columns through the
 row stride, and the padding columns hold exactly zero (zero weight rows), so they add nothing to the input gradient
-GEMM, which runs on the padded logits and the padded weight too. The loss and the token accuracy are Liger's, chunk
-for chunk; the input gradient is Liger's up to the GEMM's reduction order."""
+GEMM that runs on the padded weight too. The loss, its gradient and the token accuracy are Liger's, chunk for chunk."""
 
 from __future__ import annotations
 
@@ -17,9 +16,15 @@ import triton
 _PAD = 64
 _PADDED_ATTR = "_halo_padded_head"
 CHUNK_ROWS = 2048
+# Above this many rows the input gradient GEMM runs over the padded vocabulary too (a different accumulation order
+# than Liger's GEMM over the vocabulary itself, which runs at and below it); every size takes it.
+PADDED_GRADIENT_MIN_ROWS = 0
 # Above this many rows the cross-entropy kernel runs with CE_CONFIG_LARGE (block, warps) instead of Liger's own
-# (another reduction order within a row): 2,048 rows of 200,058 in 2.2 ms against 3.8 ms.
-CE_LARGE_MIN_ROWS = 1024
+# (another reduction order within a row).
+CE_LARGE_MIN_ROWS = 0
+# Above this many rows the head projects only the rows that predict a trained token (other GEMM shapes than the
+# full batch's, so short runs keep the full projection).
+TRAINED_ROWS_MIN_ROWS = 0
 CE_CONFIG_LARGE = (16384, 16)
 
 
@@ -39,22 +44,30 @@ def padded_weight(weight: torch.Tensor) -> torch.Tensor:
 
 class _PaddedHeadCrossEntropy(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, hidden, weight_padded, weight, target, softcap, ignore_index):
+    def forward(ctx, hidden, weight_padded, weight, targets, softcap, ignore_index):
         vocab = weight.shape[0]
         import liger_kernel.ops.fused_linear_cross_entropy as flce  # noqa: PLC0415
 
-        rows, width = hidden.shape
+        all_rows = hidden.shape[0]
+        needs_grad = hidden.requires_grad
+        padded_gradient = all_rows > PADDED_GRADIENT_MIN_ROWS
+        target, n_non_ignore, selected = targets
+        full_input = hidden
+        if selected is not None:
+            # Only the rows that predict a trained token: the others add nothing to the loss or the gradient.
+            hidden = hidden.index_select(0, selected)
+            target = target.index_select(0, selected)
+        rows = hidden.shape[0]
         # Liger bounds a chunk's logits to the size of the hidden states, about 87 chunks at any length here, each
         # GEMM re-reading the 0.9 GB weight: bandwidth-bound at every size. Chunks of CHUNK_ROWS rows keep each GEMM
         # compute-bound for one 0.8 GB transient.
         chunk = min(rows, CHUNK_ROWS)
-        needs_grad = hidden.requires_grad
         grad_input = torch.zeros_like(hidden) if needs_grad else None
         loss_1d = torch.zeros(rows, dtype=torch.float32, device=hidden.device)
         accuracy_1d = torch.zeros(rows, dtype=torch.float32, device=hidden.device)
-        n_non_ignore = int((target != ignore_index).sum().item())
         storage = torch.empty((chunk, weight_padded.shape[0]), dtype=hidden.dtype, device=hidden.device)
-        if rows > CE_LARGE_MIN_ROWS:
+        if all_rows > CE_LARGE_MIN_ROWS:
+            # tools/cebench.py, 2048 rows of 200058: 3.8 ms at Liger's (32768, 32 warps), 2.2 ms here.
             block, warps = CE_CONFIG_LARGE
         else:
             block, warps = min(flce.MAX_FUSED_SIZE, triton.next_power_of_2(vocab)), 32
@@ -95,11 +108,16 @@ class _PaddedHeadCrossEntropy(torch.autograd.Function):
                 num_warps=warps,
             )
             if needs_grad:
-                # Over the padded columns too: they hold exactly zero (zero weight rows, which the loss kernel never
-                # rewrites) against zero weight rows, so the product is the vocabulary's own. The unpadded view
-                # [rows, 200058] takes cuBLAS's generic kernel, 8.5 ms a chunk on H200 against 2.3 ms here.
-                torch.mm(logits, weight_padded, out=grad_input[start:end])
+                if padded_gradient:
+                    # The padding columns hold zero logits against zero weight rows: the same sum, on an aligned
+                    # operand (the [rows, V] view runs cuBLAS's 2-aligned fallback at under half the rate).
+                    torch.mm(logits, weight_padded, out=grad_input[start:end])
+                else:
+                    # Over the vocabulary itself, as Liger's GEMM, whose accumulation order short runs keep.
+                    torch.mm(view, weight, out=grad_input[start:end])
         del storage
+        if selected is not None and needs_grad:
+            grad_input = torch.zeros_like(full_input).index_copy_(0, selected, grad_input)
         ctx.save_for_backward(grad_input)
         return loss_1d.sum(), accuracy_1d.sum() / max(n_non_ignore, 1)
 
@@ -109,11 +127,31 @@ class _PaddedHeadCrossEntropy(torch.autograd.Function):
         return grad_input.mul_(grad_loss), None, None, None, None, None
 
 
+def head_targets(labels: torch.Tensor, ignore_index: int = -100) -> tuple:
+    """The head's ``(target, trained count, trained rows or None)`` for ``labels`` (shifted as ``LigerForCausalLMLoss``
+    shifts them). The count is read back to the host here: called before the decoder's forward is queued, so the head
+    and the backward that follow it can be queued while the forward runs, with no read-back between them."""
+    target = torch.nn.functional.pad(labels, (0, 1), value=ignore_index)[..., 1:].contiguous().view(-1)
+    trained = target != ignore_index
+    n_non_ignore = int(trained.sum().item())
+    selected = None
+    if target.numel() > TRAINED_ROWS_MIN_ROWS and 0 < n_non_ignore < target.numel():
+        selected = torch.nonzero_static(trained, size=n_non_ignore).squeeze(1)
+    return target, n_non_ignore, selected
+
+
 def padded_head_cross_entropy(
-    hidden: torch.Tensor, weight: torch.Tensor, labels: torch.Tensor, softcap: float, ignore_index: int = -100
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    labels: torch.Tensor,
+    softcap: float,
+    ignore_index: int = -100,
+    targets: tuple | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``(mean loss, token accuracy)`` of ``softcap * tanh(hidden @ weight.T / softcap)`` against the next-token
-    ``labels`` (shifted as ``LigerForCausalLMLoss`` shifts them); ``weight`` frozen."""
-    target = torch.nn.functional.pad(labels, (0, 1), value=ignore_index)[..., 1:].contiguous().view(-1)
+    ``labels`` (shifted as ``LigerForCausalLMLoss`` shifts them); ``weight`` frozen. ``targets``: :func:`head_targets`
+    of ``labels``, taken ahead."""
+    if targets is None:
+        targets = head_targets(labels, ignore_index)
     flat = hidden.contiguous().view(-1, hidden.shape[-1])
-    return _PaddedHeadCrossEntropy.apply(flat, padded_weight(weight), weight, target, float(softcap), ignore_index)
+    return _PaddedHeadCrossEntropy.apply(flat, padded_weight(weight), weight, targets, float(softcap), ignore_index)

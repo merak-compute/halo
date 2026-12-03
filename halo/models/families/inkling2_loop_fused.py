@@ -26,7 +26,6 @@ from halo.env import (
     inkling2_cuda_graphs_enabled,
     inkling2_fused_enabled,
     inkling2_fused_head_enabled,
-    inkling2_lazy_residuals_enabled,
     inkling2_lean_kept_calls_enabled,
     inkling2_merged_projections_enabled,
     inkling2_moe_tail_enabled,
@@ -141,12 +140,6 @@ def _warm_jobs(text, device: torch.device) -> list:
         projected = z(1, tokens, 2 * hidden)
         out = k.message_combine(projected, hidden_states, messages.select(-2, 1))
         run(out, [projected, hidden_states, messages])
-        rank = getattr(text, "loop_gate_rank", 64)
-        down, stacked = z(rank, 2 * hidden, grad=False), z(2 * hidden, rank, grad=False)
-        out = k.lean_message_gate(
-            hidden_states, messages.select(-2, 1), down, stacked, z(hidden, grad=False), 1e-6, 1e-6, bf16, False
-        )
-        run(out, [hidden_states, messages])
 
     def band():
         if not inkling2_band_attention_enabled():
@@ -325,68 +318,6 @@ def _message_gate(gate, hidden: torch.Tensor, message: torch.Tensor) -> torch.Te
     stacked = _gate_weight(gate)
     projected = F.linear(F.linear(gate_in, down).to(stacked.dtype), stacked)
     return k.message_combine(projected, hidden, message)
-
-
-# Set while a decoder call that keeps its activations runs its forward at a shape the device does not hold in full
-# (:class:`_CheckpointPlan`): its nodes then hold less and rebuild it in the backward (the message gates' projections and
-# combined states, the expert down projection's output), so the plan keeps more calls. Every other call (a shape that
-# fits whole, a checkpointed call's passes) runs the nodes that hold what their backward reads.
-_LEAN: list[bool] = [False]
-# The opposite case, set while a kept call runs at a shape that fits whole with room to spare: its attention holds the
-# relative logits for its backward instead of rebuilding them (the same values, so the same arithmetic).
-_HOLD_BIAS: list[bool] = [False]
-# Per token per call, the relative logits in their largest (sheared) layout: (extent 1024 + 128) x 24 heads, bf16.
-_HOLD_BIAS_BYTES_PER_TOKEN = 1152 * 24 * 2
-_HOLD_BIAS_ROOM_FACTOR = 1.5
-
-
-_MESSAGE_SOURCE_ATTR = "_halo_fused_message_source"
-# Row length above which every message gate and the norm after it run as one node (:func:`_message_gate_norm`). The
-# node is bit for bit the separate nodes, but where one hidden state feeds several gates autograd then adds their
-# gradients in another association, which at 1024x1 (a loss trajectory that repeats exactly, and moves 1% with any
-# rounding change) took the steps 2-5 mean loss from 0.8810 to 0.8884. Rows longer than the relative extent do not
-# repeat from run to run as it is (the far part's FA3 backward), so they take the node; at 1,024 tokens a row, only
-# the lean calls do, as before.
-_GATE_NODE_MIN_LENGTH = 1024
-
-
-def _message_gate_norm(
-    gate, norm, hidden: torch.Tensor, message: torch.Tensor, dtype: torch.dtype, h_lazy=None, m_lazy=None
-) -> torch.Tensor:
-    """``norm(message_gate(hidden, message)).to(dtype)``: for the family's weighted RMS norm with a frozen weight on
-    fp32 ``[B, S, H]`` states, one node (the same kernels and GEMMs, each input's two gradients summed in the norm
-    kernel instead of by autograd). In a lean call it holds only its inputs and the rank-``r`` gate activations, or,
-    where ``hidden`` / ``message`` is a row of a lazily rebuilt residual (``(LazyResidual, row)``), not even those."""
-    weight = getattr(norm, "weight", None)
-    eps = getattr(norm, "variance_epsilon", None)
-    lean = _LEAN[0]
-    if (
-        (lean or hidden.shape[1] > _GATE_NODE_MIN_LENGTH)
-        and type(norm) is loop_modeling.Inkling2LoopRMSNorm
-        and isinstance(weight, torch.Tensor)
-        and not weight.requires_grad
-        and eps is not None
-        and hidden.dim() == 3
-        and hidden.dtype == torch.float32
-        and message.dtype == torch.float32
-        and message.shape == hidden.shape
-        and weight.shape == hidden.shape[-1:]
-    ):
-        # (The combine fused with the norm in one kernel each way measured no faster: 1.424 vs 1.430 s at 16384x1.)
-        return _kernels().lean_message_gate(
-            hidden,
-            message,
-            gate.down_proj.weight,
-            _gate_weight(gate),
-            weight,
-            gate.norm.eps,
-            eps,
-            dtype,
-            lean,
-            h_lazy if lean else None,
-            m_lazy if lean else None,
-        )
-    return _norm_cast(norm, _message_gate(gate, hidden, message), dtype)
 
 
 _ALL_ONES_ATTR = "_halo_fused_all_ones"
@@ -644,7 +575,6 @@ def _attention(attn, q_in, k_in, v_in, attention_mask, position_ids, extra):
             scale=q_norm.scale,
             position_scale=position_scale,
             threshold=q_norm.l2_clip.threshold,
-            lean=_LEAN[0],
         )
         key_states = _dynamic_key_value(attn.k_proj, k_in, k.NORM_L2_CLIP)
         if key_states is None:
@@ -661,9 +591,7 @@ def _attention(attn, q_in, k_in, v_in, attention_mask, position_ids, extra):
             threshold=rel.norm.l2_clip.threshold,
         )
     else:
-        query = k.head_norm(
-            q_lin, attn.num_heads, k.NORM_L2_CLIP, scale=q_norm.scale, threshold=q_norm.threshold, lean=_LEAN[0]
-        )
+        query = k.head_norm(q_lin, attn.num_heads, k.NORM_L2_CLIP, scale=q_norm.scale, threshold=q_norm.threshold)
         key_states = k.head_norm(
             k_lin if k_lin is not None else attn.k_proj.linear(k_in),
             attn.num_key_value_heads,
@@ -699,7 +627,6 @@ def _attention(attn, q_in, k_in, v_in, attention_mask, position_ids, extra):
             rel.rel_extent,
             full,
             stash,
-            _HOLD_BIAS[0],
         )
         out = out.reshape(batch, length, -1)
         return _output_projection(attn.o_proj.linear, k.gated_output(out, gate))
@@ -728,26 +655,64 @@ def _output_projection(linear, x: torch.Tensor) -> torch.Tensor:
     return grouped[0] if grouped is not None else linear(x)
 
 
-def _norm_cast(norm, x: torch.Tensor, dtype: torch.dtype, lazy=None) -> torch.Tensor:
-    """``norm(x).to(dtype)``; above the fused-path token count, for the family's weighted RMS norm with a frozen weight
-    on an fp32 ``[B, S, H]`` input, one kernel each way. ``lazy`` (``(LazyResidual, row)``, a lean call): ``x`` is that
-    residual's row, rebuilt in the backward instead of held."""
+def _fused_norm_covers(norm, x: torch.Tensor, min_tokens: int) -> bool:
     weight = getattr(norm, "weight", None)
-    eps = getattr(norm, "variance_epsilon", None)
-    if (
+    return (
         type(norm) is loop_modeling.Inkling2LoopRMSNorm
         and isinstance(weight, torch.Tensor)
         and not weight.requires_grad
-        and eps is not None
+        and getattr(norm, "variance_epsilon", None) is not None
         and x.dim() == 3
         and x.dtype == torch.float32
-        and x.shape[0] * x.shape[1] > _LARGE_STEP_TOKENS
+        and x.shape[0] * x.shape[1] > min_tokens
         and weight.shape == x.shape[-1:]
-    ):
-        if lazy is not None:
-            return _kernels().lean_rms_norm_cast(x, weight, eps, dtype, lazy)
-        return _kernels().rms_norm_cast(x, weight, eps, dtype)
+    )
+
+
+def _norm_cast(norm, x: torch.Tensor, dtype: torch.dtype, lazy=None) -> torch.Tensor:
+    """``norm(x).to(dtype)``; above the fused-path token count, for the family's weighted RMS norm with a frozen weight
+    on an fp32 ``[B, S, H]`` input, one kernel each way. ``lazy`` (``(LazyResidual, row)``, a lean call): ``x`` is that
+    row of a residual the node rebuilds in its backward instead of holding."""
+    if _fused_norm_covers(norm, x, _LARGE_STEP_TOKENS):
+        return _kernels().rms_norm_cast(
+            x, norm.weight, norm.variance_epsilon, dtype, None if lazy is None else lazy[0].register(lazy[1])
+        )
     return norm(x).to(dtype)
+
+
+# Tokens per step above which a message gate and the norm after it run as one node (its gradient sums differ in
+# order from autograd's where one hidden state feeds several gates; 1024x1 keeps the separate nodes).
+_GATE_NORM_MIN_TOKENS = 0
+
+
+def _gate_norm(
+    gate, hidden: torch.Tensor, message: torch.Tensor, norm, dtype: torch.dtype, h_lazy=None, m_lazy=None
+) -> torch.Tensor:
+    """``norm(_message_gate(gate, hidden, message)).to(dtype)``, as one node above ``_GATE_NORM_MIN_TOKENS``. In a lean
+    call the node holds neither the gate logits nor, where given (``(LazyResidual, row)``), ``hidden`` / ``message``."""
+    down = gate.down_proj.weight
+    if (
+        _fused_norm_covers(norm, hidden, _GATE_NORM_MIN_TOKENS)
+        and message.dtype == torch.float32
+        and not down.requires_grad
+        and getattr(gate.down_proj, "bias", None) is None
+    ):
+        k = _kernels()
+        lean = _LEAN[0]
+        return k.message_gate_norm(
+            hidden,
+            message,
+            down,
+            _gate_weight(gate),
+            norm.weight,
+            gate.norm.eps,
+            norm.variance_epsilon,
+            dtype,
+            lean,
+            h_lazy[0].register(h_lazy[1]) if lean and h_lazy is not None else None,
+            m_lazy[0].register(m_lazy[1]) if lean and m_lazy is not None else None,
+        )
+    return _norm_cast(norm, _message_gate(gate, hidden, message), dtype)
 
 
 def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, position_ids, extra):
@@ -756,66 +721,51 @@ def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, p
     block_residual = hidden_states
     full = not layer.self_attn.is_sliding
     has_messages = messages is not None
-    # A lean call's nodes do not hold the fp32 residual reads (the mixed attention and MLP inputs, the messages) from
-    # the forward: each is rebuilt once in the backward from the inputs its own node holds (LazyResidual).
-    lean = _LEAN[0] and inkling2_lazy_residuals_enabled()
+    # A lean call (see _LEAN) rebuilds its fp32 residual reads in the backward from the residuals' own inputs.
+    lean = _LEAN[0]
     message_lazy = mixed_lazy = mlp_lazy = None
+    if has_messages:
+        q_msg, k_msg, v_msg, mlp_msg = messages.unbind(-2)
+        source = getattr(messages, _MESSAGE_SOURCE_ATTR, None) if lean else None
+        if source is not None:
+            message_lazy = k.LazyResidual(*source)
 
     def row(lazy, index: int):
         return None if lazy is None else (lazy, index)
 
-    if has_messages:
-        q_msg, k_msg, v_msg, mlp_msg = messages.unbind(-2)
-        source = getattr(messages, _MESSAGE_SOURCE_ATTR, None) if lean else None
-        if source is not None and messages.dtype == torch.float32:
-            message_lazy = k.LazyResidual(*source, uses=4)
-            if _PLAN.measure is not None:
-                _PLAN.measure["message_bytes"] = messages.numel() * messages.element_size()
     if layer.attention_input is None:
         q_h = k_h = v_h = hidden_states
     else:
         attention_input = layer.attention_input
-        mixed = k.block_residual(block_states, None, hidden_states, attention_input.query, attention_input.norm.eps)
+        mixed_args = (block_states, None, hidden_states, attention_input.query, attention_input.norm.eps)
+        mixed = k.block_residual(*mixed_args)
         if lean:
-            mixed_lazy = k.LazyResidual(
-                block_states,
-                None,
-                hidden_states,
-                attention_input.query,
-                attention_input.norm.eps,
-                uses=3 if full or has_messages else 1,
-            )
+            mixed_lazy = k.LazyResidual(*mixed_args)
         if full:
             q_h, k_h, v_h = mixed.unbind(-2)
         else:
             q_h = k_h = v_h = mixed.select(-2, 0)
-    # The row of ``mixed`` each of q, k and v reads: its own on a full layer, the one row on a sliding layer.
-    rows = (0, 1, 2) if full else (0, 0, 0)
-    if full and has_messages:
-        q_in = _message_gate_norm(
-            layer.q_message_gate, layer.q_input_layernorm, q_h, q_msg, dtype, row(mixed_lazy, 0), row(message_lazy, 0)
-        )
-        k_in = _message_gate_norm(
-            layer.k_message_gate, layer.k_input_layernorm, k_h, k_msg, dtype, row(mixed_lazy, 1), row(message_lazy, 1)
-        )
-        v_in = _message_gate_norm(
-            layer.v_message_gate, layer.v_input_layernorm, v_h, v_msg, dtype, row(mixed_lazy, 2), row(message_lazy, 2)
-        )
-    elif full:
-        q_in = _norm_cast(layer.q_input_layernorm, q_h, dtype, row(mixed_lazy, 0))
-        k_in = _norm_cast(layer.k_input_layernorm, k_h, dtype, row(mixed_lazy, 1))
-        v_in = _norm_cast(layer.v_input_layernorm, v_h, dtype, row(mixed_lazy, 2))
+    q_row, k_row, v_row = (0, 1, 2) if full else (0, 0, 0)
+    if full:
+        if has_messages:
+            q_in = _gate_norm(
+                layer.q_message_gate, q_h, q_msg, layer.q_input_layernorm, dtype, row(mixed_lazy, 0), row(message_lazy, 0)
+            )
+            k_in = _gate_norm(
+                layer.k_message_gate, k_h, k_msg, layer.k_input_layernorm, dtype, row(mixed_lazy, 1), row(message_lazy, 1)
+            )
+            v_in = _gate_norm(
+                layer.v_message_gate, v_h, v_msg, layer.v_input_layernorm, dtype, row(mixed_lazy, 2), row(message_lazy, 2)
+            )
+        else:
+            q_in = _norm_cast(layer.q_input_layernorm, q_h, dtype, row(mixed_lazy, q_row))
+            k_in = _norm_cast(layer.k_input_layernorm, k_h, dtype, row(mixed_lazy, k_row))
+            v_in = _norm_cast(layer.v_input_layernorm, v_h, dtype, row(mixed_lazy, v_row))
     elif has_messages:
         norm = layer.input_layernorm
-        q_in = _message_gate_norm(
-            layer.q_message_gate, norm, q_h, q_msg, dtype, row(mixed_lazy, rows[0]), row(message_lazy, 0)
-        )
-        k_in = _message_gate_norm(
-            layer.k_message_gate, norm, k_h, k_msg, dtype, row(mixed_lazy, rows[1]), row(message_lazy, 1)
-        )
-        v_in = _message_gate_norm(
-            layer.v_message_gate, norm, v_h, v_msg, dtype, row(mixed_lazy, rows[2]), row(message_lazy, 2)
-        )
+        q_in = _gate_norm(layer.q_message_gate, q_h, q_msg, norm, dtype, row(mixed_lazy, 0), row(message_lazy, 0))
+        k_in = _gate_norm(layer.k_message_gate, k_h, k_msg, norm, dtype, row(mixed_lazy, 0), row(message_lazy, 1))
+        v_in = _gate_norm(layer.v_message_gate, v_h, v_msg, norm, dtype, row(mixed_lazy, 0), row(message_lazy, 2))
     else:
         q_in = k_in = v_in = _norm_cast(layer.input_layernorm, q_h, dtype, row(mixed_lazy, 0))
     attn_out = _attention(layer.self_attn, q_in, k_in, v_in, attention_mask, position_ids, extra)
@@ -827,22 +777,23 @@ def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, p
         residual = k.conv_residual_fp32(attn_out, post_attention, block_residual)
         extra_block = None
     mlp_input = layer.mlp_input
-    mlp_h = k.block_residual(block_states, extra_block, residual, mlp_input.query, mlp_input.norm.eps).select(-2, 0)
+    mlp_args = (block_states, extra_block, residual, mlp_input.query, mlp_input.norm.eps)
+    mlp_h = k.block_residual(*mlp_args).select(-2, 0)
     if lean:
-        mlp_lazy = k.LazyResidual(block_states, extra_block, residual, mlp_input.query, mlp_input.norm.eps, uses=1)
+        mlp_lazy = k.LazyResidual(*mlp_args)
     if has_messages:
-        mlp_in = _message_gate_norm(
+        moe_in = _gate_norm(
             layer.mlp_message_gate,
-            layer.post_attention_layernorm,
             mlp_h,
             mlp_msg,
+            layer.post_attention_layernorm,
             dtype,
             row(mlp_lazy, 0),
             row(message_lazy, 3),
         )
     else:
-        mlp_in = _norm_cast(layer.post_attention_layernorm, mlp_h, dtype, row(mlp_lazy, 0))
-    moe_out = layer.mlp(mlp_in)
+        moe_in = _norm_cast(layer.post_attention_layernorm, mlp_h, dtype, row(mlp_lazy, 0))
+    moe_out = layer.mlp(moe_in)
     return k.conv_residual_out(moe_out, _conv_weight(layer.post_mlp_convolution), residual)
 
 
@@ -918,13 +869,6 @@ class _CheckpointPlan:
     _FIRST_FACTOR = 1.15
     # Over the largest measured call of a kind, for calls of that kind the second step did not keep.
     _EXTEND_FACTOR = 1.05
-    # Steps after the second whose measured peak may add calls to a lean shape's plan, up to _REFINE_RESERVE_BYTES
-    # under the budget. The second step's costs are each call's allocation while it ran, more than it holds once the
-    # forward has moved on, so that plan stops short: at 16384x1 on H200 it keeps 42 of 48 calls at a 121.4 GiB peak
-    # under a 128.9 GiB budget. Forced counts there: 42 calls 1.420 s, 45 calls 1.400 s (125.5 GiB), 47 calls 1.388 s
-    # (128.1 GiB).
-    _REFINE_STEPS = 2
-    _REFINE_RESERVE_BYTES = 3 << 29
 
     def __init__(self):
         self.calls = 0
@@ -934,17 +878,8 @@ class _CheckpointPlan:
         # Keyed by (batch, length): 2048x8 and 16384x1 hold as many tokens and not the same activations.
         self.plans: dict[tuple[int, int], int] = {}
         self.final: set[tuple[int, int]] = set()
-        # The shapes whose first plan kept fewer than every call: their kept calls run lean (:data:`_LEAN`) from the
-        # second step on, which is the step that measures what each kept call holds.
-        self.lean_shapes: set[tuple[int, int]] = set()
-        self.lean = False
-        # The shapes that keep every call with room for every call's relative logits too (:data:`_HOLD_BIAS`).
-        self.hold_shapes: set[tuple[int, int]] = set()
-        self.hold = False
-        # A lean shape's measured costs (largest call per kind, fallback, message bytes) and refinement steps taken.
-        self.costs: dict[tuple[int, int], tuple] = {}
-        self.refined: dict[tuple[int, int], int] = {}
         self.details: dict[tuple[int, int], tuple] = {}
+        self.first_details: dict[tuple[int, int], tuple] = {}
         self.kinds: list[tuple[bool, bool]] = []
         self.measure: dict | None = None
 
@@ -955,8 +890,6 @@ class _CheckpointPlan:
         self.calls = 0
         self.tokens = (hidden.shape[0], hidden.shape[1])
         self.measure = None
-        self.lean = self.tokens in self.lean_shapes
-        self.hold = self.tokens in self.hold_shapes
         if not inkling2_checkpoint_plan_enabled():
             self.keep = 0
             return
@@ -965,8 +898,7 @@ class _CheckpointPlan:
             self.keep = planned
             return
         self.keep = 1 if planned is None else planned
-        phase = 1 if planned is None else 3 if self.tokens in self.costs else 2
-        self.measure = {"tokens": self.tokens, "deltas": {}, "phase": phase}
+        self.measure = {"tokens": self.tokens, "deltas": {}, "phase": 1 if planned is None else 2}
         if hidden.requires_grad:
             measure = self.measure
             hidden.register_hook(lambda grad: self._finish(measure))
@@ -979,7 +911,7 @@ class _CheckpointPlan:
         return index >= self.total - self.keep
 
     def measuring(self, index: int) -> bool:
-        if self.measure is None or self.measure["phase"] == 3:
+        if self.measure is None:
             return False
         if self.measure["phase"] == 1:
             return index >= self.total - 2
@@ -994,23 +926,6 @@ class _CheckpointPlan:
         outside = max(0, total - free - torch.cuda.memory_reserved())
         return total - outside - self._MARGIN_BYTES - int(self._MARGIN_FRACTION * total)
 
-    def _extend(self, keep: int, room: float, costs: tuple) -> int:
-        """``keep`` grown backwards over the calls ``room`` bytes hold, each costed as the largest measured call of
-        its kind (less the messages a kept lean call stops holding); one fewer where the peak already passed the
-        budget."""
-        largest, fallback, message_bytes = costs
-        for index in range(self.total - keep - 1, -1, -1):
-            cost = largest.get(self.kinds[index], fallback) * self._EXTEND_FACTOR
-            if self.kinds[index][1]:
-                cost = max(cost - message_bytes, 0.5 * cost)
-            if cost > room:
-                break
-            room -= cost
-            keep += 1
-        if room < 0:
-            keep = max(0, keep - 1)
-        return keep
-
     def _finish(self, measure: dict) -> None:
         tokens, deltas = measure["tokens"], measure["deltas"]
         if tokens in self.final:
@@ -1024,14 +939,10 @@ class _CheckpointPlan:
             keep = min(self.total, int(max(0, budget - peak) // extra))
             self.plans[tokens] = keep
             self.details[tokens] = ("first", keep, kept, checked, peak, budget)
+            self.first_details[tokens] = self.details[tokens]
             if keep == 0 or keep == self.total:
                 self.final.add(tokens)
-            if keep < self.total and inkling2_lean_kept_calls_enabled():
-                self.lean_shapes.add(tokens)
-            held = self.total * tokens[0] * tokens[1] * _HOLD_BIAS_BYTES_PER_TOKEN
-            if keep == self.total and budget - peak - self.total * extra >= _HOLD_BIAS_ROOM_FACTOR * held:
-                self.hold_shapes.add(tokens)
-        elif measure["phase"] == 2:
+        else:
             first = self.total - self.keep
             if len(self.kinds) < self.total or any(index not in deltas for index in range(first, self.total)):
                 return
@@ -1040,32 +951,18 @@ class _CheckpointPlan:
                 kind = self.kinds[index]
                 largest[kind] = max(largest.get(kind, 0), deltas[index])
             fallback = max(largest.values(), default=1)
-            # A checkpointed call with messages holds them as its checkpoint's input; kept lean, it rebuilds them in
-            # the backward instead (LazyResidual), so keeping it frees that much.
-            costs = (largest, fallback, measure.get("message_bytes", 0))
-            keep = self._extend(self.keep, budget - peak, costs)
+            room, keep = budget - peak, self.keep
+            for index in range(first - 1, -1, -1):
+                cost = largest.get(self.kinds[index], fallback) * self._EXTEND_FACTOR
+                if cost > room:
+                    break
+                room -= cost
+                keep += 1
+            if room < 0:
+                keep = max(0, keep - 1)
             self.plans[tokens] = keep
+            self.final.add(tokens)
             self.details[tokens] = ("final", keep, fallback, peak, budget)
-            if tokens in self.lean_shapes and 0 < keep < self.total and self._REFINE_STEPS > 0:
-                # Costed at the largest call of each kind plus a margin, the plan leaves room: the next steps add
-                # the calls their own measured peaks still allow.
-                self.costs[tokens] = costs
-                self.refined[tokens] = 0
-            else:
-                self.final.add(tokens)
-        else:
-            costs = self.costs[tokens]
-            room = budget - peak
-            if room >= self._REFINE_RESERVE_BYTES:
-                keep = self._extend(self.keep, room - self._REFINE_RESERVE_BYTES, costs)
-            else:
-                # Inside the reserve: no call added; past the budget, one fewer.
-                keep = self.keep if room >= 0 else max(0, self.keep - 1)
-            self.refined[tokens] += 1
-            if keep <= self.keep or keep == self.total or self.refined[tokens] >= self._REFINE_STEPS:
-                self.final.add(tokens)
-            self.plans[tokens] = keep
-            self.details[tokens] = ("final", keep, costs[1], peak, budget)
         logger.info(
             f"Inkling-2-Mini checkpoint plan at batch x length {tokens}: {self.plans[tokens]} of {self.total} decoder "
             f"calls keep their activations (peak {peak / 2**30:.1f} GiB measured, budget {budget / 2**30:.1f} GiB)"
@@ -1073,6 +970,13 @@ class _CheckpointPlan:
 
 
 _PLAN = _CheckpointPlan()
+
+# Whether the decoder call running now is lean: it keeps its activations on a step above _LEAN_MIN_TOKENS tokens (the
+# steps whose plan cannot keep every call), so its fused nodes leave the message-gate logits and the fp32 residual
+# reads (mixed attention and MLP inputs, messages) unheld and rebuild them, bit for bit, in the backward.
+_LEAN = [False]
+_LEAN_MIN_TOKENS = 4096
+_MESSAGE_SOURCE_ATTR = "_halo_message_source"
 
 
 def _planned_forward(inner):
@@ -1091,18 +995,19 @@ def _planned_forward(inner):
         keep = _PLAN.keeps((not self.self_attn.is_sliding, isinstance(messages, torch.Tensor)))
         measuring = _PLAN.measuring(index)
         before = torch.cuda.memory_allocated() if measuring else 0
-        if keep and _PLAN.lean:
-            _LEAN[0] = True
+        if keep:
+            # On a step too large to keep every call, a kept call holds less and rebuilds it in the backward.
+            lean = (
+                inkling2_lean_kept_calls_enabled()
+                and isinstance(hidden, torch.Tensor)
+                and hidden.dim() == 3
+                and hidden.shape[0] * hidden.shape[1] > _LEAN_MIN_TOKENS
+            )
+            previous, _LEAN[0] = _LEAN[0], lean
             try:
                 out = inner(self, *args, **kwargs)
             finally:
-                _LEAN[0] = False
-        elif keep:
-            _HOLD_BIAS[0] = _PLAN.hold
-            try:
-                out = inner(self, *args, **kwargs)
-            finally:
-                _HOLD_BIAS[0] = False
+                _LEAN[0] = previous
         else:
             out = self._gradient_checkpointing_func(functools.partial(inner, self, **kwargs), *args)
         if measuring:
@@ -1145,13 +1050,18 @@ def _message_residual_forward(upstream):
         if not _residual_covers(self, block_states, partial_block_states):
             return upstream(self, block_states, partial_block_states, loop_layer_idx)
         query = self.query[loop_layer_idx]
-        messages = _kernels().block_residual(block_states, None, partial_block_states, query, self.norm.eps)
-        # What a lean decoder call rebuilds its messages from in the backward, instead of holding them.
-        setattr(messages, _MESSAGE_SOURCE_ATTR, (block_states, None, partial_block_states, query, self.norm.eps))
-        return messages
+        out = _kernels().block_residual(block_states, None, partial_block_states, query, self.norm.eps)
+        # What a lean decoder call rebuilds these messages from in its backward, instead of holding them.
+        setattr(out, _MESSAGE_SOURCE_ATTR, (block_states, None, partial_block_states, query, self.norm.eps))
+        return out
 
     setattr(forward, _MARK, True)
     return forward
+
+
+# Routed tokens above which a kept call's grouped experts run the frozen tail: it frees memory on the steps whose
+# checkpoint plan is short of it, and at 4096x1 it is also ~1% faster (no down output written for the backward).
+_LARGE_MOE_TOKENS = 1024
 
 
 def _tail_covers(layer, tokens: torch.Tensor, output_dtype, recv_counts) -> bool:
@@ -1183,16 +1093,13 @@ def _install_moe_tail(ep_cls) -> None:
 
     @functools.wraps(upstream)
     def _compute_experts_grouped(self, tokens, experts, weights, output_dtype, *, recv_counts):
-        # Only in a lean call (one that keeps its activations at a shape the device does not hold in full): the separate
-        # nodes hold the down projection's [routed rows, H] output from the forward to the backward for the routing
-        # weights' gradient (36.9 kB a token and call), which the tail takes from the activation it rebuilds anyway, to
-        # that gradient's rounding. Every other call runs the separate nodes: a shape that fits whole keeps its
-        # gradients bit for bit, and a checkpointed call holds nothing between its passes (the tail with a stash
-        # measured no faster there).
+        # Only in a call that keeps its activations, on a step large enough to be short of memory for them: the tail
+        # holds the [gate | up] projection alone (not the down projection's output too), so more calls fit. A
+        # checkpointed call runs the separate nodes (measured no faster with the tail there).
         if (
-            not _LEAN[0]
-            or active_recompute_scope() is not None
+            active_recompute_scope() is not None
             or not torch.is_grad_enabled()
+            or tokens.shape[0] <= _LARGE_MOE_TOKENS
             or not _tail_covers(self, tokens, output_dtype, recv_counts)
         ):
             return upstream(self, tokens, experts, weights, output_dtype, recv_counts=recv_counts)
@@ -1412,6 +1319,13 @@ def _head_forward(upstream):
         kwargs.pop("logits_to_keep", None)
         shift_labels = kwargs.pop("shift_labels", None)
         num_items_in_batch = kwargs.pop("num_items_in_batch", None)
+        padded_head = shift_labels is None and num_items_in_batch is None and inkling2_padded_head_enabled()
+        targets = None
+        if padded_head:
+            from halo.kernels.inkling2_padded_head import head_targets  # noqa: PLC0415
+
+            # Its host read-back happens before the decoder is queued, not between the decoder and the head.
+            targets = head_targets(labels)
         graphed = _graphed_stack(self, input_ids, kwargs) if pixel_values is None else None
         if graphed is not None:
             hidden = graphed(input_ids)
@@ -1420,11 +1334,11 @@ def _head_forward(upstream):
             outputs = self.model(input_ids=input_ids, pixel_values=pixel_values, **kwargs)
             hidden = outputs.last_hidden_state
         text = self.config.get_text_config()
-        if shift_labels is None and num_items_in_batch is None and inkling2_padded_head_enabled():
+        if padded_head:
             from halo.kernels.inkling2_padded_head import padded_head_cross_entropy  # noqa: PLC0415
 
             loss, token_accuracy = padded_head_cross_entropy(
-                hidden, self.lm_head.weight, labels, text.final_logit_softcapping
+                hidden, self.lm_head.weight, labels, text.final_logit_softcapping, targets=targets
             )
         else:
             result = LigerForCausalLMLoss(

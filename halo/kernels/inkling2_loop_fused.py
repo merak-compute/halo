@@ -162,6 +162,18 @@ def _moe_tail_bwd_kernel(
     tl.store(dw_ptr + rows, tl.where(w != 0.0, dot / w, 0.0), mask=row_ok)
 
 
+@triton.jit(do_not_specialize=["rows_total"])
+def _weighted_gather_kernel(g_ptr, idx_ptr, w_ptr, out_ptr, rows_total, H: tl.constexpr, BLOCK: tl.constexpr):
+    """``out[j] = (g[idx[j]].float() * w[j].float())`` rounded to ``out``'s dtype."""
+    j = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = cols < H
+    src = tl.load(idx_ptr + j).to(tl.int64)
+    w = tl.load(w_ptr + j).to(tl.float32)
+    g = tl.load(g_ptr + src * H + cols, mask=mask, other=0.0).to(tl.float32)
+    tl.store(out_ptr + j * H + cols, (g * w).to(out_ptr.dtype.element_ty), mask=mask)
+
+
 class _FrozenMoETail(torch.autograd.Function):
     @staticmethod
     def forward(ctx, gate_up, down, offs, weights, sorted_token_idx, inv_map, gate_cap, up_cap, stash):
@@ -199,19 +211,13 @@ class _FrozenMoETail(torch.autograd.Function):
         d_gate_up = torch.empty_like(gate_up)
         d_weights = torch.empty(rows, device=gate_up.device, dtype=torch.float32)
         if rows:
-            from halo.kernels.moe_permute import _BLOCK_H, _weighted_unpermute_bwd_kernel  # noqa: PLC0415
-
-            # Each routed row's gradient weighted and rounded as the weighted unpermute's backward writes it (its own
-            # kernel, without the weight gradient that reads the expert output), then the transposed down projection as
-            # the grouped GEMM's backward runs it: the SwiGLU sees the same gradient.
+            # Each routed row's gradient weighted and rounded as the weighted unpermute's backward writes it, then the
+            # transposed down projection as the grouped GEMM's backward runs it: the SwiGLU sees the same gradient.
+            grad_out = grad_out.contiguous()
             hidden = grad_out.shape[-1]
-            if grad_out.stride(-1) != 1:
-                grad_out = grad_out.contiguous()
-            weighted = torch.empty((rows, hidden), device=gate_up.device, dtype=down.dtype)
-            unread = torch.empty(0, device=gate_up.device, dtype=torch.float32)
-            _weighted_unpermute_bwd_kernel[(rows,)](
-                grad_out, weighted, weights, sorted_token_idx, weighted, unread, hidden, grad_out.stride(0), 0,
-                BLOCK_H=_BLOCK_H,
+            weighted = torch.empty((rows, hidden), device=grad_out.device, dtype=down.dtype)
+            _weighted_gather_kernel[(rows, triton.cdiv(hidden, 1024))](
+                grad_out, sorted_token_idx, weights, weighted, rows, H=hidden, BLOCK=1024, num_warps=4
             )
             grad_activation = F.grouped_mm(weighted, down.transpose(-2, -1), offs=offs)
             del weighted
@@ -839,7 +845,6 @@ def _head_norm_fwd_kernel(
     scale_ptr,
     ps_ptr,
     out_ptr,
-    stat_ptr,
     R,
     heads,
     S,
@@ -854,7 +859,6 @@ def _head_norm_fwd_kernel(
     HAS_SCALE: tl.constexpr,
     HAS_PS: tl.constexpr,
     BLOCK_R: tl.constexpr,
-    STATS: tl.constexpr,
 ):
     r = tl.program_id(0) * BLOCK_R + tl.arange(0, BLOCK_R)
     rm = r < R
@@ -889,12 +893,6 @@ def _head_norm_fwd_kernel(
         y = v * fac[:, None]
     else:
         y = v * tl.rsqrt(tl.sum(v * v, axis=1) / HD + eps)[:, None]
-    if STATS:
-        # What a lean backward rebuilds the normed vector from, with the output: the L2 norm, or the reciprocal RMS.
-        if NORM == 0:
-            tl.store(stat_ptr + r, tl.sqrt(tl.sum(v * v, axis=1)), mask=rm)
-        else:
-            tl.store(stat_ptr + r, tl.rsqrt(tl.sum(v * v, axis=1) / HD + eps), mask=rm)
     if HAS_PS:
         ps = tl.load(ps_ptr + tok, mask=rm, other=1.0)
         y = y.to(tl.bfloat16).to(tl.float32) * ps[:, None]
@@ -910,7 +908,6 @@ def _head_norm_bwd_kernel(
     ps_ptr,
     dout_ptr,
     dx_ptr,
-    stat_ptr,
     R,
     heads,
     S,
@@ -925,10 +922,7 @@ def _head_norm_bwd_kernel(
     HAS_SCALE: tl.constexpr,
     HAS_PS: tl.constexpr,
     BLOCK_R: tl.constexpr,
-    FROM_OUT: tl.constexpr,
 ):
-    """``FROM_OUT`` (a lean node, no convolution): ``x_ptr`` is the forward's output and ``stat_ptr`` its per-row L2
-    norm (the L2 clip): the scaled vector the norm read is rebuilt as output / factor instead of from the input."""
     r = tl.program_id(0) * BLOCK_R + tl.arange(0, BLOCK_R)
     rm = r < R
     d = tl.arange(0, HD)
@@ -939,13 +933,7 @@ def _head_norm_bwd_kernel(
     base = tok.to(tl.int64)[:, None] * C + col
     m2 = rm[:, None]
     x = tl.load(x_ptr + base, mask=m2, other=0.0).to(tl.float32)
-    if FROM_OUT:
-        stat = tl.load(stat_ptr + r, mask=rm, other=1.0)
-        v = x / tl.minimum(thr / (stat + 1e-6), 1.0)[:, None]
-        if HAS_PS:
-            ps0 = tl.load(ps_ptr + tok, mask=rm, other=1.0)
-            v = v / tl.where(ps0 != 0.0, ps0, 1.0)[:, None]
-    elif DYN:
+    if DYN:
         acc = _dyn_conv_acc(x_ptr, w_ptr, dyn_ptr, base, col, tok, hd_, rm, tok % S, heads, C, K, BLOCK_R, HD)
         v = ((acc + x) / INV).to(tl.bfloat16).to(tl.float32)
     elif HAS_CONV:
@@ -962,19 +950,13 @@ def _head_norm_bwd_kernel(
         v = x
     if HAS_SCALE:
         sc = tl.load(scale_ptr + col).to(tl.float32)
-        if FROM_OUT:
-            v = v + 0.0  # already the scaled vector
-        else:
-            v = v * sc
+        v = v * sc
     dy = tl.load(dout_ptr + base, mask=m2, other=0.0).to(tl.float32)
     if HAS_PS:
         ps = tl.load(ps_ptr + tok, mask=rm, other=1.0)
         dy = (dy * ps[:, None]).to(tl.bfloat16).to(tl.float32)
     if NORM == 0:
-        if FROM_OUT:
-            nrm = stat
-        else:
-            nrm = tl.sqrt(tl.sum(v * v, axis=1))
+        nrm = tl.sqrt(tl.sum(v * v, axis=1))
         den = nrm + 1e-6
         ratio = thr / den
         fac = tl.minimum(ratio, 1.0)
@@ -1047,14 +1029,15 @@ def _rms_cast_bwd_kernel(x_ptr, sx, w_ptr, d_ptr, dx_ptr, H, eps, BLOCK_H: tl.co
 
 class _RmsNormCast(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, eps, out_dtype):
+    def forward(ctx, x, weight, eps, out_dtype, lazy):
         H = x.shape[-1]
         tokens = x.numel() // H
         x2, sx = _token_rows(x, tokens)
         out = torch.empty((*x.shape[:-1], H), device=x.device, dtype=out_dtype)
         if tokens:
             _rms_cast_fwd_kernel[(tokens,)](x2, sx, weight, out, H, eps, BLOCK_H=triton.next_power_of_2(H), num_warps=4)
-        ctx.save_for_backward(x2, weight)
+        ctx.save_for_backward(x2 if lazy is None else None, weight)
+        ctx.lazy = lazy
         ctx.meta = (sx, H, tokens, eps, x.shape, x.dtype)
         return out
 
@@ -1062,19 +1045,25 @@ class _RmsNormCast(torch.autograd.Function):
     def backward(ctx, dout):
         x2, weight = ctx.saved_tensors
         sx, H, tokens, eps, shape, dtype = ctx.meta
+        if ctx.lazy is not None:
+            x2, sx = _lazy_rows(ctx.lazy, tokens)
+            ctx.lazy = None
         dout = dout.contiguous()
         dx = torch.empty(shape, device=dout.device, dtype=dtype)
         if tokens:
             _rms_cast_bwd_kernel[(tokens,)](
                 x2, sx, weight, dout, dx, H, eps, BLOCK_H=triton.next_power_of_2(H), num_warps=4
             )
-        return dx, None, None, None
+        return dx, None, None, None, None
 
 
-def rms_norm_cast(x: torch.Tensor, weight: torch.Tensor, eps: float, out_dtype: torch.dtype) -> torch.Tensor:
+def rms_norm_cast(
+    x: torch.Tensor, weight: torch.Tensor, eps: float, out_dtype: torch.dtype, lazy: tuple | None = None
+) -> torch.Tensor:
     """``(weight * (x.float() * rsqrt(mean(x.float() ** 2) + eps))).to(out_dtype)`` (the weighted RMS norm then the
-    cast, one pass each way); ``weight`` frozen."""
-    return _RmsNormCast.apply(x, weight, float(eps), out_dtype)
+    cast, one pass each way); ``weight`` frozen. ``lazy`` (``(LazyResidual, row)``): ``x`` is that row, rebuilt in the
+    backward instead of held."""
+    return _RmsNormCast.apply(x, weight, float(eps), out_dtype, lazy)
 
 
 def _head_block_rows(hd: int) -> int:
@@ -1083,15 +1072,12 @@ def _head_block_rows(hd: int) -> int:
 
 class _HeadNorm(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, conv_w, dyn, scale, pscale, heads, norm, thr, eps, lean):
+    def forward(ctx, x, conv_w, dyn, scale, pscale, heads, norm, thr, eps):
         b, seq, c = x.shape
         hd = c // heads
         x2 = x.reshape(-1, c)
         if not x2.is_contiguous():
             x2 = x2.contiguous()
-        # Lean (a kept call of a memory-tight shape): the node holds its output, which the attention holds anyway,
-        # and each row's L2 norm instead of its input, and its backward rebuilds the scaled vector from them.
-        lean = bool(lean) and conv_w is None and dyn is None and norm == NORM_L2_CLIP
         if dyn is not None:
             dyn = dyn.reshape(b * seq, -1)
             if not dyn.is_contiguous():
@@ -1115,7 +1101,6 @@ class _HeadNorm(torch.autograd.Function):
             HAS_PS=pscale is not None,
             BLOCK_R=block_r,
         )
-        stat = torch.empty(rows, device=x.device, dtype=torch.float32) if lean else None
         if rows:
             _head_norm_fwd_kernel[(triton.cdiv(rows, block_r),)](
                 x2,
@@ -1124,33 +1109,22 @@ class _HeadNorm(torch.autograd.Function):
                 scale if scale is not None else x2,
                 pscale if pscale is not None else x2,
                 out,
-                stat if lean else x2,
                 rows,
                 heads,
                 seq,
                 float(thr),
                 float(eps),
                 **meta,
-                STATS=lean,
                 num_warps=4,
             )
-        result = out.view(b, seq, heads, hd)
-        if lean:
-            ctx.save_for_backward(result, conv_w, dyn, scale, pscale, stat)
-        else:
-            ctx.save_for_backward(x2, conv_w, dyn, scale, pscale)
-        ctx.meta = (b, seq, c, heads, float(thr), float(eps), meta, lean)
-        return result
+        ctx.save_for_backward(x2, conv_w, dyn, scale, pscale)
+        ctx.meta = (b, seq, c, heads, float(thr), float(eps), meta)
+        return out.view(b, seq, heads, hd)
 
     @staticmethod
     def backward(ctx, dout):
-        b, seq, c, heads, thr, eps, meta, lean = ctx.meta
-        if lean:
-            result, conv_w, dyn, scale, pscale, stat = ctx.saved_tensors
-            x2 = result.reshape(-1, c)
-        else:
-            x2, conv_w, dyn, scale, pscale = ctx.saved_tensors
-            stat = None
+        x2, conv_w, dyn, scale, pscale = ctx.saved_tensors
+        b, seq, c, heads, thr, eps, meta = ctx.meta
         dout = dout.reshape(-1, c)
         if not dout.is_contiguous():
             dout = dout.contiguous()
@@ -1165,14 +1139,12 @@ class _HeadNorm(torch.autograd.Function):
                 pscale if pscale is not None else x2,
                 dout,
                 dv,
-                stat if lean else x2,
                 rows,
                 heads,
                 seq,
                 thr,
                 eps,
                 **meta,
-                FROM_OUT=lean,
                 num_warps=4,
             )
         d_dyn = None
@@ -1189,7 +1161,7 @@ class _HeadNorm(torch.autograd.Function):
             dx, _ = _conv_backward(dv, conv_w, seq, False, False, x2.dtype)
         else:
             dx = dv
-        return dx.view(b, seq, c), None, d_dyn, None, None, None, None, None, None, None
+        return dx.view(b, seq, c), None, d_dyn, None, None, None, None, None, None
 
 
 def head_norm(
@@ -1203,7 +1175,6 @@ def head_norm(
     threshold: float = 0.0,
     eps: float = 1e-6,
     dynamic_weight: torch.Tensor | None = None,
-    lean: bool = False,
 ) -> torch.Tensor:
     """``[B, S, heads, C / heads]`` at ``x``'s dtype: ``x`` ``[B, S, C]`` through the frozen K/V short convolution
     (``conv_weight`` ``[C, K]``), rounded to ``x``'s dtype, then per head ``* scale`` and the L2 clip at ``threshold``
@@ -1212,10 +1183,9 @@ def head_norm(
 
     With ``dynamic_weight`` (``[B, S, heads * K]``, the dynamic short convolution's per-token taps), ``conv_weight``
     is its static ``[K, C]`` weight and the convolution is ``(sum_j x[t - j] * (static[j] + dynamic[t, head, j]) +
-    x[t]) / sqrt(2K + 1)``; the dynamic taps get their gradient. ``lean`` (the L2 clip without a convolution): the
-    node holds its output and the rows' norms instead of ``x`` (the gradient's rounding differs)."""
+    x[t]) / sqrt(2K + 1)``; the dynamic taps get their gradient."""
     return _HeadNorm.apply(
-        x, conv_weight, dynamic_weight, scale, position_scale, int(heads), int(norm), threshold, eps, bool(lean)
+        x, conv_weight, dynamic_weight, scale, position_scale, int(heads), int(norm), threshold, eps
     )
 
 
@@ -1305,7 +1275,9 @@ def _msg_normcat_fwd_kernel(h_ptr, sh, m_ptr, sm, out_ptr, H, eps, BLOCK_H: tl.c
 
 
 @triton.jit
-def _msg_normcat_bwd_kernel(h_ptr, sh, m_ptr, sm, d_ptr, dh_ptr, dm_ptr, H, eps, BLOCK_H: tl.constexpr):
+def _msg_normcat_bwd_kernel(
+    h_ptr, sh, m_ptr, sm, d_ptr, dh_ptr, dm_ptr, H, eps, BLOCK_H: tl.constexpr, ACC: tl.constexpr = False
+):
     t = tl.program_id(0).to(tl.int64)
     hh = tl.arange(0, BLOCK_H)
     hm = hh < H
@@ -1318,6 +1290,10 @@ def _msg_normcat_bwd_kernel(h_ptr, sh, m_ptr, sm, d_ptr, dh_ptr, dm_ptr, H, eps,
     rm = tl.rsqrt(tl.sum(m * m, axis=0) / H + eps)
     gh = rh * dh - h * (rh * rh * rh * tl.sum(dh * h, axis=0) / H)
     gm = rm * dm - m * (rm * rm * rm * tl.sum(dm * m, axis=0) / H)
+    if ACC:
+        # Onto the other branch's gradient of the same inputs (fp32 addition, as autograd would sum the two).
+        gh += tl.load(dh_ptr + t * H + hh, mask=hm, other=0.0)
+        gm += tl.load(dm_ptr + t * H + hh, mask=hm, other=0.0)
     tl.store(dh_ptr + t * H + hh, gh, mask=hm)
     tl.store(dm_ptr + t * H + hh, gm, mask=hm)
 
@@ -1394,6 +1370,35 @@ def _msg_combine_bwd_kernel(fg_ptr, h_ptr, sh, m_ptr, sm, d_ptr, dfg_ptr, dh_ptr
 _COMBINE_BLOCK = 1024
 
 
+@triton.jit
+def _gate_norm_bwd_kernel(
+    fg_ptr, h_ptr, sh, m_ptr, sm, w_ptr, d_ptr, dfg_ptr, dh_ptr, dm_ptr, H, eps, BLOCK_H: tl.constexpr
+):
+    """One row of the message gate's combine, rebuilt, then the weighted norm's backward and the combine's backward,
+    as _msg_combine_fwd_kernel, _rms_cast_bwd_kernel and _msg_combine_bwd_kernel compute them in turn (same
+    expressions, same row reductions), without the two fp32 intermediates between them."""
+    t = tl.program_id(0).to(tl.int64)
+    hh = tl.arange(0, BLOCK_H)
+    hm = hh < H
+    f = tl.load(fg_ptr + t * (2 * H) + hh, mask=hm, other=0.0).to(tl.float32)
+    g = tl.load(fg_ptr + t * (2 * H) + H + hh, mask=hm, other=0.0).to(tl.float32)
+    h = tl.load(h_ptr + t * sh + hh, mask=hm, other=0.0).to(tl.float32)
+    m = tl.load(m_ptr + t * sm + hh, mask=hm, other=0.0).to(tl.float32)
+    tf = libdevice.tanh(f)
+    tg = libdevice.tanh(g)
+    x = (1.0 - tf) * h + tg * m
+    w = tl.load(w_ptr + hh, mask=hm, other=0.0).to(tl.float32)
+    dy = tl.load(d_ptr + t * H + hh, mask=hm, other=0.0).to(tl.float32) * w
+    r = tl.rsqrt(tl.sum(x * x, axis=0) / H + eps)
+    d = r * dy - x * (r * r * r * tl.sum(dy * x, axis=0) / H)
+    tl.store(dh_ptr + t * H + hh, d * (1.0 - tf), mask=hm)
+    tl.store(dm_ptr + t * H + hh, d * tg, mask=hm)
+    df = -(d * h) * (1.0 - tf * tf)
+    dg = (d * m) * (1.0 - tg * tg)
+    tl.store(dfg_ptr + t * (2 * H) + hh, df.to(dfg_ptr.dtype.element_ty), mask=hm)
+    tl.store(dfg_ptr + t * (2 * H) + H + hh, dg.to(dfg_ptr.dtype.element_ty), mask=hm)
+
+
 class _MessageCombine(torch.autograd.Function):
     @staticmethod
     def forward(ctx, fg, h, m):
@@ -1433,203 +1438,129 @@ def message_combine(fg: torch.Tensor, h: torch.Tensor, m: torch.Tensor) -> torch
     return _MessageCombine.apply(fg, h, m)
 
 
-# ----------------------------------------------------------------------------------------------------------------------
-# The whole message gate with the weighted norm and cast after it, as one node that holds only its inputs
-# ----------------------------------------------------------------------------------------------------------------------
-
-
-def _message_combined(low, stacked, h2, sh, m2, sm, H: int, tokens: int):
-    """``(fg, combined)``: the gate projections ``low @ stacked.T`` (``[tokens, 2H]``) and the fp32 combine of them
-    with ``h`` and ``m``, as :func:`message_combine` computes it."""
-    fg = torch.mm(low, stacked.t())
-    combined = torch.empty((tokens, H), device=low.device, dtype=torch.float32)
-    grid = (tokens, triton.cdiv(H, _COMBINE_BLOCK))
-    _msg_combine_fwd_kernel[grid](fg, h2, sh, m2, sm, combined, H, BLOCK_H=_COMBINE_BLOCK, num_warps=4)
-    return fg, combined
-
-
 class LazyResidual:
-    """A :func:`block_residual` output that its consumers do not hold from the forward: the first of ``uses``
-    consumers to run its backward rebuilds it from the inputs (which the residual's own node holds anyway), the same
-    kernel on the same values, and the last one drops it. ``rows(row, tokens)`` is one query's ``[*lead, H]`` states
-    as :func:`_token_rows` hands them to a kernel."""
+    """A :func:`block_residual` output that the nodes reading it do not hold from the forward: each consumer's backward
+    takes its row from :meth:`rows`, which rebuilds the output once from the residual's own inputs (held anyway, by the
+    residual's node) with the same kernel, so bit for bit, and drops it after the last of ``uses`` reads."""
 
-    __slots__ = ("_inputs", "_uses", "_left", "_value")
+    def __init__(self, blocks, extra, partial, query, eps):
+        self.args = (blocks, extra, partial, query, float(eps))
+        self.uses = 0
+        self.value = None
 
-    def __init__(self, blocks, extra, partial, query, eps, uses: int):
-        self._inputs = (blocks, extra, partial, query, eps)
-        self._uses = uses
-        self._left = 0
-        self._value = None
+    def register(self, index: int) -> tuple:
+        """A consumer node that will read row ``index`` in its backward: ``(self, index)``, the node's lazy argument."""
+        self.uses += 1
+        return (self, index)
 
-    def rows(self, row: int, tokens: int) -> tuple[torch.Tensor, int]:
-        if self._value is None:
-            blocks, extra, partial, query, eps = self._inputs
+    def rows(self, index: int) -> torch.Tensor:
+        if self.value is None:
             with torch.no_grad():
-                self._value = block_residual(
-                    blocks.detach(), None if extra is None else extra.detach(), partial.detach(), query.detach(), eps
-                )
-            self._left = self._uses
-        value = self._value
-        self._left -= 1
-        if self._left <= 0:
-            self._value = None
-        return _token_rows(value.select(-2, row), tokens)
+                self.value = block_residual(*self.args)
+        row = self.value.select(-2, index)
+        self.uses -= 1
+        if self.uses <= 0:
+            self.value = None
+        return row
 
 
-@triton.jit
-def _msg_normcat_bwd_acc_kernel(h_ptr, sh, m_ptr, sm, d_ptr, dh_ptr, dm_ptr, H, eps, BLOCK_H: tl.constexpr):
-    """:func:`_msg_normcat_bwd_kernel` adding its gradients to the ones already at ``dh`` and ``dm`` (the combine's):
-    the sum autograd makes of the two, without its two passes over each."""
-    t = tl.program_id(0).to(tl.int64)
-    hh = tl.arange(0, BLOCK_H)
-    hm = hh < H
-    h = tl.load(h_ptr + t * sh + hh, mask=hm, other=0.0).to(tl.float32)
-    m = tl.load(m_ptr + t * sm + hh, mask=hm, other=0.0).to(tl.float32)
-    row = d_ptr + t * (2 * H)
-    dh = tl.load(row + hh, mask=hm, other=0.0).to(tl.float32)
-    dm = tl.load(row + H + hh, mask=hm, other=0.0).to(tl.float32)
-    rh = tl.rsqrt(tl.sum(h * h, axis=0) / H + eps)
-    rm = tl.rsqrt(tl.sum(m * m, axis=0) / H + eps)
-    gh = rh * dh - h * (rh * rh * rh * tl.sum(dh * h, axis=0) / H)
-    gm = rm * dm - m * (rm * rm * rm * tl.sum(dm * m, axis=0) / H)
-    tl.store(dh_ptr + t * H + hh, tl.load(dh_ptr + t * H + hh, mask=hm, other=0.0) + gh, mask=hm)
-    tl.store(dm_ptr + t * H + hh, tl.load(dm_ptr + t * H + hh, mask=hm, other=0.0) + gm, mask=hm)
+def _lazy_rows(lazy, tokens: int):
+    residual, index = lazy
+    return _token_rows(residual.rows(index), tokens)
 
 
-class _LeanMessageGate(torch.autograd.Function):
-    """``rms_norm_cast(message_combine(stacked(down(message_norm_cat(h, m))), h, m))`` through the same kernels and
-    GEMMs in the same order, as one node whose backward sums each input's two gradients (the combine's and the norm's)
-    in the norm kernel. ``lean``: it holds ``h``, ``m`` and the rank-``r`` gate activations alone and rebuilds the
-    ``[tokens, 2H]`` gate projections and the fp32 combined state in the backward (one GEMM and one kernel) instead of
-    holding both from the forward: 18.4 kB a token and gate less in a decoder call that keeps its activations.
-    ``h_lazy`` / ``m_lazy`` (``(LazyResidual, row)`` or None): ``h`` / ``m`` is that residual's row and is rebuilt in
-    the backward too instead of held."""
+class _MessageGateNorm(torch.autograd.Function):
+    """The message gate (unweighted norms and cat, the frozen down and stacked [forget | message] projections, the
+    tanh combine) followed by the weighted RMS norm and the cast, as one node holding the gate's inputs and its
+    [forget | message] logits: the combined fp32 state the norm reads is recomputed in the backward instead of held,
+    and each input's two gradients (through the norms and through the combine) are summed in the norm kernel.
+
+    ``lean``: the logits are not held either but recomputed in the backward (two rank-``r`` GEMMs); ``h_lazy`` /
+    ``m_lazy`` (``(LazyResidual, row)``): that input is not held but rebuilt. Bit for bit either way."""
 
     @staticmethod
-    def forward(ctx, h, m, down, stacked, norm_weight, gate_eps, norm_eps, out_dtype, lean, h_lazy, m_lazy):
+    def forward(ctx, h, m, down, stacked, weight, gate_eps, norm_eps, out_dtype, lean, h_lazy, m_lazy):
         H = h.shape[-1]
         tokens = h.numel() // H
         h2, sh = _token_rows(h, tokens)
         m2, sm = _token_rows(m, tokens)
         block = triton.next_power_of_2(H)
+        combined = torch.empty((tokens, H), device=h.device, dtype=torch.float32)
         out = torch.empty((*h.shape[:-1], H), device=h.device, dtype=out_dtype)
-        low = torch.empty((tokens, down.shape[0]), device=h.device, dtype=stacked.dtype)
-        fg = combined = None
+        fg = _gate_logits(h2, sh, m2, sm, H, tokens, down, stacked, gate_eps)
         if tokens:
-            gate_in = torch.empty((tokens, 2 * H), device=h.device, dtype=down.dtype)
-            _msg_normcat_fwd_kernel[(tokens,)](h2, sh, m2, sm, gate_in, H, gate_eps, BLOCK_H=block, num_warps=8)
-            low = torch.mm(gate_in, down.t()).to(stacked.dtype)
-            del gate_in
-            fg, combined = _message_combined(low, stacked, h2, sh, m2, sm, H, tokens)
-            _rms_cast_fwd_kernel[(tokens,)](combined, H, norm_weight, out, H, norm_eps, BLOCK_H=block, num_warps=4)
+            grid = (tokens, triton.cdiv(H, _COMBINE_BLOCK))
+            _msg_combine_fwd_kernel[grid](fg, h2, sh, m2, sm, combined, H, BLOCK_H=_COMBINE_BLOCK, num_warps=4)
+            _rms_cast_fwd_kernel[(tokens,)](combined, H, weight, out, H, norm_eps, BLOCK_H=block, num_warps=4)
         ctx.save_for_backward(
             h2 if h_lazy is None else None,
             m2 if m_lazy is None else None,
-            low,
+            None if lean else fg,
             down,
             stacked,
-            norm_weight,
-            None if lean else fg,
-            None if lean else combined,
+            weight,
         )
         ctx.lazy = (h_lazy, m_lazy)
         ctx.meta = (sh, sm, H, tokens, gate_eps, norm_eps, h.shape, h.dtype, m.dtype)
         return out
 
     @staticmethod
-    def backward(ctx, d_out):
-        h2, m2, low, down, stacked, norm_weight, fg, combined = ctx.saved_tensors
+    def backward(ctx, dout):
+        h2, m2, fg, down, stacked, weight = ctx.saved_tensors
         sh, sm, H, tokens, gate_eps, norm_eps, shape, h_dtype, m_dtype = ctx.meta
         h_lazy, m_lazy = ctx.lazy
+        ctx.lazy = None
         if h_lazy is not None:
-            h2, sh = h_lazy[0].rows(h_lazy[1], tokens)
+            h2, sh = _lazy_rows(h_lazy, tokens)
         if m_lazy is not None:
-            m2, sm = m_lazy[0].rows(m_lazy[1], tokens)
-        device = d_out.device
-        dh = torch.empty(shape, device=device, dtype=torch.float32)
-        dm = torch.empty(shape, device=device, dtype=torch.float32)
+            m2, sm = _lazy_rows(m_lazy, tokens)
+        if fg is None:
+            fg = _gate_logits(h2, sh, m2, sm, H, tokens, down, stacked, gate_eps)
+        dout = dout.contiguous()
+        block = triton.next_power_of_2(H)
+        dh = torch.empty(shape, device=dout.device, dtype=torch.float32)
+        dm = torch.empty(shape, device=dout.device, dtype=torch.float32)
         if tokens:
-            block = triton.next_power_of_2(H)
-            d_out = d_out.contiguous()
-            if fg is None:
-                fg, combined = _message_combined(low, stacked, h2, sh, m2, sm, H, tokens)
-            d_combined = torch.empty((tokens, H), device=device, dtype=torch.float32)
-            _rms_cast_bwd_kernel[(tokens,)](
-                combined, H, norm_weight, d_out, d_combined, H, norm_eps, BLOCK_H=block, num_warps=4
+            d_fg = torch.empty_like(fg)
+            _gate_norm_bwd_kernel[(tokens,)](
+                fg, h2, sh, m2, sm, weight, dout, d_fg, dh, dm, H, norm_eps, BLOCK_H=block, num_warps=4
             )
-            del combined
-            dfg = torch.empty_like(fg)
-            grid = (tokens, triton.cdiv(H, _COMBINE_BLOCK))
-            _msg_combine_bwd_kernel[grid](
-                fg, h2, sh, m2, sm, d_combined, dfg, dh, dm, H, BLOCK_H=_COMBINE_BLOCK, num_warps=4
-            )
-            del fg, d_combined
-            d_low = torch.mm(dfg, stacked).to(down.dtype)
-            del dfg
-            d_gate_in = torch.mm(d_low, down)
-            # The norm's gradients added to the combine's, as autograd adds the two consumers' gradients of h (and
-            # of m) in that order, here in the norm's own kernel.
-            _msg_normcat_bwd_acc_kernel[(tokens,)](
-                h2, sh, m2, sm, d_gate_in, dh, dm, H, gate_eps, BLOCK_H=block, num_warps=8
+            d_gate_in = torch.mm(torch.mm(d_fg, stacked), down)
+            del d_fg
+            _msg_normcat_bwd_kernel[(tokens,)](
+                h2, sh, m2, sm, d_gate_in, dh, dm, H, gate_eps, BLOCK_H=block, ACC=True, num_warps=8
             )
         return dh.to(h_dtype), dm.to(m_dtype), None, None, None, None, None, None, None, None, None
 
 
-def lean_message_gate(
+def _gate_logits(h2, sh, m2, sm, H, tokens, down, stacked, gate_eps):
+    """``F.linear(F.linear(message_norm_cat(h, m), down), stacked)``, ``[tokens, 2H]``."""
+    import torch.nn.functional as F  # noqa: PLC0415
+
+    gate_in = torch.empty((tokens, 2 * H), device=h2.device, dtype=down.dtype)
+    if tokens:
+        _msg_normcat_fwd_kernel[(tokens,)](
+            h2, sh, m2, sm, gate_in, H, gate_eps, BLOCK_H=triton.next_power_of_2(H), num_warps=8
+        )
+    return F.linear(F.linear(gate_in, down).to(stacked.dtype), stacked)
+
+
+def message_gate_norm(
     h: torch.Tensor,
     m: torch.Tensor,
     down: torch.Tensor,
     stacked: torch.Tensor,
-    norm_weight: torch.Tensor,
+    weight: torch.Tensor,
     gate_eps: float,
     norm_eps: float,
     out_dtype: torch.dtype,
-    lean: bool = True,
+    lean: bool = False,
     h_lazy: tuple | None = None,
     m_lazy: tuple | None = None,
 ) -> torch.Tensor:
-    """``(norm_weight * rms(c)).to(out_dtype)`` for the message gate's ``c = (1 - tanh(F g)) * h + tanh(M g) * m`` with
-    ``g = down([rms(h) | rms(m)])`` and ``stacked = [F; M]``: the gate, the weighted RMS norm and the cast as one node
-    (:class:`_LeanMessageGate`). ``down``, ``stacked`` and ``norm_weight`` frozen."""
-    return _LeanMessageGate.apply(
-        h, m, down, stacked, norm_weight, float(gate_eps), float(norm_eps), out_dtype, bool(lean), h_lazy, m_lazy
+    """``rms_norm_cast(message_combine(F.linear(F.linear(message_norm_cat(h, m), down), stacked), h, m))``: the message
+    gate (``down`` ``[r, 2H]``, ``stacked`` ``[2H, r]``, frozen) and the weighted norm after it (``weight`` frozen).
+    ``lean`` / ``h_lazy`` / ``m_lazy``: see :class:`_MessageGateNorm`."""
+    return _MessageGateNorm.apply(
+        h, m, down, stacked, weight, float(gate_eps), float(norm_eps), out_dtype, bool(lean), h_lazy, m_lazy
     )
-
-
-class _LeanRmsNormCast(torch.autograd.Function):
-    """:func:`rms_norm_cast` of one row of a :class:`LazyResidual`, which the backward rebuilds instead of holding
-    its fp32 input from the forward."""
-
-    @staticmethod
-    def forward(ctx, x, weight, eps, out_dtype, lazy):
-        H = x.shape[-1]
-        tokens = x.numel() // H
-        x2, sx = _token_rows(x, tokens)
-        out = torch.empty((*x.shape[:-1], H), device=x.device, dtype=out_dtype)
-        if tokens:
-            _rms_cast_fwd_kernel[(tokens,)](x2, sx, weight, out, H, eps, BLOCK_H=triton.next_power_of_2(H), num_warps=4)
-        ctx.save_for_backward(weight)
-        ctx.lazy = lazy
-        ctx.meta = (H, tokens, eps, x.shape, x.dtype)
-        return out
-
-    @staticmethod
-    def backward(ctx, dout):
-        (weight,) = ctx.saved_tensors
-        H, tokens, eps, shape, dtype = ctx.meta
-        dout = dout.contiguous()
-        dx = torch.empty(shape, device=dout.device, dtype=dtype)
-        if tokens:
-            x2, sx = ctx.lazy[0].rows(ctx.lazy[1], tokens)
-            _rms_cast_bwd_kernel[(tokens,)](
-                x2, sx, weight, dout, dx, H, eps, BLOCK_H=triton.next_power_of_2(H), num_warps=4
-            )
-        return dx, None, None, None, None
-
-
-def lean_rms_norm_cast(
-    x: torch.Tensor, weight: torch.Tensor, eps: float, out_dtype: torch.dtype, lazy: tuple
-) -> torch.Tensor:
-    """:func:`rms_norm_cast` where ``x`` is row ``lazy[1]`` of the :class:`LazyResidual` ``lazy[0]``."""
-    return _LeanRmsNormCast.apply(x, weight, float(eps), out_dtype, lazy)

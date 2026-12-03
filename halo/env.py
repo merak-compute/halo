@@ -151,27 +151,18 @@ def inkling2_attention_stash_enabled() -> bool:
 
 def inkling2_moe_tail_enabled() -> bool:
     """Whether Inkling-2-Mini's grouped experts over frozen banks run SwiGLU, down projection and weighted combine as one
-    autograd node holding only the [gate | up] projection, in the lean decoder calls
-    (:func:`inkling2_lean_kept_calls_enabled`, ``halo/kernels/inkling2_loop_fused.py``): the down projection's output
-    is then not held for the backward, so the checkpoint plan keeps more calls. Inside checkpointed calls, with the
-    first pass's output stashed for the recompute, it measured no faster on H200 at 16384x1 (2.114 vs 2.100 s) and is
-    not used."""
+    autograd node holding only the [gate | up] projection (not the down projection's output too), in the calls that
+    keep their activations on steps above 1024 tokens, so the checkpoint plan fits more of them
+    (``halo/kernels/inkling2_loop_fused.py``)."""
     return env_flag("HALO_INKLING2_MOE_TAIL", True)
 
 
 def inkling2_lean_kept_calls_enabled() -> bool:
-    """Whether, at a shape whose decoder calls the device cannot all keep (``inkling2_checkpoint_plan_enabled``), the
-    calls that do keep their activations hold less and rebuild it in the backward: the message gates' projections and
-    combined states, and the expert down projection's output (``halo/models/families/inkling2_loop_fused.py``). A
-    shape that fits whole is untouched."""
+    """Whether, on a step above 4096 tokens (where the checkpoint plan cannot keep every decoder call), the calls that
+    keep their activations hold less and rebuild it, bit for bit, in the backward: the message-gate logits and the fp32
+    residual reads (mixed attention and MLP inputs, the looped passes' messages), so the plan keeps more calls
+    (``halo/models/families/inkling2_loop_fused.py``)."""
     return env_flag("HALO_INKLING2_LEAN_KEPT_CALLS", True)
-
-
-def inkling2_lazy_residuals_enabled() -> bool:
-    """Whether a lean Inkling-2-Mini decoder call (:func:`inkling2_lean_kept_calls_enabled`) also leaves its fp32
-    residual reads (the mixed attention and MLP inputs, the looped passes' messages) unheld and rebuilds each once in
-    the backward (``LazyResidual`` in ``halo/kernels/inkling2_loop_fused.py``)."""
-    return env_flag("HALO_INKLING2_LAZY_RESIDUALS", True)
 
 
 def inkling2_merged_projections_enabled() -> bool:
@@ -198,12 +189,6 @@ def inkling2_checkpoint_plan_enabled() -> bool:
     """Whether Inkling-2-Mini's checkpointed decoder calls keep their activations, the last calls first, where a
     measured first step shows the device holds them (``halo/models/families/inkling2_loop_fused.py``)."""
     return env_flag("HALO_INKLING2_CHECKPOINT_PLAN", True)
-
-
-def fast_train_mode_enabled() -> bool:
-    """Whether a repeated top-level ``module.train(mode)`` returns without walking the module tree while no ``train()``
-    or ``eval()`` ran on any module since its last walk (``halo/models/train_mode.py``)."""
-    return env_flag("HALO_FAST_TRAIN_MODE", True)
 
 
 def watchdog_bounded_seconds() -> float:
