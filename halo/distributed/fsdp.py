@@ -24,7 +24,6 @@ from torch.distributed.utils import _apply_to_tensors
 from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
-from halo.env import fsdp_layers_per_unit
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
@@ -223,6 +222,8 @@ def _layer_units(
 
 
 def layers_per_shard_group(reshard_after_forward: bool) -> int:
+    from halo.env import fsdp_layers_per_unit  # noqa: PLC0415
+
     return 1 if reshard_after_forward else fsdp_layers_per_unit(LAYERS_PER_UNIT)
 
 

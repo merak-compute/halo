@@ -63,6 +63,19 @@ def deep_ep_available() -> bool:
     return True
 
 
+_zero_blocks: dict[tuple, torch.Tensor] = {}
+
+
+def _zero_block(rows: int, width: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    """``rows x width`` zeros, a slice of one cached block per width, dtype and device that only grows; nothing ever
+    writes it, so every stream may read it."""
+    key = (width, dtype, device)
+    block = _zero_blocks.get(key)
+    if block is None or block.shape[0] < rows:
+        block = _zero_blocks[key] = torch.zeros((max(rows * 5 // 4, 1024), width), dtype=dtype, device=device)
+    return block[:rows]
+
+
 def _destroy(buffers: list) -> None:
     """COLLECTIVE over each buffer's group: destroy them in order."""
     for buffer in buffers:
@@ -392,15 +405,58 @@ class _ElasticBackend(DeepEPBackend):
         )
         return self._slice(grad_x)
 
+    def combine_backward_async(self, grad_combined_x, handle):
+        """:meth:`combine_backward` on DeepEP's stream without the caller's stream waiting for it: returns a function
+        that makes the current stream wait for the dispatch and hands its (unpadded) result. The result is allocated
+        on the caller's stream, as every other activation is (a pool of DeepEP's stream would hold its own reserve),
+        and the padded input and the result stay referenced until the wait, so the allocator reuses neither while
+        DeepEP's stream reads or writes it."""
+        padded = self._pad(grad_combined_x.contiguous())
+        grad_x, _, _, _, event = self.buffer.dispatch(
+            padded,
+            handle=handle,
+            num_sms=self._resolved_num_sms,
+            num_qps=DEEPEP_NUM_QPS,
+            async_with_compute_stream=True,
+            allocate_on_comm_stream=False,
+        )
+
+        def finish():
+            nonlocal padded
+            event.current_stream_wait()
+            padded = None
+            return self._slice(grad_x)
+
+        return finish
+
+    def combine_backward_launch(self, grad_combined_x, handle):
+        """:meth:`combine_backward_async`, handing back ``(the result, its wait)`` at once: the result's rows arrive on
+        DeepEP's stream, so nothing may read it before the wait has run on the reading stream."""
+        padded = self._pad(grad_combined_x.contiguous())
+        grad_x, _, _, _, event = self.buffer.dispatch(
+            padded,
+            handle=handle,
+            num_sms=self._resolved_num_sms,
+            num_qps=DEEPEP_NUM_QPS,
+            async_with_compute_stream=True,
+            allocate_on_comm_stream=False,
+        )
+        keep = [padded, grad_x]
+
+        def wait():
+            event.current_stream_wait()
+            keep.clear()
+
+        return self._slice(grad_x), wait
+
     def _pad(self, t: torch.Tensor) -> torch.Tensor:
-        """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two)."""
+        """Zero-pad the feature dim to the wire width in one kernel: a concatenation with a cached zero block (a copy
+        and a fill otherwise, as ``F.pad`` makes too)."""
         if not self._needs_pad:
             return t
-        hidden = self._d.hidden_dim
-        out = t.new_empty((*t.shape[:-1], self._padded_hidden))
-        out[..., :hidden].copy_(t)
-        out[..., hidden:].zero_()
-        return out
+        rows = t.numel() // t.shape[-1] if t.shape[-1] else 0
+        zeros = _zero_block(rows, self._padded_hidden - self._d.hidden_dim, t.dtype, t.device)
+        return torch.cat([t, zeros.view(*t.shape[:-1], zeros.shape[-1])], dim=-1)
 
     def _slice(self, t: torch.Tensor) -> torch.Tensor:
         """Drop the wire padding as a view: every consumer reads the padded row stride like a contiguous row."""

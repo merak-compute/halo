@@ -78,13 +78,17 @@ class LeanRoutedFFN(torch.autograd.Function):
     ``offs``."""
 
     @staticmethod
-    def forward(ctx, tokens, weights, up, down, sorted_token_idx, inv_map, offs, skip_output, weight_grad_scale):
+    def forward(
+        ctx, tokens, weights, up, down, sorted_token_idx, inv_map, offs, skip_output, weight_grad_scale, pending=None
+    ):
         offs = offs.to(torch.int32)
         sorted_rows = tokens.index_select(0, sorted_token_idx)
         u = F.grouped_mm(sorted_rows, up, offs=offs)
         # Intermediates, so held on the node and dropped by the backward.
         ctx.sorted_rows, ctx.u = sorted_rows, u
         ctx.weight_grad_scale = float(weight_grad_scale)
+        # The combine's async backward leaves its wait here: run before ``grad_out`` is read.
+        ctx.pending = pending
         ctx.save_for_backward(weights, up, down, sorted_token_idx, inv_map, offs)
         if skip_output:
             return tokens.new_empty((inv_map.shape[0], down.shape[-1]))
@@ -94,6 +98,9 @@ class LeanRoutedFFN(torch.autograd.Function):
     @staticmethod
     @torch.autograd.function.once_differentiable
     def backward(ctx, grad_out):
+        pending, ctx.pending = ctx.pending, None
+        if pending is not None:
+            pending.run()
         weights, up, down, sorted_token_idx, inv_map, offs = ctx.saved_tensors
         sorted_rows, u = ctx.sorted_rows, ctx.u
         ctx.sorted_rows = ctx.u = None
@@ -149,6 +156,7 @@ class LeanRoutedFFN(torch.autograd.Function):
             None,
             None,
             None,
+            None,
         )
 
 
@@ -191,12 +199,40 @@ def lean_routed_ffn(
     *,
     skip_output: bool = False,
     weight_grad_scale: float = 1.0,
+    pending=None,
 ):
     """``weight_grad_scale``, a power of two, multiplies the gradients of ``up`` and ``down`` and no other: with
-    ``1 / d`` they are the unscaled gradients divided by ``d``, bit for bit short of bf16's underflow."""
+    ``1 / d`` they are the unscaled gradients divided by ``d``, bit for bit short of bf16's underflow. ``pending``
+    (a ``PendingGradWait``) is run before the backward reads its incoming gradient."""
     return LeanRoutedFFN.apply(
-        tokens, weights, up, down, sorted_token_idx, inv_map, offs, skip_output, weight_grad_scale
+        tokens, weights, up, down, sorted_token_idx, inv_map, offs, skip_output, weight_grad_scale, pending
     )
+
+
+class LateSharedFFN(torch.autograd.Function):
+    """:class:`LeanDenseFFN`'s node over a forward already run without autograd (``u`` and ``out``, on a side stream
+    beside the dispatch): created after the routed experts' node and before the combine's, so autograd runs its
+    backward after it has launched the combine's backward and before the routed experts' backward. The backward is
+    :class:`LeanDenseFFN`'s, on the same operands."""
+
+    @staticmethod
+    def forward(ctx, x, up, down, u, out):
+        ctx.u = u
+        ctx.save_for_backward(x, up, down)
+        return out.view_as(out)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad_out):
+        grad_x, grad_up, grad_down, _ = LeanDenseFFN.backward(ctx, grad_out)
+        return grad_x, grad_up, grad_down, None, None
+
+
+def late_shared_ffn_forward(x, up, down):
+    """``(u, out)`` of :class:`LeanDenseFFN`'s forward, without autograd."""
+    with torch.no_grad():
+        u = F.linear(x, up)
+        return u, F.linear(_relu_squared(u), down)
 
 
 def lean_dense_ffn(x, up, down, *, skip_output: bool = False):

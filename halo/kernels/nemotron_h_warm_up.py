@@ -142,12 +142,39 @@ def _lean_ffn_job(config, device: torch.device):
     return lean_ffn
 
 
+def _routing_job(config, device: torch.device):
+    """The fused routing kernels, forward and backward, at the router's width and top-k with one selection bias (the
+    adopted native correction bias), as the EP layers launch them."""
+
+    def routing() -> None:
+        from halo.env import nemotron_fused_routing_enabled  # noqa: PLC0415
+        from halo.kernels import sigmoid_topk  # noqa: PLC0415
+
+        experts = getattr(config, "n_routed_experts", None)
+        top_k = getattr(config, "num_experts_per_tok", None)
+        if not nemotron_fused_routing_enabled() or not experts or not top_k:
+            return
+        torch.cuda.set_device(device)
+        with torch.inference_mode(False), torch.enable_grad():
+            logits = torch.zeros(16, experts, device=device, dtype=torch.float32, requires_grad=True)
+            if not sigmoid_topk.supports(logits, top_k):
+                return
+            bias = torch.zeros(experts, device=device, dtype=torch.float32)
+            norm = bool(getattr(config, "norm_topk_prob", True))
+            _, weights = sigmoid_topk.sigmoid_topk(logits, bias, None, top_k, norm, 1.0, 1e-20)
+            torch.autograd.grad(weights.sum(), logits)
+        torch.cuda.synchronize(device)
+
+    return routing
+
+
 def _jobs(config, device: torch.device) -> list:
     return [
         _scan_job(config, device),
         _norm_job(config, device),
         _relu_squared_job(config, device),
         _lean_ffn_job(config, device),
+        _routing_job(config, device),
     ]
 
 
@@ -166,7 +193,16 @@ def _warm(config, device: torch.device) -> None:
     logger.info(f"Nemotron-H kernel warm-up: {len(jobs)} kernel families compiled in {time.perf_counter() - started:.1f} s.")
 
 
-_CONFIG_FIELDS = ("mamba_num_heads", "mamba_head_dim", "n_groups", "ssm_state_size", "moe_intermediate_size")
+_CONFIG_FIELDS = (
+    "mamba_num_heads",
+    "mamba_head_dim",
+    "n_groups",
+    "ssm_state_size",
+    "moe_intermediate_size",
+    "n_routed_experts",
+    "num_experts_per_tok",
+    "norm_topk_prob",
+)
 # The longest the first kernel call waits for a warm-up process before compiling in this one.
 _PROCESS_WAIT_SECONDS = 180.0
 _processes: list[subprocess.Popen] = []

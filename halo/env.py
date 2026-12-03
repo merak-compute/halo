@@ -160,14 +160,6 @@ def fused_relu_squared_enabled() -> bool:
     return env_flag("HALO_FUSED_RELU2", True)
 
 
-def fsdp_layers_per_unit(default: int) -> int:
-    """Consecutive decoder layers one FSDP2 shard group holds under ZeRO-2 (``HALO_FSDP_LAYERS_PER_UNIT``): a group
-    all-gathers and reduce-scatters once for all of them, so more layers a group means fewer collectives and hook
-    calls a step and a larger gathered gradient in flight in the backward. Which rank owns an element, and so the
-    order its gradient is summed in, does not depend on the grouping."""
-    return env_positive_int("HALO_FSDP_LAYERS_PER_UNIT", default)
-
-
 def nemotron_lean_ffn_enabled() -> bool:
     """Whether Nemotron-H's EP layers run their routed experts and shared expert as one autograd node each
     (``halo/kernels/lean_expert_ffn.py``), which saves only its input rows and the up projection's output and lets a
@@ -202,6 +194,69 @@ def mamba_kernel_warm_up_separate_process() -> bool:
 def mamba_fused_norm_enabled() -> bool:
     """Whether Nemotron-H's gated group norm runs as one Triton kernel each way (``halo/kernels/gated_rms_norm.py``)."""
     return env_flag("HALO_MAMBA_FUSED_NORM", True)
+
+
+def mamba_fused_dt_prep_enabled() -> bool:
+    """Whether the Triton scan's time-step preparation (bias add, softplus, clamp, ``dt * A``, its chunk cumsum and the
+    decay a chunk's state keeps) runs as one kernel each way inside the scan's autograd node
+    (``halo/kernels/mamba2_ssd.py``), the same ops in the same order, instead of about fifteen PyTorch ops forward and
+    twenty backward per Mamba layer."""
+    return env_flag("HALO_MAMBA_FUSED_DT_PREP", True)
+
+
+def gc_keep_order(default: tuple[str, ...]) -> tuple[str, ...]:
+    """The block types the Nemotron-H keep plan keeps first, in order (``HALO_GC_KEEP_ORDER``, comma-separated, e.g.
+    ``full_attention,linear_attention``); unlisted types follow."""
+    raw = os.environ.get("HALO_GC_KEEP_ORDER")
+    if not _is_set(raw):
+        return default
+    return tuple(part.strip() for part in raw.split(",") if part.strip())
+
+
+def fsdp_layers_per_unit(default: int) -> int:
+    """Decoder layers per FSDP2 shard group under ZeRO-2 (``halo/distributed/fsdp.py``), ``HALO_FSDP_LAYERS_PER_UNIT``
+    where set: fewer groups, fewer hooks and collectives a step."""
+    return env_positive_int("HALO_FSDP_LAYERS_PER_UNIT", default)
+
+
+def nemotron_tc_router_enabled() -> bool:
+    """Whether Nemotron-H's EP router logits run their forward on the bf16 tensor cores with an fp32 output instead of
+    an fp32 GEMM of the upcast operands (``halo/kernels/sigmoid_topk.py``, ``RouterLogits``). Single H100: logits
+    within 1.5e-5, no token's top-6 set changed over 16,384 rows, 0.37 -> 0.04 ms a call at 16,384 tokens."""
+    return env_flag("HALO_NEMOTRON_TC_ROUTER", True)
+
+
+def nemotron_fused_routing_enabled() -> bool:
+    """Whether Nemotron-H's EP layers run the routing after the router's fp32 logits (sigmoid, the selection bias,
+    top-k, gather, renormalization, scaling) as one Triton kernel each way (``halo/kernels/sigmoid_topk.py``)."""
+    return env_flag("HALO_NEMOTRON_FUSED_ROUTING", True)
+
+
+def ep_early_combine_backward_enabled() -> bool:
+    """Whether a checkpointed Nemotron-H MoE layer starts its combine's backward (a DeepEP dispatch of the layer
+    output's gradient) on DeepEP's stream as its recompute begins, beside the recompute, instead of after it; the
+    reentrant checkpoint then hands the recompute the outputs' gradients."""
+    return env_flag("HALO_EP_EARLY_COMBINE_BWD", True)
+
+
+def ep_late_shared_node_enabled() -> bool:
+    """Whether an unchecked Nemotron-H MoE layer runs its shared expert's forward without autograd beside the dispatch
+    and creates its node after the routed experts', so the combine's backward (asynchronous) runs beside the shared
+    expert's backward (``halo/distributed/expert_parallel/families/nemotron_h.py``)."""
+    return env_flag("HALO_EP_LATE_SHARED_NODE", False)
+
+
+def recompute_output_grads_enabled() -> bool:
+    """Whether the reentrant checkpoint hands a recompute its outputs' gradients (for the early combine backward)."""
+    return ep_early_combine_backward_enabled()
+
+
+def recompute_skip_outputs_enabled() -> bool:
+    """Whether a checkpoint recompute skips the forward of a block's last projections (Nemotron-H's Mamba
+    ``out_proj``, attention ``o_proj`` and shared-expert ``down_proj``), whose values the recompute's backward never
+    reads: their autograd node keeps the input and weight and computes the same two gradient GEMMs
+    (``halo/models/recompute_skip.py``)."""
+    return env_flag("HALO_RECOMPUTE_SKIP_OUTPUTS", True)
 
 
 def mamba_ssd_precision() -> str:
