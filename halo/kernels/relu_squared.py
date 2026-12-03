@@ -32,6 +32,43 @@ def _relu_squared_bwd_kernel(grad_ptr, x_ptr, out_ptr, n, BLOCK: tl.constexpr):
     tl.store(out_ptr + offsets, out.to(out_ptr.dtype.element_ty), mask=mask)
 
 
+# The same two passes without a mask, for a plane of at least one block: the last program starts ``BLOCK`` before the
+# end and rewrites what its neighbour wrote with the same values. A mask on an unspecialized ``n`` has no known
+# alignment, so the masked kernels load and store one element an instruction; these take whole vectors.
+@triton.jit(do_not_specialize=["n"])
+def _relu_squared_fwd_full_kernel(x_ptr, out_ptr, n, BLOCK: tl.constexpr):
+    offsets = tl.minimum(tl.program_id(0).to(tl.int64) * BLOCK, n - BLOCK) + tl.arange(0, BLOCK)
+    x = tl.maximum(tl.load(x_ptr + offsets).to(tl.float32), 0.0)
+    tl.store(out_ptr + offsets, (x * x).to(out_ptr.dtype.element_ty))
+
+
+@triton.jit(do_not_specialize=["n"])
+def _relu_squared_bwd_full_kernel(grad_ptr, x_ptr, out_ptr, n, BLOCK: tl.constexpr):
+    offsets = tl.minimum(tl.program_id(0).to(tl.int64) * BLOCK, n - BLOCK) + tl.arange(0, BLOCK)
+    x = tl.load(x_ptr + offsets).to(tl.float32)
+    grad = tl.load(grad_ptr + offsets).to(tl.float32)
+    out = tl.where(x > 0.0, grad * (2.0 * x), 0.0)
+    tl.store(out_ptr + offsets, out.to(out_ptr.dtype.element_ty))
+
+
+def launch_relu_squared_fwd(x: torch.Tensor, out: torch.Tensor) -> None:
+    """``out = relu(x)²`` elementwise; ``x`` and ``out`` are contiguous planes of one size that do not overlap."""
+    n = x.numel()
+    if n >= _BLOCK:
+        _relu_squared_fwd_full_kernel[(triton.cdiv(n, _BLOCK),)](x, out, n, BLOCK=_BLOCK)
+    elif n:
+        _relu_squared_fwd_kernel[(triton.cdiv(n, _BLOCK),)](x, out, n, BLOCK=_BLOCK)
+
+
+def launch_relu_squared_bwd(grad: torch.Tensor, x: torch.Tensor, out: torch.Tensor) -> None:
+    """``out = grad · 2·relu(x)`` elementwise, zero where the ReLU is off; contiguous planes, ``out`` apart."""
+    n = x.numel()
+    if n >= _BLOCK:
+        _relu_squared_bwd_full_kernel[(triton.cdiv(n, _BLOCK),)](grad, x, out, n, BLOCK=_BLOCK)
+    elif n:
+        _relu_squared_bwd_kernel[(triton.cdiv(n, _BLOCK),)](grad, x, out, n, BLOCK=_BLOCK)
+
+
 def relu_squared_eager(x: torch.Tensor) -> torch.Tensor:
     return torch.square(torch.nn.functional.relu(x))
 
@@ -60,9 +97,7 @@ class ReluSquared(torch.autograd.Function):
     def forward(ctx, x):
         x = x.contiguous()
         out = torch.empty_like(x)
-        n = x.numel()
-        if n:
-            _relu_squared_fwd_kernel[(triton.cdiv(n, _BLOCK),)](x, out, n, BLOCK=_BLOCK)
+        launch_relu_squared_fwd(x, out)
         ctx.save_for_backward(x)
         return out
 
@@ -72,9 +107,7 @@ class ReluSquared(torch.autograd.Function):
         (x,) = ctx.saved_tensors
         grad_out = grad_out.contiguous()
         grad_x = torch.empty_like(x)
-        n = x.numel()
-        if n:
-            _relu_squared_bwd_kernel[(triton.cdiv(n, _BLOCK),)](grad_out, x, grad_x, n, BLOCK=_BLOCK)
+        launch_relu_squared_bwd(grad_out, x, grad_x)
         return grad_x
 
 

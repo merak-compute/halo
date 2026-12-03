@@ -156,20 +156,22 @@ class GradientSyncMixin:
         grads = [p.grad for p in agree_grad_presence(params)]
         reduce_grads_bucketed(grads, op=dist.ReduceOp.AVG, fp32=self.parallelism_config.fp32_grad_reduce)
 
-    def _run_deferred_grad_sweep(self) -> None:
+    def _run_deferred_grad_sweep(self, while_reducing: Callable[[], None] | None = None) -> bool:
         """COLLECTIVE, once per optimizer step. Deferred because in-backward hooks would race the EP group's DeepEP
         combine, re-fire per microbatch (PP), or re-fire per nested backward of a reentrant recompute, which the expert
-        divide cannot absorb."""
+        divide cannot absorb. ``while_reducing`` is run at most once, where the sweep has only the router and
+        replicated gradients left to reduce and their collectives are in flight: by then the expert gradients and the
+        FSDP shards are final, so work on those runs beside the transfer. Returns whether it ran."""
         ep_cfg = require_ep_config(self._ep_config)
         if not ep_cfg.runs_post_backward_sweep:
-            return
+            return False
         # The expert leg (SUM/world_size) is not idempotent: a second pass halves every expert grad.
         if not claim_optimizer_step(self, "_deferred_sweep_last_step"):
             raise RuntimeError(
                 f"_run_deferred_grad_sweep ran twice at global_step={self.state.global_step}: the expert "
                 f"SUM/world_size leg is not idempotent — a second pass halves every expert gradient."
             )
-        expert_params, world_params, replica_params = self._classify_deferred_params(ep_cfg)
+        expert_params, world_params, replica_params = self._classified_deferred_params(ep_cfg)
         replica_group = ep_cfg.expert_replica_group  # None ⇔ one EP group per rank block (R==1)
         # ETP partners slice one expert and share a batch, so the DP divisor drops the ETP factor.
         expert_divisor = ep_cfg.stage_world_size // ep_cfg.expert_tp_size
@@ -196,8 +198,10 @@ class GradientSyncMixin:
                     divisor=ep_cfg.stage_world_size,
                     group=ep_cfg.dp_scope_group,
                     fp32=fp32,
+                    while_in_flight=while_reducing,
                 )
-            return
+                return while_reducing is not None
+            return False
 
         if replica_group is not None:
             expert_grads = [p.grad for p in agree_grad_presence(expert_params, replica_group)]
@@ -223,6 +227,7 @@ class GradientSyncMixin:
             )
         replica_grads = [p.grad._local_tensor for p in agree_grad_presence(replica_params, replica_group)]
         reduce_grads_bucketed(replica_grads, op=dist.ReduceOp.AVG, group=replica_group, fp32=fp32)
+        return False
 
     def _ep_dp_averaged_params(self) -> list[nn.Parameter]:
         """Every EP layer's trainable router and replicated parameters, in module order, the same on every rank; read
@@ -235,6 +240,17 @@ class GradientSyncMixin:
                     seen.add(id(param))
                     params.append(param)
         return params
+
+    def _classified_deferred_params(self, ep_cfg) -> tuple[list[nn.Parameter], list[nn.Parameter], list[nn.Parameter]]:
+        """:meth:`_classify_deferred_params`, walked once per ``train()`` and model: the sweep runs every step, and
+        the classes read only what a run fixes before its first step (the registered sharded parameters, which FSDP2
+        swaps back in before the sweep, their ``requires_grad`` and the EP layers' membership)."""
+        key = (self.model, self.state)
+        cached = getattr(self, "_deferred_param_classes", None)
+        if cached is None or cached[0][0] is not key[0] or cached[0][1] is not key[1]:
+            cached = (key, self._classify_deferred_params(ep_cfg))
+            self._deferred_param_classes = cached
+        return cached[1]
 
     def _classify_deferred_params(self, ep_cfg) -> tuple[list[nn.Parameter], list[nn.Parameter], list[nn.Parameter]]:
         """``(expert, world, replica)``: expert FFN shards (SUM over replicas, then the DP divide), router / replicated

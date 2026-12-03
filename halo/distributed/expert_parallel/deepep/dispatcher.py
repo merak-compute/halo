@@ -19,16 +19,11 @@ from halo.distributed.expert_parallel.deepep.backends import (
     free_all_ep_buffers,
 )
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
-from halo.env import env_flag
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
 from halo.runtime.collectives import barrier
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
-
-# Diagnostics only: the early combine backward also runs the plain one and compares (``HALO_EP_EARLY_COMBINE_BWD_CHECK``).
-_EARLY_CHECK = env_flag("HALO_EP_EARLY_COMBINE_BWD_CHECK", False)
-_early_check_counts = [0, 0]
 
 # Dispatchers holding a claim, which teardown drops. Weak, so it follows each rank's garbage collector and never
 # decides which buffers are freed or in what order.
@@ -139,45 +134,18 @@ class ReplayDispatchFunction(torch.autograd.Function):
 
 
 class ReplayCombineFunction(torch.autograd.Function):
-    """A combine replayed from its cached result during the GC recompute; its backward is the dispatch, or the one
-    :meth:`DeepEPDispatcher.prelaunch_combine_backward` started on DeepEP's stream as the recompute began."""
+    """A combine replayed from its cached result during the GC recompute; its backward is the dispatch."""
 
     @staticmethod
-    def forward(ctx, x, topk_weights, handle, dispatcher, cached_combined_x, early=None):
+    def forward(ctx, x, topk_weights, handle, dispatcher, cached_combined_x):
         ctx.dispatcher = dispatcher
         ctx.handle = handle
         ctx.input_dtype = x.dtype
-        ctx.early = early
         return cached_combined_x
 
     @staticmethod
     def backward(ctx, grad_combined_x):
-        early, ctx.early = ctx.early, None
-        if early is not None:
-            expected, finish = early
-            # The layer launched it from the gradient this node is handed: the same storage, read as the same rows.
-            if (
-                grad_combined_x.data_ptr() != expected.data_ptr()
-                or grad_combined_x.shape != expected.shape
-                or grad_combined_x.stride() != expected.stride()
-                or grad_combined_x.dtype != expected.dtype
-            ):
-                raise RuntimeError(
-                    "The combine backward started early read another gradient than the one autograd hands the "
-                    "replayed combine; set HALO_EP_EARLY_COMBINE_BWD=0."
-                )
-            grad_x = finish()
-            if grad_x.dtype != ctx.input_dtype:
-                grad_x = grad_x.to(ctx.input_dtype)
-            if _EARLY_CHECK:
-                # Every rank runs the check, so the extra dispatch pairs across the group.
-                reference = _combine_backward(ctx, grad_combined_x)
-                _early_check_counts[0] += 1
-                _early_check_counts[1] += int(not torch.equal(reference, grad_x))
-                if _early_check_counts[0] % 23 == 0 and is_global_main_process():
-                    logger.info(f"Early combine backward check: {_early_check_counts[1]} of {_early_check_counts[0]} differ")
-            return grad_x, None, None, None, None, None
-        return _combine_backward(ctx, grad_combined_x), None, None, None, None, None
+        return _combine_backward(ctx, grad_combined_x), None, None, None, None
 
 
 class DeepEPDispatcher:
@@ -283,28 +251,10 @@ class DeepEPDispatcher:
             cached = slot["combined"]
             if not isinstance(cached, torch.Tensor):
                 cached = x.new_empty(cached)
-            return ReplayCombineFunction.apply(x, topk_weights, handle, self, cached, slot.pop("early", None))
+            return ReplayCombineFunction.apply(x, topk_weights, handle, self, cached)
         combined = DeepEPCombineFunction.apply(x, topk_weights, handle, self)
         slot["combined"] = combined.detach() if replay_value else tuple(combined.shape)
         return combined
-
-    def prelaunch_combine_backward(self, owner: nn.Module, grad_combined: torch.Tensor) -> bool:
-        """In ``owner``'s checkpoint recompute, before it replays its combine: start that combine's backward, a dispatch
-        of ``grad_combined`` (the gradient autograd will hand the replayed combine) over the first pass's layout, on
-        DeepEP's stream, so it runs beside the recompute. Every rank reaches this at the same point of the same
-        recompute, so the collective order is the backward's. Returns whether it started."""
-        scope = active_recompute_scope()
-        if self._noop or scope is None or not scope.is_recompute:
-            return False
-        dispatches, combines = scope.slots_of(owner, "dispatch"), scope.slots_of(owner, "combine")
-        if len(dispatches) != 1 or len(combines) != 1 or "early" in combines[0]:
-            return False
-        handle = dispatches[0].get("handle")
-        launch = getattr(self.backend, "combine_backward_async", None)
-        if handle is None or launch is None:
-            return False
-        combines[0]["early"] = (grad_combined, launch(grad_combined, handle))
-        return True
 
     def destroy(self, *, free_buffer: bool = True) -> None:
         """Drop this layer's claim (idempotent). With ``free_buffer``, COLLECTIVE over the EP group: freed once no

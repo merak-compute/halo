@@ -574,8 +574,14 @@ class DistributedTrainerMixin(
         return model
 
     def _top_level_model(self) -> nn.Module:
-        """The full model under accelerate/DDP and ``torch.compile``; its parameters include an untied ``lm_head``."""
-        return unwrap_framework_wrappers(self.model)
+        """The full model under accelerate/DDP and ``torch.compile``; its parameters include an untied ``lm_head``.
+        Memoized per model object: the unwrap walks every module and re-sets each child, and the clip and the
+        post-backward sweep both ask every step."""
+        model, top_level = getattr(self, "_top_level_model_of", (None, None))
+        if model is not self.model:
+            top_level = unwrap_framework_wrappers(self.model)
+            self._top_level_model_of = (self.model, top_level)
+        return top_level
 
     def get_total_train_batch_size(self, args) -> int:
         """Over the toolkit's DP width: the base Trainer's divisors read state the toolkit never sets and have no PP or

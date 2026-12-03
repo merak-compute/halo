@@ -16,6 +16,10 @@ from halo.hardware import current_device
 from halo.trainers.parallelism.ep_layers import require_ep_config
 
 
+# Buckets of ``_bucket_grad_shards`` a one-group EP sweep leaves final before it reduces the router's gradients.
+_EARLY_BUCKETS = ("expert", "fsdp_full")
+
+
 def require_l2(norm_type, path: str) -> None:
     """Every distributed clip sums squared L2 shard norms across ranks, so any other norm would come back silently
     wrong."""
@@ -95,14 +99,20 @@ class GradientClippingMixin:
             )
         require_ep_config(self._ep_config)
 
-        def sync(params: list) -> None:
+        def sync(params: list, while_reducing: Callable[[], None] | None = None) -> bool:
             # Before the norm, so the clip runs on fully-synced grads and matches on every rank.
-            self._run_deferred_grad_sweep()
+            ran = self._run_deferred_grad_sweep(while_reducing)
             # EP+TP: TP-average replicated grads first, else norms / the shared expert drift across the TP axis.
             if self.parallelism_config.is_tp_mode:
                 self._sync_tp_replicated_grads(self._non_expert_params(params))
+            return ran
 
-        self.accelerator.clip_grad_norm_ = self._global_norm_clip("Expert-parallel", sync, defer_to_optimizer=True)
+        # Without TP or a device mesh the sweep leaves the expert gradients and the FSDP shards final before it
+        # reduces the router's, so their norms are taken beside that transfer.
+        early_buckets = () if self.parallelism_config.is_tp_mode or self._device_mesh is not None else _EARLY_BUCKETS
+        self.accelerator.clip_grad_norm_ = self._global_norm_clip(
+            "Expert-parallel", sync, defer_to_optimizer=True, early_buckets=early_buckets
+        )
 
     def _install_tp_clip(self) -> None:
         """TP mixes DTensor params with plain replicated ones, which accelerate's ``torch._foreach_norm`` refuses
@@ -122,9 +132,13 @@ class GradientClippingMixin:
 
         self.accelerator.clip_grad_norm_ = qlora_clip_grad_norm_
 
-    def _global_norm_clip(self, path: str, sync: Callable[[list], None], *, defer_to_optimizer: bool):
+    def _global_norm_clip(
+        self, path: str, sync: Callable[..., object], *, defer_to_optimizer: bool, early_buckets: tuple[str, ...] = ()
+    ):
         """A ``clip_grad_norm_`` that runs ``sync``, then clips to the global L2 norm; with ``defer_to_optimizer`` the
-        coefficient goes to :meth:`_grad_scale_deferring_optimizer` instead of a pass over the grads."""
+        coefficient goes to :meth:`_grad_scale_deferring_optimizer` instead of a pass over the grads. ``early_buckets``
+        names the gradient buckets ``sync`` leaves final before its last collectives: ``sync`` is then handed a
+        callable that takes their local squared norms, to run while those collectives are in flight."""
 
         def clip_grad_norm_(parameters, max_norm, norm_type=2) -> torch.Tensor:
             require_l2(norm_type, path)
@@ -132,8 +146,18 @@ class GradientClippingMixin:
             # Structural, never grad-presence: the sync and the norm issue collectives.
             if not params:
                 return torch.tensor(0.0, device=current_device())
-            sync(params)
-            global_norm = self._compute_global_grad_norm(params)
+            early: dict[str, torch.Tensor] = {}
+            if early_buckets:
+
+                def take_early_norms() -> None:
+                    device = current_device()
+                    shards = self._bucket_grad_shards(params)
+                    early.update({name: local_grad_norm_sq(shards[name], device=device) for name in early_buckets})
+
+                sync(params, take_early_norms)
+            else:
+                sync(params)
+            global_norm = self._compute_global_grad_norm(params, early)
             # Device-resident: reading the norm back stalls the launch queue.
             if not is_clipping_enabled(max_norm):
                 return global_norm
@@ -158,12 +182,16 @@ class GradientClippingMixin:
         stepped = {id(p) for group in optimizer.param_groups for p in group["params"] if p.grad is not None}
         return optimizer if clipped == stepped else None
 
-    def _compute_global_grad_norm(self, params: list[nn.Parameter]) -> torch.Tensor:
+    def _compute_global_grad_norm(
+        self, params: list[nn.Parameter], local_norm_sq: dict[str, torch.Tensor] | None = None
+    ) -> torch.Tensor:
         """COLLECTIVE. Each bucket reduces over the group that tiles its shards once. Every reduce is gated on config,
-        never on which grads exist; under PP each is stage-scoped and the chain sum adds the disjoint stages."""
+        never on which grads exist; under PP each is stage-scoped and the chain sum adds the disjoint stages.
+        ``local_norm_sq`` holds the buckets whose local squared norm the caller already took."""
         device = current_device()
+        taken = local_norm_sq or {}
         norm_sq = {
-            name: local_grad_norm_sq(shards, device=device)
+            name: taken[name] if name in taken else local_grad_norm_sq(shards, device=device)
             for name, shards in self._bucket_grad_shards(params).items()
         }
         total_norm_sq = norm_sq["other"]

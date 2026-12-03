@@ -13,9 +13,7 @@ from collections.abc import Callable
 
 import torch
 import torch.nn as nn
-import torch.utils.checkpoint
 from torch.utils._pytree import tree_leaves
-from torch.utils.checkpoint import CheckpointFunction
 from transformers.modeling_layers import GradientCheckpointingLayer
 
 logger = logging.getLogger(__name__)
@@ -36,7 +34,7 @@ class RecomputeScope:
     slots, the recompute re-reads them positionally. Keyed by checkpoint frame, as a 1F1B pipeline schedule keeps
     several microbatches in flight and the non-reentrant checkpoint runs both passes with grad enabled."""
 
-    __slots__ = ("_slots", "_cursors", "_pass", "grad_enabled", "output_grads")
+    __slots__ = ("_slots", "_cursors", "_pass", "grad_enabled")
 
     def __init__(self):
         self._slots: dict[tuple[int, str], list[dict]] = {}
@@ -45,13 +43,6 @@ class RecomputeScope:
         # Read before the checkpoint's internal no_grad, so this tells a training microbatch from a no_grad reference
         # or eval forward through the same checkpointed block.
         self.grad_enabled = torch.is_grad_enabled()
-        # During a recompute run by :class:`_GradAwareCheckpoint`: the gradients of the checkpoint's outputs, which the
-        # backward that follows the recompute starts from.
-        self.output_grads: tuple | None = None
-
-    def slots_of(self, owner: object, name: str) -> list[dict]:
-        """Every slot ``owner`` filled under ``name`` in the first pass, in call order, without moving the cursor."""
-        return self._slots.get((id(owner), name), [])
 
     @property
     def is_recompute(self) -> bool:
@@ -112,42 +103,10 @@ def counts_toward_expert_load() -> bool:
     return torch.is_grad_enabled()
 
 
-class _GradAwareCheckpoint(CheckpointFunction):
-    """torch's reentrant checkpoint, whose backward hands the gradients of the outputs to the recompute's scope before
-    it reruns the forward: a layer can then start work that reads only them (an EP layer's combine backward, a
-    dispatch on DeepEP's stream) beside its own recompute. Everything else is torch's."""
-
-    @staticmethod
-    def backward(ctx, *args):
-        scope = getattr(ctx.run_function, "_halo_scope", None)
-        if scope is not None:
-            scope.output_grads = args
-        try:
-            return CheckpointFunction.backward(ctx, *args)
-        finally:
-            if scope is not None:
-                scope.output_grads = None
-
-
-def _plain_reentrant_checkpoint(inner: Callable) -> bool | None:
-    """``preserve_rng_state`` where ``inner`` is ``torch.utils.checkpoint.checkpoint`` bound to ``use_reentrant=True``
-    and nothing :class:`_GradAwareCheckpoint` would skip; else None."""
-    if not isinstance(inner, functools.partial) or inner.func is not torch.utils.checkpoint.checkpoint or inner.args:
-        return None
-    keywords = dict(inner.keywords)
-    if keywords.pop("use_reentrant", None) is not True:
-        return None
-    preserve = keywords.pop("preserve_rng_state", True)
-    return None if keywords else bool(preserve)
-
-
 def scoped_checkpoint_func(inner: Callable) -> Callable:
     """Wrapping the installed function keeps the checkpoint kwargs the model resolved, ``use_reentrant`` above all."""
     if getattr(inner, "_ep_scoped", False):
         return inner
-    from halo.env import recompute_output_grads_enabled  # noqa: PLC0415
-
-    preserve_rng = _plain_reentrant_checkpoint(inner) if recompute_output_grads_enabled() else None
 
     @functools.wraps(inner)
     def scoped(function: Callable, *args, **kwargs):
@@ -157,9 +116,6 @@ def scoped_checkpoint_func(inner: Callable) -> Callable:
             with scope:
                 return function(*call_args, **call_kwargs)
 
-        if preserve_rng is not None and not kwargs and torch.is_grad_enabled():
-            in_scope._halo_scope = scope
-            return _GradAwareCheckpoint.apply(in_scope, preserve_rng, *args)
         return inner(in_scope, *args, **kwargs)
 
     scoped._ep_scoped = True

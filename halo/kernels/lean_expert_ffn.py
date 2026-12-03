@@ -27,8 +27,7 @@ import triton.language as tl
 
 from halo.kernels.moe_permute import _BLOCK_H as _UNPERMUTE_BLOCK_H
 from halo.kernels.moe_permute import _weighted_unpermute_bwd_kernel, gather_reduce_rows
-from halo.kernels.relu_squared import _BLOCK as _RELU2_BLOCK
-from halo.kernels.relu_squared import _relu_squared_bwd_kernel, _relu_squared_fwd_kernel
+from halo.kernels.relu_squared import launch_relu_squared_bwd, launch_relu_squared_fwd
 
 _BLOCK_M = 1024
 
@@ -62,17 +61,13 @@ def _routed_bwd_kernel(u_ptr, z_ptr, w_ptr, du_ptr, h_ptr, gw_ptr, width, scale,
 
 def _relu_squared(u: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(u)
-    n = u.numel()
-    if n:
-        _relu_squared_fwd_kernel[(triton.cdiv(n, _RELU2_BLOCK),)](u, out, n, BLOCK=_RELU2_BLOCK)
+    launch_relu_squared_fwd(u, out)
     return out
 
 
 def _relu_squared_grad(grad: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(u)
-    n = u.numel()
-    if n:
-        _relu_squared_bwd_kernel[(triton.cdiv(n, _RELU2_BLOCK),)](grad, u, out, n, BLOCK=_RELU2_BLOCK)
+    launch_relu_squared_bwd(grad, u, out)
     return out
 
 

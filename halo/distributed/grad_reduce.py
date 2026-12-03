@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Callable
 from typing import NamedTuple
 
 import torch
@@ -147,10 +148,15 @@ def reduce_grads_bucketed(
     divisor: float | None = None,
     group: dist.ProcessGroup | None = None,
     fp32: bool = False,
+    while_in_flight: Callable[[], None] | None = None,
 ) -> None:
     """Reduce many gradients in few collectives per dtype, numerically identical to :func:`reduce_grad` per tensor.
-    Every rank of ``group`` must pass matching shapes in the same order so chunk boundaries line up."""
+    Every rank of ``group`` must pass matching shapes in the same order so chunk boundaries line up.
+    ``while_in_flight`` runs once, after the first collectives are launched and before any is waited on (or at once
+    without gradients): device work it queues that reads none of ``grads`` runs beside the transfer."""
     if not grads:
+        if while_in_flight is not None:
+            while_in_flight()
         return
     by_dtype: dict[torch.dtype, list[torch.Tensor]] = defaultdict(list)
     for grad in grads:
@@ -176,6 +182,11 @@ def reduce_grads_bucketed(
         for chunk in chunks:
             inflight.append(_launch_flat_chunk(chunk, op=op, group=group, fp32=fp32))
             if len(inflight) >= BUCKET_MAX_INFLIGHT:
+                if while_in_flight is not None:
+                    while_in_flight()
+                    while_in_flight = None
                 _finish_flat_chunk(inflight.pop(0), divisor=divisor)
+        if while_in_flight is not None:
+            while_in_flight()
         for pending in inflight:
             _finish_flat_chunk(pending, divisor=divisor)
