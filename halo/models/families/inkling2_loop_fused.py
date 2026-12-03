@@ -915,10 +915,13 @@ class _CheckpointPlan:
     _FIRST_FACTOR = 1.15
     # Over the largest measured call of a kind, for calls of that kind the second step did not keep.
     _EXTEND_FACTOR = 1.05
-    # Steps after the second whose measured peak may add calls to a lean shape's plan. Off: at 16384x1 on H200 two such
-    # steps took the plan from 42 to 47 of 48 calls and the peak from 121.4 to 128.1 GiB for the same step time
-    # (1.431 vs 1.430 s).
-    _REFINE_STEPS = 0
+    # Steps after the second whose measured peak may add calls to a lean shape's plan, up to _REFINE_RESERVE_BYTES
+    # under the budget. The second step's costs are each call's allocation while it ran, more than it holds once the
+    # forward has moved on, so that plan stops short: at 16384x1 on H200 it keeps 42 of 48 calls at a 121.4 GiB peak
+    # under a 128.9 GiB budget. Forced counts there: 42 calls 1.420 s, 45 calls 1.400 s (125.5 GiB), 47 calls 1.388 s
+    # (128.1 GiB).
+    _REFINE_STEPS = 1
+    _REFINE_RESERVE_BYTES = 3 << 29
 
     def __init__(self):
         self.calls = 0
@@ -1049,7 +1052,12 @@ class _CheckpointPlan:
                 self.final.add(tokens)
         else:
             costs = self.costs[tokens]
-            keep = self._extend(self.keep, budget - peak, costs)
+            room = budget - peak
+            if room >= self._REFINE_RESERVE_BYTES:
+                keep = self._extend(self.keep, room - self._REFINE_RESERVE_BYTES, costs)
+            else:
+                # Inside the reserve: no call added; past the budget, one fewer.
+                keep = self.keep if room >= 0 else max(0, self.keep - 1)
             self.refined[tokens] += 1
             if keep <= self.keep or keep == self.total or self.refined[tokens] >= self._REFINE_STEPS:
                 self.final.add(tokens)
