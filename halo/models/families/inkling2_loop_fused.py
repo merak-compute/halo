@@ -863,8 +863,10 @@ class _CheckpointPlan:
     measurement did not finish keeps its last plan, or none."""
 
     # Left free of the allocator's peak: other allocations, the allocator's own slack and the optimizer's first step.
-    _MARGIN_BYTES = 6 << 30
-    _MARGIN_FRACTION = 0.03
+    # (The unchanged source itself peaks at 137.7 GiB reserved of the card's 139.8 at 4096x5; with 6 GiB + 3% the
+    # plan stopped at 45 of 48 calls at 16384x1, 3 calls / ~5 GiB short.)
+    _MARGIN_BYTES = 2 << 30
+    _MARGIN_FRACTION = 0.015
     # Over the measured call in the first plan, which costs every kept call as that one.
     _FIRST_FACTOR = 1.15
     # Over the largest measured call of a kind, for calls of that kind the second step did not keep.
