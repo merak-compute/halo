@@ -839,6 +839,7 @@ def _head_norm_fwd_kernel(
     scale_ptr,
     ps_ptr,
     out_ptr,
+    stat_ptr,
     R,
     heads,
     S,
@@ -853,6 +854,7 @@ def _head_norm_fwd_kernel(
     HAS_SCALE: tl.constexpr,
     HAS_PS: tl.constexpr,
     BLOCK_R: tl.constexpr,
+    STATS: tl.constexpr,
 ):
     r = tl.program_id(0) * BLOCK_R + tl.arange(0, BLOCK_R)
     rm = r < R
@@ -887,6 +889,12 @@ def _head_norm_fwd_kernel(
         y = v * fac[:, None]
     else:
         y = v * tl.rsqrt(tl.sum(v * v, axis=1) / HD + eps)[:, None]
+    if STATS:
+        # What a lean backward rebuilds the normed vector from, with the output: the L2 norm, or the reciprocal RMS.
+        if NORM == 0:
+            tl.store(stat_ptr + r, tl.sqrt(tl.sum(v * v, axis=1)), mask=rm)
+        else:
+            tl.store(stat_ptr + r, tl.rsqrt(tl.sum(v * v, axis=1) / HD + eps), mask=rm)
     if HAS_PS:
         ps = tl.load(ps_ptr + tok, mask=rm, other=1.0)
         y = y.to(tl.bfloat16).to(tl.float32) * ps[:, None]
@@ -902,6 +910,7 @@ def _head_norm_bwd_kernel(
     ps_ptr,
     dout_ptr,
     dx_ptr,
+    stat_ptr,
     R,
     heads,
     S,
@@ -916,7 +925,10 @@ def _head_norm_bwd_kernel(
     HAS_SCALE: tl.constexpr,
     HAS_PS: tl.constexpr,
     BLOCK_R: tl.constexpr,
+    FROM_OUT: tl.constexpr,
 ):
+    """``FROM_OUT`` (a lean node, no convolution): ``x_ptr`` is the forward's output and ``stat_ptr`` its per-row L2
+    norm (the L2 clip): the scaled vector the norm read is rebuilt as output / factor instead of from the input."""
     r = tl.program_id(0) * BLOCK_R + tl.arange(0, BLOCK_R)
     rm = r < R
     d = tl.arange(0, HD)
@@ -927,7 +939,13 @@ def _head_norm_bwd_kernel(
     base = tok.to(tl.int64)[:, None] * C + col
     m2 = rm[:, None]
     x = tl.load(x_ptr + base, mask=m2, other=0.0).to(tl.float32)
-    if DYN:
+    if FROM_OUT:
+        stat = tl.load(stat_ptr + r, mask=rm, other=1.0)
+        v = x / tl.minimum(thr / (stat + 1e-6), 1.0)[:, None]
+        if HAS_PS:
+            ps0 = tl.load(ps_ptr + tok, mask=rm, other=1.0)
+            v = v / tl.where(ps0 != 0.0, ps0, 1.0)[:, None]
+    elif DYN:
         acc = _dyn_conv_acc(x_ptr, w_ptr, dyn_ptr, base, col, tok, hd_, rm, tok % S, heads, C, K, BLOCK_R, HD)
         v = ((acc + x) / INV).to(tl.bfloat16).to(tl.float32)
     elif HAS_CONV:
@@ -944,13 +962,19 @@ def _head_norm_bwd_kernel(
         v = x
     if HAS_SCALE:
         sc = tl.load(scale_ptr + col).to(tl.float32)
-        v = v * sc
+        if FROM_OUT:
+            v = v + 0.0  # already the scaled vector
+        else:
+            v = v * sc
     dy = tl.load(dout_ptr + base, mask=m2, other=0.0).to(tl.float32)
     if HAS_PS:
         ps = tl.load(ps_ptr + tok, mask=rm, other=1.0)
         dy = (dy * ps[:, None]).to(tl.bfloat16).to(tl.float32)
     if NORM == 0:
-        nrm = tl.sqrt(tl.sum(v * v, axis=1))
+        if FROM_OUT:
+            nrm = stat
+        else:
+            nrm = tl.sqrt(tl.sum(v * v, axis=1))
         den = nrm + 1e-6
         ratio = thr / den
         fac = tl.minimum(ratio, 1.0)
@@ -1059,12 +1083,15 @@ def _head_block_rows(hd: int) -> int:
 
 class _HeadNorm(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, conv_w, dyn, scale, pscale, heads, norm, thr, eps):
+    def forward(ctx, x, conv_w, dyn, scale, pscale, heads, norm, thr, eps, lean):
         b, seq, c = x.shape
         hd = c // heads
         x2 = x.reshape(-1, c)
         if not x2.is_contiguous():
             x2 = x2.contiguous()
+        # Lean (a kept call of a memory-tight shape): the node holds its output, which the attention holds anyway,
+        # and each row's L2 norm instead of its input, and its backward rebuilds the scaled vector from them.
+        lean = bool(lean) and conv_w is None and dyn is None and norm == NORM_L2_CLIP
         if dyn is not None:
             dyn = dyn.reshape(b * seq, -1)
             if not dyn.is_contiguous():
@@ -1088,6 +1115,7 @@ class _HeadNorm(torch.autograd.Function):
             HAS_PS=pscale is not None,
             BLOCK_R=block_r,
         )
+        stat = torch.empty(rows, device=x.device, dtype=torch.float32) if lean else None
         if rows:
             _head_norm_fwd_kernel[(triton.cdiv(rows, block_r),)](
                 x2,
@@ -1096,22 +1124,33 @@ class _HeadNorm(torch.autograd.Function):
                 scale if scale is not None else x2,
                 pscale if pscale is not None else x2,
                 out,
+                stat if lean else x2,
                 rows,
                 heads,
                 seq,
                 float(thr),
                 float(eps),
                 **meta,
+                STATS=lean,
                 num_warps=4,
             )
-        ctx.save_for_backward(x2, conv_w, dyn, scale, pscale)
-        ctx.meta = (b, seq, c, heads, float(thr), float(eps), meta)
-        return out.view(b, seq, heads, hd)
+        result = out.view(b, seq, heads, hd)
+        if lean:
+            ctx.save_for_backward(result, conv_w, dyn, scale, pscale, stat)
+        else:
+            ctx.save_for_backward(x2, conv_w, dyn, scale, pscale)
+        ctx.meta = (b, seq, c, heads, float(thr), float(eps), meta, lean)
+        return result
 
     @staticmethod
     def backward(ctx, dout):
-        x2, conv_w, dyn, scale, pscale = ctx.saved_tensors
-        b, seq, c, heads, thr, eps, meta = ctx.meta
+        b, seq, c, heads, thr, eps, meta, lean = ctx.meta
+        if lean:
+            result, conv_w, dyn, scale, pscale, stat = ctx.saved_tensors
+            x2 = result.reshape(-1, c)
+        else:
+            x2, conv_w, dyn, scale, pscale = ctx.saved_tensors
+            stat = None
         dout = dout.reshape(-1, c)
         if not dout.is_contiguous():
             dout = dout.contiguous()
@@ -1126,12 +1165,14 @@ class _HeadNorm(torch.autograd.Function):
                 pscale if pscale is not None else x2,
                 dout,
                 dv,
+                stat if lean else x2,
                 rows,
                 heads,
                 seq,
                 thr,
                 eps,
                 **meta,
+                FROM_OUT=lean,
                 num_warps=4,
             )
         d_dyn = None
@@ -1148,7 +1189,7 @@ class _HeadNorm(torch.autograd.Function):
             dx, _ = _conv_backward(dv, conv_w, seq, False, False, x2.dtype)
         else:
             dx = dv
-        return dx.view(b, seq, c), None, d_dyn, None, None, None, None, None, None
+        return dx.view(b, seq, c), None, d_dyn, None, None, None, None, None, None, None
 
 
 def head_norm(
@@ -1162,6 +1203,7 @@ def head_norm(
     threshold: float = 0.0,
     eps: float = 1e-6,
     dynamic_weight: torch.Tensor | None = None,
+    lean: bool = False,
 ) -> torch.Tensor:
     """``[B, S, heads, C / heads]`` at ``x``'s dtype: ``x`` ``[B, S, C]`` through the frozen K/V short convolution
     (``conv_weight`` ``[C, K]``), rounded to ``x``'s dtype, then per head ``* scale`` and the L2 clip at ``threshold``
@@ -1170,9 +1212,10 @@ def head_norm(
 
     With ``dynamic_weight`` (``[B, S, heads * K]``, the dynamic short convolution's per-token taps), ``conv_weight``
     is its static ``[K, C]`` weight and the convolution is ``(sum_j x[t - j] * (static[j] + dynamic[t, head, j]) +
-    x[t]) / sqrt(2K + 1)``; the dynamic taps get their gradient."""
+    x[t]) / sqrt(2K + 1)``; the dynamic taps get their gradient. ``lean`` (the L2 clip without a convolution): the
+    node holds its output and the rows' norms instead of ``x`` (the gradient's rounding differs)."""
     return _HeadNorm.apply(
-        x, conv_weight, dynamic_weight, scale, position_scale, int(heads), int(norm), threshold, eps
+        x, conv_weight, dynamic_weight, scale, position_scale, int(heads), int(norm), threshold, eps, bool(lean)
     )
 
 

@@ -644,6 +644,7 @@ def _attention(attn, q_in, k_in, v_in, attention_mask, position_ids, extra):
             scale=q_norm.scale,
             position_scale=position_scale,
             threshold=q_norm.l2_clip.threshold,
+            lean=_LEAN[0],
         )
         key_states = _dynamic_key_value(attn.k_proj, k_in, k.NORM_L2_CLIP)
         if key_states is None:
@@ -660,7 +661,9 @@ def _attention(attn, q_in, k_in, v_in, attention_mask, position_ids, extra):
             threshold=rel.norm.l2_clip.threshold,
         )
     else:
-        query = k.head_norm(q_lin, attn.num_heads, k.NORM_L2_CLIP, scale=q_norm.scale, threshold=q_norm.threshold)
+        query = k.head_norm(
+            q_lin, attn.num_heads, k.NORM_L2_CLIP, scale=q_norm.scale, threshold=q_norm.threshold, lean=_LEAN[0]
+        )
         key_states = k.head_norm(
             k_lin if k_lin is not None else attn.k_proj.linear(k_in),
             attn.num_key_value_heads,
@@ -920,7 +923,7 @@ class _CheckpointPlan:
     # forward has moved on, so that plan stops short: at 16384x1 on H200 it keeps 42 of 48 calls at a 121.4 GiB peak
     # under a 128.9 GiB budget. Forced counts there: 42 calls 1.420 s, 45 calls 1.400 s (125.5 GiB), 47 calls 1.388 s
     # (128.1 GiB).
-    _REFINE_STEPS = 1
+    _REFINE_STEPS = 2
     _REFINE_RESERVE_BYTES = 3 << 29
 
     def __init__(self):
