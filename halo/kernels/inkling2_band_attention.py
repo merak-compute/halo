@@ -31,6 +31,7 @@ def _band_fwd_kernel(
     K,
     V,
     Bias,
+    Sink,
     Out,
     Lse,
     sqb,
@@ -51,6 +52,7 @@ def _band_fwd_kernel(
     D: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
+    MERGE_SINK: tl.constexpr,
 ):
     pid_m = tl.program_id(0)
     pid_bh = tl.program_id(1)
@@ -95,6 +97,14 @@ def _band_fwd_kernel(
     l_safe = tl.where(l_i > 0, l_i, 1.0)
     out = acc / l_safe[:, None]
     lse = (m_i + tl.log2(l_safe)) * 0.6931471805599453
+    if MERGE_SINK:
+        # The sink as a zero-value key: the band output, rounded as the kernel's own output would be, scaled by
+        # sigmoid(lse - sink) and rounded again; the stored log-normalizer counts the sink.
+        sink = tl.load(Sink + (b64 * S + m64) * H + h, mask=m_ok, other=0.0).to(tl.float32)
+        top = tl.maximum(lse, sink)
+        merged = top + tl.log(tl.exp(lse - top) + tl.exp(sink - top))
+        out = out.to(Out.dtype.element_ty).to(tl.float32) * tl.exp(lse - merged)[:, None]
+        lse = merged
     tl.store(
         Out + ((b64 * S + m64[:, None]) * H + h) * D + offs_d[None, :], out.to(Out.dtype.element_ty), mask=m_ok[:, None]
     )
@@ -248,26 +258,64 @@ def _band_bwd_dq_kernel(
     tl.store(DQ + ((b64 * S + m64[:, None]) * H + h) * D + offs_d[None, :], dq.to(DQ.dtype.element_ty), mask=m_ok[:, None])
 
 
-FWD_CONFIG = (128, 64, 8, 3)  # BM, BN, num_warps, num_stages
-DKDV_CONFIG = (64, 64, 4, 2)  # BM (queries), BN (keys), num_warps, num_stages
-DQ_CONFIG = (64, 64, 4, 2)
+# Measured at 16k tokens on H200 (tools/bandbench.py).
+FWD_CONFIG = (64, 128, 4, 3)  # BM, BN, num_warps, num_stages
+DKDV_CONFIG = (32, 64, 4, 2)  # BM (queries), BN (keys), num_warps, num_stages
+DQ_CONFIG = (64, 32, 4, 2)
 
 
 def _strides(t: torch.Tensor) -> tuple[int, int, int]:
     return t.stride(0), t.stride(1), t.stride(2)
 
 
-def _band_forward(q, k, v, bias, scale, window):
+def _band_forward(q, k, v, bias, scale, window, sinks=None):
+    """The band's ``(out [B, S, H, D], lse [B, H, S])``; with ``sinks`` (``[B, S, H]``, contiguous), merged with the
+    sink: the final output and the log-normalizer over the band and the sink."""
     batch, length, heads, dim = q.shape
     group = heads // k.shape[2]
     out = torch.empty((batch, length, heads, dim), device=q.device, dtype=q.dtype)
     lse = torch.empty((batch, heads, length), device=q.device, dtype=torch.float32)
     bm, bn, warps, stages = FWD_CONFIG
     _band_fwd_kernel[(triton.cdiv(length, bm), batch * heads)](
-        q, k, v, bias, out, lse, *_strides(q), *_strides(k), *_strides(v), length, scale,
-        H=heads, GROUP=group, E=bias.shape[-1], W=window, D=dim, BM=bm, BN=bn, num_warps=warps, num_stages=stages,
+        q, k, v, bias, sinks if sinks is not None else bias, out, lse, *_strides(q), *_strides(k), *_strides(v),
+        length, scale, H=heads, GROUP=group, E=bias.shape[-1], W=window, D=dim, BM=bm, BN=bn,
+        MERGE_SINK=sinks is not None, num_warps=warps, num_stages=stages,
     )
     return out, lse
+
+
+@triton.jit(do_not_specialize=["S"])
+def _band_delta_kernel(DO, O, Lse, Sink, Delta, DSink, S, H: tl.constexpr, D: tl.constexpr, BR: tl.constexpr):
+    """Per (b, s, h): delta = dO . O into ``[B, H, S]`` and the sink's gradient -exp(sink - lse) * delta into
+    ``[B, S, H]``."""
+    rows = tl.program_id(0) * BR + tl.arange(0, BR)
+    total = S * H
+    ok = rows < total
+    offs_d = tl.arange(0, D)
+    r64 = rows.to(tl.int64)
+    b = tl.program_id(1).to(tl.int64)
+    base = (b * total + r64)[:, None] * D + offs_d[None, :]
+    do = tl.load(DO + base, mask=ok[:, None], other=0.0).to(tl.float32)
+    o = tl.load(O + base, mask=ok[:, None], other=0.0).to(tl.float32)
+    delta = tl.sum(do * o, axis=1)
+    s = rows // H
+    h = rows - s * H
+    lse_off = (b * H + h) * S + s
+    tl.store(Delta + lse_off, delta, mask=ok)
+    lse = tl.load(Lse + lse_off, mask=ok, other=0.0)
+    sink = tl.load(Sink + b * total + r64, mask=ok, other=0.0).to(tl.float32)
+    tl.store(DSink + b * total + r64, (-tl.exp(sink - lse) * delta).to(DSink.dtype.element_ty), mask=ok)
+
+
+def _delta_and_sink_grad(d_out, out, lse, sinks):
+    batch, length, heads, dim = out.shape
+    delta = torch.empty((batch, heads, length), device=out.device, dtype=torch.float32)
+    d_sink = torch.empty((batch, length, heads), device=out.device, dtype=sinks.dtype)
+    rows = 64
+    _band_delta_kernel[(triton.cdiv(length * heads, rows), batch)](
+        d_out, out, lse, sinks, delta, d_sink, length, H=heads, D=dim, BR=rows, num_warps=4
+    )
+    return delta, d_sink
 
 
 def _band_backward(q, k, v, bias, d_out, lse, delta, scale, window):
@@ -323,61 +371,71 @@ def _far_backward(q, k, v, d_out, out, lse, scale, extent):
 
 class _BandAttention(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, k, v, bias, sinks, scale, window, far):
-        """``q`` ``[B, S, H, D]``, ``k``/``v`` ``[B, S, KV, D]``, ``bias`` ``[B, S, H, E]``, ``sinks`` ``[B, S, H]``."""
+    def forward(ctx, q, k, v, rel_states, proj, sinks, scale, window, far):
+        """``q`` ``[B, S, H, D]``, ``k``/``v`` ``[B, S, KV, D]``, the relative logits ``rel_states @ proj``
+        (``[B, S, H, R] @ [R, E]``), ``sinks`` ``[B, S, H]``. The ``[B, S, H, E]`` logits are rebuilt in the backward
+        rather than held."""
+        bias = rel_states @ proj
         extent = bias.shape[-1]
         length = q.shape[1]
-        out_band, lse_band = _band_forward(q, k, v, bias, scale, window)
-        sink = sinks.float().permute(0, 2, 1)
-        lse = torch.logaddexp(lse_band, sink)
+        sinks = sinks.contiguous()
         use_far = far and length > extent
-        if use_far:
+        if not use_far:
+            out, lse = _band_forward(q, k, v, bias, scale, window, sinks)
+        else:
+            out_band, lse_band = _band_forward(q, k, v, bias, scale, window)
             out_far, lse_far = _far_forward(q, k, v, scale, extent)
+            lse = torch.logaddexp(lse_band, sinks.float().permute(0, 2, 1))
             lse_rows = lse[:, :, extent:]
             lse_rows.copy_(torch.logaddexp(lse_rows, lse_far))
-        weight = torch.exp(lse_band - lse).transpose(1, 2).unsqueeze(-1)
-        merged = out_band.float() * weight
-        if use_far:
+            merged = out_band.float() * torch.exp(lse_band - lse).transpose(1, 2).unsqueeze(-1)
             far_weight = torch.exp(lse_far - lse[:, :, extent:]).transpose(1, 2).unsqueeze(-1)
             merged[:, extent:] += out_far.float() * far_weight
-        out = merged.to(q.dtype)
-        ctx.save_for_backward(q, k, v, bias, sink, out, lse)
-        ctx.meta = (scale, window, use_far, sinks.dtype)
+            out = merged.to(q.dtype)
+        del bias
+        ctx.save_for_backward(q, k, v, rel_states, proj, sinks, out, lse)
+        ctx.meta = (scale, window, use_far)
         return out
 
     @staticmethod
     def backward(ctx, d_out):
-        q, k, v, bias, sink, out, lse = ctx.saved_tensors
-        scale, window, use_far, sink_dtype = ctx.meta
+        q, k, v, rel_states, proj, sinks, out, lse = ctx.saved_tensors
+        scale, window, use_far = ctx.meta
         d_out = d_out.contiguous()
-        delta = (d_out.float() * out.float()).sum(-1).transpose(1, 2).contiguous()
+        bias = rel_states @ proj
+        delta, d_sink = _delta_and_sink_grad(d_out, out, lse, sinks)
         dq, dk, dv, dbias = _band_backward(q, k, v, bias, d_out, lse, delta, scale, window)
+        del bias
         if use_far:
-            extent = bias.shape[-1]
+            extent = proj.shape[-1]
             dq_far, dk_far, dv_far = _far_backward(q, k, v, d_out, out, lse, scale, extent)
             dq[:, extent:] += dq_far
             dk[:, :-extent] += dk_far
             dv[:, :-extent] += dv_far
-        d_sink = (-torch.exp(sink - lse) * delta).permute(0, 2, 1).to(sink_dtype)
-        return dq, dk, dv, dbias, d_sink, None, None, None
+        d_rel = dbias @ proj.t() if ctx.needs_input_grad[3] else None
+        d_proj = None
+        if ctx.needs_input_grad[4]:
+            d_proj = rel_states.reshape(-1, rel_states.shape[-1]).t() @ dbias.reshape(-1, dbias.shape[-1])
+        return dq, dk, dv, d_rel, d_proj, d_sink, None, None, None
 
 
 def band_attention(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
-    bias: torch.Tensor,
+    rel_states: torch.Tensor,
+    proj: torch.Tensor,
     sinks: torch.Tensor,
     scale: float,
     window: int,
     full: bool,
 ) -> torch.Tensor:
-    """``[B, S, H, D]``: the band (distances below ``window``, which is the bias extent) with the relative logits,
-    the far part (``full``) without, and the sink, in one softmax. ``q`` ``[B, S, H, D]``, ``k``/``v``
-    ``[B, S, KV, D]``, ``bias`` ``[B, S, H, E]`` (contiguous), ``sinks`` ``[B, S, H]``."""
-    if bias.shape[-1] != window:
-        raise ValueError(f"the band covers the bias extent: window {window}, extent {bias.shape[-1]}")
-    return _BandAttention.apply(q, k, v, bias.contiguous(), sinks, float(scale), int(window), bool(full))
+    """``[B, S, H, D]``: the band (distances below ``window``, which is the bias extent) with the relative logits
+    ``rel_states @ proj`` (``[B, S, H, R] @ [R, E]``), the far part (``full``) without, and the sink, in one softmax.
+    ``q`` ``[B, S, H, D]``, ``k``/``v`` ``[B, S, KV, D]``, ``sinks`` ``[B, S, H]``."""
+    if proj.shape[-1] != window:
+        raise ValueError(f"the band covers the bias extent: window {window}, extent {proj.shape[-1]}")
+    return _BandAttention.apply(q, k, v, rel_states, proj, sinks, float(scale), int(window), bool(full))
 
 
 def head_dim_supported(dim: int) -> bool:

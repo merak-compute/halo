@@ -139,11 +139,21 @@ def _warm_jobs(text, device: torch.device) -> list:
                 continue
             q = z(1, length, heads, head_dim)
             k_, v_ = z(1, length, kv_heads, head_dim), z(1, length, kv_heads, head_dim)
-            bias, sinks = z(1, length, heads, extent), z(1, length, heads)
-            out = band_attention(q, k_, v_, bias, sinks, head_dim**-0.5, extent, full)
-            run(out, [q, k_, v_, bias, sinks])
+            rel_states, sinks = z(1, length, heads, d_rel), z(1, length, heads)
+            proj = z(d_rel, extent, grad=False)
+            out = band_attention(q, k_, v_, rel_states, proj, sinks, head_dim**-0.5, extent, full)
+            run(out, [q, k_, v_, rel_states, sinks])
 
-    return [swiglu, residuals, convolutions, head_norms, gates, band]
+    def head():
+        if not inkling2_fused_head_enabled():
+            return
+        _install_flce_backward_without_sync()
+        import liger_kernel.ops.fused_linear_cross_entropy as flce  # noqa: PLC0415
+
+        grad = torch.zeros(tokens, hidden, device=device, dtype=bf16)
+        flce.fused_linear_cross_entropy_backward(torch.ones((), device=device), grad, None, None)
+
+    return [swiglu, residuals, convolutions, head_norms, gates, band, head]
 
 
 def _warm(text, device: torch.device) -> None:
@@ -293,13 +303,12 @@ def _fa3_available() -> bool:
     return _FA3[0]
 
 
-def _band_covers(attn, query: torch.Tensor, attention_mask, relative_logits: torch.Tensor) -> bool:
+def _band_covers(attn, query: torch.Tensor, attention_mask, extent: int) -> bool:
     """The banded kernel's case: no padding (one document per row is the layer's own check), the band equal to the
     relative extent (a sliding layer's window is its extent), bf16 head-dim-128 states, and FA3 for a full layer's
     far part."""
     if not inkling2_band_attention_enabled() or query.dtype != torch.bfloat16 or query.shape[-1] not in (64, 128):
         return False
-    extent = relative_logits.shape[-1]
     if attn.is_sliding and attn.sliding_window != extent:
         return False
     if not attn.is_sliding and query.shape[1] > extent and not _fa3_available():
@@ -364,15 +373,15 @@ def _attention(attn, q_in, k_in, v_in, attention_mask, position_ids, extra):
         rel_states = k.head_norm(
             rel.linear(q_in), rel.num_heads, k.NORM_L2_CLIP, scale=rel.norm.scale, threshold=rel.norm.threshold
         )
-    relative_logits = rel_states @ rel.proj
-    if _band_covers(attn, query, attention_mask, relative_logits):
+    if _band_covers(attn, query, attention_mask, rel.proj.shape[-1]):
         from halo.kernels.inkling2_band_attention import band_attention  # noqa: PLC0415
 
         out = band_attention(
             query,
             key_states.transpose(1, 2),
             value_states.transpose(1, 2),
-            relative_logits,
+            rel_states,
+            rel.proj,
             attn.sink_proj(q_in),
             attn.scaling,
             rel.rel_extent,
@@ -380,7 +389,7 @@ def _attention(attn, q_in, k_in, v_in, attention_mask, position_ids, extra):
         )
         out = out.reshape(batch, length, -1)
         return attn.o_proj.linear(k.gated_output(out, attn.o_proj.gate_proj(q_in)))
-    position_bias = relative_logits.transpose(1, 2)
+    position_bias = (rel_states @ rel.proj).transpose(1, 2)
     sinks = attn.sink_proj(q_in).transpose(1, 2).unsqueeze(-1)
     out, _ = inkling2_relative_flex_attention(
         attn,
@@ -728,6 +737,43 @@ def _head_covers(model, labels, logits_to_keep, pixel_values, kwargs) -> bool:
     )
 
 
+def _install_flce_backward_without_sync() -> None:
+    """Liger's fused linear cross-entropy backward skips scaling its stored gradient when ``grad_output`` equals 1.0,
+    which it tests with ``torch.equal`` against a new device tensor: a host sync at the start of every backward, which
+    in a host-bound step leaves the device idle while the backward's first kernels are launched. Scaling by 1.0 is
+    exact, so the replacement always scales, with Liger's own kernel."""
+    import liger_kernel.ops.fused_linear_cross_entropy as flce  # noqa: PLC0415
+
+    current = flce.fused_linear_cross_entropy_backward
+    if getattr(current, _MARK, False) or not hasattr(flce, "element_mul_kernel"):
+        return
+
+    def fused_linear_cross_entropy_backward(grad_output, grad_input, grad_weight, grad_bias):
+        warps = 16 if flce.is_hip() else 32
+        rows, width = grad_input.shape
+        block = min(flce.MAX_FUSED_SIZE, triton_next_power_of_2(width))
+        flce.element_mul_kernel[(rows,)](
+            grad_input, grad_input.stride(-2), grad_output, width, BLOCK_SIZE=block, num_warps=warps
+        )
+        if grad_weight is not None:
+            rows, width = grad_weight.shape
+            flce.element_mul_kernel[(rows,)](
+                grad_weight, grad_weight.stride(-2), grad_output, width, BLOCK_SIZE=block, num_warps=warps
+            )
+        if grad_bias is not None:
+            flce.element_mul_kernel[(grad_bias.shape[0],)](
+                grad_bias, grad_bias.stride(-1), grad_output, 1, BLOCK_SIZE=block, num_warps=warps
+            )
+        return grad_input, grad_weight, grad_bias
+
+    setattr(fused_linear_cross_entropy_backward, _MARK, True)
+    flce.fused_linear_cross_entropy_backward = fused_linear_cross_entropy_backward
+
+
+def triton_next_power_of_2(n: int) -> int:
+    return 1 << (max(n, 1) - 1).bit_length()
+
+
 def _head_forward(upstream):
     """``Inkling2LoopForConditionalGeneration.forward`` for a training step with labels: the softcapped cross-entropy
     through Liger's fused linear cross-entropy (row chunks of the head GEMM, the softcap and the loss gradient in one
@@ -746,6 +792,7 @@ def _head_forward(upstream):
         )
         from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast  # noqa: PLC0415
 
+        _install_flce_backward_without_sync()
         kwargs = dict(kwargs)
         labels = kwargs.pop("labels")
         kwargs.pop("logits_to_keep", None)
