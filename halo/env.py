@@ -151,10 +151,10 @@ def inkling2_attention_stash_enabled() -> bool:
 
 def inkling2_moe_tail_enabled() -> bool:
     """Whether Inkling-2-Mini's grouped experts over frozen banks run SwiGLU, down projection and weighted combine as one
-    autograd node holding only the [gate | up] projection, inside checkpointed calls whose recompute then reuses the
-    first pass's output (``halo/kernels/inkling2_loop_fused.py``). Off: measured no faster on H200 at 16384x1 (2.114 vs
-    2.100 s with the attention stash alone)."""
-    return env_flag("HALO_INKLING2_MOE_TAIL", False)
+    autograd node holding only the [gate | up] projection (not the down projection's output too), in the calls that
+    keep their activations on steps above 4096 tokens, so the checkpoint plan fits more of them
+    (``halo/kernels/inkling2_loop_fused.py``)."""
+    return env_flag("HALO_INKLING2_MOE_TAIL", True)
 
 
 def inkling2_merged_projections_enabled() -> bool:

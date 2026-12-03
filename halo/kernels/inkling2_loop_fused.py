@@ -162,6 +162,18 @@ def _moe_tail_bwd_kernel(
     tl.store(dw_ptr + rows, tl.where(w != 0.0, dot / w, 0.0), mask=row_ok)
 
 
+@triton.jit(do_not_specialize=["rows_total"])
+def _weighted_gather_kernel(g_ptr, idx_ptr, w_ptr, out_ptr, rows_total, H: tl.constexpr, BLOCK: tl.constexpr):
+    """``out[j] = (g[idx[j]].float() * w[j].float())`` rounded to ``out``'s dtype."""
+    j = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = cols < H
+    src = tl.load(idx_ptr + j).to(tl.int64)
+    w = tl.load(w_ptr + j).to(tl.float32)
+    g = tl.load(g_ptr + src * H + cols, mask=mask, other=0.0).to(tl.float32)
+    tl.store(out_ptr + j * H + cols, (g * w).to(out_ptr.dtype.element_ty), mask=mask)
+
+
 class _FrozenMoETail(torch.autograd.Function):
     @staticmethod
     def forward(ctx, gate_up, down, offs, weights, sorted_token_idx, inv_map, gate_cap, up_cap, stash):
@@ -201,7 +213,12 @@ class _FrozenMoETail(torch.autograd.Function):
         if rows:
             # Each routed row's gradient weighted and rounded as the weighted unpermute's backward writes it, then the
             # transposed down projection as the grouped GEMM's backward runs it: the SwiGLU sees the same gradient.
-            weighted = (grad_out.index_select(0, sorted_token_idx).float() * weights.float()[:, None]).to(down.dtype)
+            grad_out = grad_out.contiguous()
+            hidden = grad_out.shape[-1]
+            weighted = torch.empty((rows, hidden), device=grad_out.device, dtype=down.dtype)
+            _weighted_gather_kernel[(rows, triton.cdiv(hidden, 1024))](
+                grad_out, sorted_token_idx, weights, weighted, rows, H=hidden, BLOCK=1024, num_warps=4
+            )
             grad_activation = F.grouped_mm(weighted, down.transpose(-2, -1), offs=offs)
             del weighted
             _moe_tail_bwd_kernel[(triton.cdiv(rows, 8),)](
@@ -1251,7 +1268,9 @@ def _msg_normcat_fwd_kernel(h_ptr, sh, m_ptr, sm, out_ptr, H, eps, BLOCK_H: tl.c
 
 
 @triton.jit
-def _msg_normcat_bwd_kernel(h_ptr, sh, m_ptr, sm, d_ptr, dh_ptr, dm_ptr, H, eps, BLOCK_H: tl.constexpr):
+def _msg_normcat_bwd_kernel(
+    h_ptr, sh, m_ptr, sm, d_ptr, dh_ptr, dm_ptr, H, eps, BLOCK_H: tl.constexpr, ACC: tl.constexpr = False
+):
     t = tl.program_id(0).to(tl.int64)
     hh = tl.arange(0, BLOCK_H)
     hm = hh < H
@@ -1264,6 +1283,10 @@ def _msg_normcat_bwd_kernel(h_ptr, sh, m_ptr, sm, d_ptr, dh_ptr, dm_ptr, H, eps,
     rm = tl.rsqrt(tl.sum(m * m, axis=0) / H + eps)
     gh = rh * dh - h * (rh * rh * rh * tl.sum(dh * h, axis=0) / H)
     gm = rm * dm - m * (rm * rm * rm * tl.sum(dm * m, axis=0) / H)
+    if ACC:
+        # Onto the other branch's gradient of the same inputs (fp32 addition, as autograd would sum the two).
+        gh += tl.load(dh_ptr + t * H + hh, mask=hm, other=0.0)
+        gm += tl.load(dm_ptr + t * H + hh, mask=hm, other=0.0)
     tl.store(dh_ptr + t * H + hh, gh, mask=hm)
     tl.store(dm_ptr + t * H + hh, gm, mask=hm)
 
@@ -1377,3 +1400,78 @@ class _MessageCombine(torch.autograd.Function):
 def message_combine(fg: torch.Tensor, h: torch.Tensor, m: torch.Tensor) -> torch.Tensor:
     """fp32 ``(1 - tanh(f)) * h + tanh(g) * m`` for ``fg = [f | g]`` (``[*lead, 2H]``)."""
     return _MessageCombine.apply(fg, h, m)
+
+
+class _MessageGateNorm(torch.autograd.Function):
+    """The message gate (unweighted norms and cat, the frozen down and stacked [forget | message] projections, the
+    tanh combine) followed by the weighted RMS norm and the cast, as one node holding the gate's inputs and its
+    [forget | message] logits: the combined fp32 state the norm reads is recomputed in the backward instead of held,
+    and each input's two gradients (through the norms and through the combine) are summed in the norm kernel."""
+
+    @staticmethod
+    def forward(ctx, h, m, down, stacked, weight, gate_eps, norm_eps, out_dtype):
+        import torch.nn.functional as F  # noqa: PLC0415
+
+        H = h.shape[-1]
+        tokens = h.numel() // H
+        h2, sh = _token_rows(h, tokens)
+        m2, sm = _token_rows(m, tokens)
+        block = triton.next_power_of_2(H)
+        gate_in = torch.empty((tokens, 2 * H), device=h.device, dtype=down.dtype)
+        combined = torch.empty((tokens, H), device=h.device, dtype=torch.float32)
+        out = torch.empty((*h.shape[:-1], H), device=h.device, dtype=out_dtype)
+        if tokens:
+            _msg_normcat_fwd_kernel[(tokens,)](h2, sh, m2, sm, gate_in, H, gate_eps, BLOCK_H=block, num_warps=8)
+        fg = F.linear(F.linear(gate_in, down).to(stacked.dtype), stacked)
+        del gate_in
+        if tokens:
+            grid = (tokens, triton.cdiv(H, _COMBINE_BLOCK))
+            _msg_combine_fwd_kernel[grid](fg, h2, sh, m2, sm, combined, H, BLOCK_H=_COMBINE_BLOCK, num_warps=4)
+            _rms_cast_fwd_kernel[(tokens,)](combined, H, weight, out, H, norm_eps, BLOCK_H=block, num_warps=4)
+        ctx.save_for_backward(h2, m2, fg, down, stacked, weight)
+        ctx.meta = (sh, sm, H, tokens, gate_eps, norm_eps, h.shape, h.dtype, m.dtype)
+        return out
+
+    @staticmethod
+    def backward(ctx, dout):
+        h2, m2, fg, down, stacked, weight = ctx.saved_tensors
+        sh, sm, H, tokens, gate_eps, norm_eps, shape, h_dtype, m_dtype = ctx.meta
+        dout = dout.contiguous()
+        block = triton.next_power_of_2(H)
+        dh = torch.empty(shape, device=dout.device, dtype=torch.float32)
+        dm = torch.empty(shape, device=dout.device, dtype=torch.float32)
+        if tokens:
+            grid = (tokens, triton.cdiv(H, _COMBINE_BLOCK))
+            combined = torch.empty((tokens, H), device=dout.device, dtype=torch.float32)
+            _msg_combine_fwd_kernel[grid](fg, h2, sh, m2, sm, combined, H, BLOCK_H=_COMBINE_BLOCK, num_warps=4)
+            d_combined = torch.empty_like(combined)
+            _rms_cast_bwd_kernel[(tokens,)](
+                combined, H, weight, dout, d_combined, H, norm_eps, BLOCK_H=block, num_warps=4
+            )
+            del combined
+            d_fg = torch.empty_like(fg)
+            _msg_combine_bwd_kernel[grid](
+                fg, h2, sh, m2, sm, d_combined, d_fg, dh, dm, H, BLOCK_H=_COMBINE_BLOCK, num_warps=4
+            )
+            del d_combined
+            d_gate_in = torch.mm(torch.mm(d_fg, stacked), down)
+            del d_fg
+            _msg_normcat_bwd_kernel[(tokens,)](
+                h2, sh, m2, sm, d_gate_in, dh, dm, H, gate_eps, BLOCK_H=block, ACC=True, num_warps=8
+            )
+        return dh.to(h_dtype), dm.to(m_dtype), None, None, None, None, None, None
+
+
+def message_gate_norm(
+    h: torch.Tensor,
+    m: torch.Tensor,
+    down: torch.Tensor,
+    stacked: torch.Tensor,
+    weight: torch.Tensor,
+    gate_eps: float,
+    norm_eps: float,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """``rms_norm_cast(message_combine(F.linear(F.linear(message_norm_cat(h, m), down), stacked), h, m))``: the message
+    gate (``down`` ``[r, 2H]``, ``stacked`` ``[2H, r]``, frozen) and the weighted norm after it (``weight`` frozen)."""
+    return _MessageGateNorm.apply(h, m, down, stacked, weight, float(gate_eps), float(norm_eps), out_dtype)

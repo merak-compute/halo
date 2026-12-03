@@ -654,23 +654,47 @@ def _output_projection(linear, x: torch.Tensor) -> torch.Tensor:
     return grouped[0] if grouped is not None else linear(x)
 
 
-def _norm_cast(norm, x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-    """``norm(x).to(dtype)``; above the fused-path token count, for the family's weighted RMS norm with a frozen weight
-    on an fp32 ``[B, S, H]`` input, one kernel each way."""
+def _fused_norm_covers(norm, x: torch.Tensor, min_tokens: int) -> bool:
     weight = getattr(norm, "weight", None)
-    eps = getattr(norm, "variance_epsilon", None)
-    if (
+    return (
         type(norm) is loop_modeling.Inkling2LoopRMSNorm
         and isinstance(weight, torch.Tensor)
         and not weight.requires_grad
-        and eps is not None
+        and getattr(norm, "variance_epsilon", None) is not None
         and x.dim() == 3
         and x.dtype == torch.float32
-        and x.shape[0] * x.shape[1] > _LARGE_STEP_TOKENS
+        and x.shape[0] * x.shape[1] > min_tokens
         and weight.shape == x.shape[-1:]
-    ):
-        return _kernels().rms_norm_cast(x, weight, eps, dtype)
+    )
+
+
+def _norm_cast(norm, x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """``norm(x).to(dtype)``; above the fused-path token count, for the family's weighted RMS norm with a frozen weight
+    on an fp32 ``[B, S, H]`` input, one kernel each way."""
+    if _fused_norm_covers(norm, x, _LARGE_STEP_TOKENS):
+        return _kernels().rms_norm_cast(x, norm.weight, norm.variance_epsilon, dtype)
     return norm(x).to(dtype)
+
+
+# Tokens per step above which a message gate and the norm after it run as one node (its gradient sums differ in
+# order from autograd's where one hidden state feeds several gates; 1024x1 keeps the separate nodes).
+_GATE_NORM_MIN_TOKENS = 1024
+
+
+def _gate_norm(gate, hidden: torch.Tensor, message: torch.Tensor, norm, dtype: torch.dtype) -> torch.Tensor:
+    """``norm(_message_gate(gate, hidden, message)).to(dtype)``, as one node above ``_GATE_NORM_MIN_TOKENS``."""
+    down = gate.down_proj.weight
+    if (
+        _fused_norm_covers(norm, hidden, _GATE_NORM_MIN_TOKENS)
+        and message.dtype == torch.float32
+        and not down.requires_grad
+        and getattr(gate.down_proj, "bias", None) is None
+    ):
+        k = _kernels()
+        return k.message_gate_norm(
+            hidden, message, down, _gate_weight(gate), norm.weight, gate.norm.eps, norm.variance_epsilon, dtype
+        )
+    return _norm_cast(norm, _message_gate(gate, hidden, message), dtype)
 
 
 def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, position_ids, extra):
@@ -692,16 +716,17 @@ def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, p
             q_h = k_h = v_h = mixed.select(-2, 0)
     if full:
         if has_messages:
-            q_h = _message_gate(layer.q_message_gate, q_h, q_msg)
-            k_h = _message_gate(layer.k_message_gate, k_h, k_msg)
-            v_h = _message_gate(layer.v_message_gate, v_h, v_msg)
-        q_in = _norm_cast(layer.q_input_layernorm, q_h, dtype)
-        k_in = _norm_cast(layer.k_input_layernorm, k_h, dtype)
-        v_in = _norm_cast(layer.v_input_layernorm, v_h, dtype)
+            q_in = _gate_norm(layer.q_message_gate, q_h, q_msg, layer.q_input_layernorm, dtype)
+            k_in = _gate_norm(layer.k_message_gate, k_h, k_msg, layer.k_input_layernorm, dtype)
+            v_in = _gate_norm(layer.v_message_gate, v_h, v_msg, layer.v_input_layernorm, dtype)
+        else:
+            q_in = _norm_cast(layer.q_input_layernorm, q_h, dtype)
+            k_in = _norm_cast(layer.k_input_layernorm, k_h, dtype)
+            v_in = _norm_cast(layer.v_input_layernorm, v_h, dtype)
     elif has_messages:
-        q_in = _norm_cast(layer.input_layernorm, _message_gate(layer.q_message_gate, q_h, q_msg), dtype)
-        k_in = _norm_cast(layer.input_layernorm, _message_gate(layer.k_message_gate, k_h, k_msg), dtype)
-        v_in = _norm_cast(layer.input_layernorm, _message_gate(layer.v_message_gate, v_h, v_msg), dtype)
+        q_in = _gate_norm(layer.q_message_gate, q_h, q_msg, layer.input_layernorm, dtype)
+        k_in = _gate_norm(layer.k_message_gate, k_h, k_msg, layer.input_layernorm, dtype)
+        v_in = _gate_norm(layer.v_message_gate, v_h, v_msg, layer.input_layernorm, dtype)
     else:
         q_in = k_in = v_in = _norm_cast(layer.input_layernorm, q_h, dtype)
     attn_out = _attention(layer.self_attn, q_in, k_in, v_in, attention_mask, position_ids, extra)
@@ -715,8 +740,10 @@ def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, p
     mlp_input = layer.mlp_input
     mlp_h = k.block_residual(block_states, extra_block, residual, mlp_input.query, mlp_input.norm.eps).select(-2, 0)
     if has_messages:
-        mlp_h = _message_gate(layer.mlp_message_gate, mlp_h, mlp_msg)
-    moe_out = layer.mlp(_norm_cast(layer.post_attention_layernorm, mlp_h, dtype))
+        moe_in = _gate_norm(layer.mlp_message_gate, mlp_h, mlp_msg, layer.post_attention_layernorm, dtype)
+    else:
+        moe_in = _norm_cast(layer.post_attention_layernorm, mlp_h, dtype)
+    moe_out = layer.mlp(moe_in)
     return k.conv_residual_out(moe_out, _conv_weight(layer.post_mlp_convolution), residual)
 
 
@@ -960,6 +987,11 @@ def _message_residual_forward(upstream):
     return forward
 
 
+# Routed tokens above which a kept call's grouped experts run the frozen tail: the steps whose checkpoint plan is
+# short of memory (at 4096 tokens and below every call keeps its activations anyway).
+_LARGE_MOE_TOKENS = 4096
+
+
 def _tail_covers(layer, tokens: torch.Tensor, output_dtype, recv_counts) -> bool:
     """The frozen MoE tail's case: one process's grouped experts (no dispatch counts), bf16, no expert LoRA or
     low-precision path, the fused [gate | up] layout with Mini's softcapped SwiGLU and a frozen down projection."""
@@ -989,17 +1021,22 @@ def _install_moe_tail(ep_cls) -> None:
 
     @functools.wraps(upstream)
     def _compute_experts_grouped(self, tokens, experts, weights, output_dtype, *, recv_counts):
-        # Only inside a checkpointed call, whose recompute then takes the first pass's output from the call's recompute
-        # scope; a call that keeps its activations runs the separate nodes.
-        scope = active_recompute_scope() if inkling2_attention_stash_enabled() else None
-        if scope is None or not scope.grad_enabled or not _tail_covers(self, tokens, output_dtype, recv_counts):
+        # Only in a call that keeps its activations, on a step large enough to be short of memory for them: the tail
+        # holds the [gate | up] projection alone (not the down projection's output too), so more calls fit. A
+        # checkpointed call runs the separate nodes (measured no faster with the tail there).
+        if (
+            active_recompute_scope() is not None
+            or not torch.is_grad_enabled()
+            or tokens.shape[0] <= _LARGE_MOE_TOKENS
+            or not _tail_covers(self, tokens, output_dtype, recv_counts)
+        ):
             return upstream(self, tokens, experts, weights, output_dtype, recv_counts=recv_counts)
         sorted_tokens, offs, sorted_token_idx, sorted_weights, _, inv_map = self._sort_tokens_for_grouped_mm(
             tokens, experts, weights, recv_counts=recv_counts
         )
         with torch.amp.autocast("cuda", dtype=output_dtype):
             gate_up = self._expert_base_proj(sorted_tokens, "gate_up_proj", offs, output_dtype)
-        stash = scope.slot(self, "moe_tail")
+        stash = None
         act = self.act_fn
         return _kernels().frozen_moe_tail(
             gate_up.contiguous(),
