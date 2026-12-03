@@ -27,6 +27,7 @@ from halo.models.attention.backend_setup import warm_fa4_kernels
 from halo.models.attention.inkling2_relative_flex import warm_inkling2_relative_flex_kernels
 from halo.models.attention.masked_matmul import warm_masked_matmul_kernels
 from halo.models.attention.sdpa_flex_sliding import warm_flex_sliding_kernels
+from halo.models.gemma4_head import warm_gemma4_head_kernels
 from halo.models.attention.tree import warm_tree_kernels
 from halo.models.attention.tree_plan import FullAttentionForm
 from halo.models.introspection.config_access import set_config_field_run_scoped
@@ -203,6 +204,7 @@ def warm_attention_kernels(model: PreTrainedModel, *, dtype: torch.dtype) -> Non
         partial(warm_inkling2_relative_flex_kernels, model, dtype=dtype),
         partial(warm_masked_matmul_kernels, model, dtype=dtype),
         partial(_warm_frozen_bank_kernels, model),
+        partial(warm_gemma4_head_kernels, model, dtype=dtype),
     )
 
 

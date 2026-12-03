@@ -12,7 +12,9 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import env_flag
 from halo.hardware import is_blackwell_gpu
+from halo.kernels.flash_window_attention import flash_window_attention, flash_window_available, flash_window_supported
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
+from halo.kernels.wide_head_attention import warm_wide_causal_kernels, wide_causal_attention, wide_causal_supported
 from halo.log import warn_once
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
 from halo.models.attention.layout import AttentionCall, attention_call, attention_calls, has_sliding_window_layers
@@ -398,6 +400,100 @@ def _flex_serves(
     return False
 
 
+def wide_causal_enabled() -> bool:
+    return env_flag("HALO_WIDE_CAUSAL_ATTENTION", True)
+
+
+def _wide_causal_serves(
+    module: torch.nn.Module,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    is_causal: bool | None,
+) -> bool:
+    """Whether a wide-head call past the matmul budget is plain causal self-attention (no mask, or a boolean mask that
+    is one causal document per row), which :func:`wide_causal_attention` serves in place of mem-efficient SDPA."""
+    causal = getattr(module, "is_causal", False) if is_causal is None else is_causal
+    if not (causal and wide_causal_enabled() and query.shape[-1] > FLASH_MAX_HEAD_DIM and query.shape[-2] > 1):
+        return False
+    if not wide_causal_supported(*to_autocast_dtype(query, key, value)):
+        return False
+    if attention_mask is None:
+        return True
+    if attention_mask.dtype != torch.bool or attention_mask.shape != (
+        query.shape[0],
+        1,
+        query.shape[-2],
+        key.shape[-2],
+    ):
+        return False
+    documents = causal_documents(attention_mask)
+    return documents is not None and documents[0].numel() == query.shape[0] + 1
+
+
+def flash_window_enabled() -> bool:
+    return env_flag("HALO_FLASH_WINDOW_ATTENTION", True)
+
+
+# On a sliding mask: the window it was found to be a plain causal window of on every row, or 0 for none.
+_PLAIN_WINDOW_ATTR = "_flex_sliding_plain_window"
+
+
+def _is_plain_window_mask(attention_mask: torch.Tensor, window: int) -> bool:
+    """Whether a boolean ``[B, 1, S, S]`` mask lets each query see exactly itself and the ``window - 1`` keys before it
+    on every row (no padding, no packed documents). One device comparison and host read per mask, which every sliding
+    layer of a forward shares."""
+    cached = getattr(attention_mask, _PLAIN_WINDOW_ATTR, None)
+    if cached is not None:
+        return cached == window
+    batch, _, q_len, kv_len = attention_mask.shape
+    plain = False
+    if q_len == kv_len:
+        positions = torch.arange(q_len, device=attention_mask.device)
+        offset = positions[:, None] - positions[None]
+        expected = (offset >= 0) & (offset < window)
+        plain = bool(torch.equal(attention_mask[:, 0].to(torch.bool), expected.expand(batch, q_len, kv_len)))
+    setattr(attention_mask, _PLAIN_WINDOW_ATTR, window if plain else 0)
+    return plain
+
+
+def _flash_window_serves(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    sliding_window: int | None,
+    is_causal: bool | None,
+    module: torch.nn.Module,
+) -> bool:
+    """Whether a causal sliding-window call is a plain window over unpadded, unpacked rows (no mask, or the mask of
+    exactly that window), which :func:`flash_window_attention` serves on FlashAttention-2."""
+    causal = getattr(module, "is_causal", False) if is_causal is None else is_causal
+    if not (
+        causal
+        and sliding_window is not None
+        and sliding_window > 0
+        and flash_window_enabled()
+        and flash_window_available()
+        and not torch.are_deterministic_algorithms_enabled()
+        and query.shape[-2] > 1
+    ):
+        return False
+    if not flash_window_supported(*to_autocast_dtype(query, key, value)):
+        return False
+    if attention_mask is None:
+        return True
+    if attention_mask.dtype != torch.bool or attention_mask.shape != (
+        query.shape[0],
+        1,
+        query.shape[-2],
+        key.shape[-2],
+    ):
+        return False
+    return _is_plain_window_mask(attention_mask, sliding_window)
+
+
 def _varlen_serves(query: torch.Tensor, key: torch.Tensor, attention_mask: torch.Tensor | None) -> bool:
     return (
         attention_mask is not None
@@ -444,6 +540,14 @@ def flex_sliding_attention(
     ):
         causal = module.is_causal if is_causal is None else is_causal
         return _matmul_global_attention(query, key, value, attention_mask, scale, causal), None
+    if mem_efficient_only and _wide_causal_serves(module, query, key, value, attention_mask, is_causal):
+        query, key, value = to_autocast_dtype(query, key, value)
+        with torch.autocast(query.device.type, enabled=False):
+            return wide_causal_attention(query, key, value, scale), None
+    if eligible and _flash_window_serves(query, key, value, attention_mask, sliding_window, is_causal, module):
+        query, key, value = to_autocast_dtype(query, key, value)
+        with torch.autocast(query.device.type, enabled=False):
+            return flash_window_attention(query, key, value, sliding_window, scale), None
     if eligible and _flex_serves(module, query, key, value, attention_mask, sliding_window, scaling):
         block_masks = row_block_masks(attention_mask)
         if block_masks is not None:
@@ -509,11 +613,13 @@ def warm_flex_sliding_kernels(
     global _warmed_deterministic
     if effective_attn_implementation(model.config) != SDPA_FLEX_SLIDING:
         return
+    if device is None:
+        device = torch.device(f"cuda:{torch.cuda.current_device()}")
+    if wide_causal_enabled() and any(call.head_dim > FLASH_MAX_HEAD_DIM for call in attention_calls(model)):
+        warm_wide_causal_kernels(device, dtype)
     calls = flex_attention_calls(model)
     if not calls:  # no graph for a later mode to miss
         return
-    if device is None:
-        device = torch.device(f"cuda:{torch.cuda.current_device()}")
     for call in sorted(calls, key=str):
         span = max(call.window or 0, _TILE)
         seq = 2 * span + 3  # past the window and a tile, off the tile edge (the padded path)

@@ -90,6 +90,10 @@ def _record_loss_metrics(
         targets = labels[:, 1:] if cp_shard is None else cp_local_targets(labels, *cp_shard)
         tokens = (targets != LABEL_IGNORE_INDEX).sum()
         metrics.fraction("mean_token_accuracy", outputs.token_accuracy * tokens, tokens)
+        # A fused head that scored the entropy beside the loss (halo.models.gemma4_head) hands its mean.
+        token_entropy = getattr(outputs, "token_entropy", None)
+        if token_entropy is not None:
+            metrics.fraction("entropy", token_entropy * tokens, tokens)
     # The whole batch on every rank, padding-free rows by their length: the flush divides the world sum by the ranks
     # sharing a batch. Only train advances the run's counter; eval contributes a structural zero.
     attention_mask = inputs.get("attention_mask")

@@ -45,6 +45,7 @@ from halo.models.families.muse_spark import apply_muse_spark_patches
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.families.qwen4_exp.forwards import apply_qwen4_exp_patches, verify_qwen4_exp_patched
 from halo.models.families.zaya import apply_zaya_patches
+from halo.models.gemma4_head import install_gemma4_fused_head
 from halo.models.hyper_connections import apply_hyper_connection_patches
 from halo.models.introspection.config_access import drop_toolkit_stamps, model_type_matches, narrow_to_text_config
 from halo.models.introspection.model_classes import auto_map_references, mapped_model_class
@@ -217,6 +218,9 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     apply_hyper_connection_patches(model_config)
     # Else transformers' 0-dim max_seqlen tensor runs FA4's head_dim-256 varlen kernels on a variant the warm-up does
     # not compile, and a softcapped batch that unpads reaches its varlen kernels.
+    # Else a training forward projects every position to the 262k vocabulary, softcaps it eagerly and copies it to fp32.
+    if model_type_matches(model_config, "gemma4"):
+        install_gemma4_fused_head()
     if attn_implementation == "flash_attention_4":
         patch_transformers_flash_varlen_int_seqlen()
         if fa4_varlen_refusal(model_config):
