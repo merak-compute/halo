@@ -4,6 +4,7 @@ signature fails loud. The composite's head accessors, which change no forward, a
 
 import functools
 import logging
+import threading
 from types import ModuleType
 from typing import NamedTuple
 
@@ -15,9 +16,9 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
-from halo.env import mamba_fused_norm_enabled, mamba_triton_scan_enabled
-from halo.kernels import gated_rms_norm, mamba2_ssd
-from halo.kernels.nemotron_h_warm_up import join_nemotron_h_kernel_warm_up
+from halo.env import nemotron_fused_scan_enabled
+from halo.kernels.gated_group_norm import gated_group_norm, gated_group_norm_supported
+from halo.kernels.mamba_chunk_scan import fused_chunk_scan, fused_chunk_scan_supported
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.row_documents import row_documents
@@ -127,6 +128,75 @@ def _grouped_chunk_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, init
     return (output[:, :length] if pad_size > 0 else output), final_state
 
 
+# The load-time compile of the fused kernels, on a side thread, joined before the first launch.
+_kernel_warm_up: list[threading.Thread] = []
+
+
+def _warm_fused_kernels(device_index: int, heads: int, head_dim: int, groups: int, state: int, chunk: int) -> None:
+    """Run the fused scan and gated norm once, forward and backward, on two chunks of zeros laid out as the mixer lays
+    its operands out (the conv's output transposed and split, the gate a slice of the projection): a kernel compiles on
+    its first launch, a few tenths of a second each, which the first training step would otherwise spend. A failure
+    here leaves that compile to the first step."""
+    try:
+        device = torch.device("cuda", device_index)
+        tokens, width, bc = 2 * chunk, heads * head_dim, groups * state
+        with torch.cuda.device(device_index), torch.enable_grad(), torch.autocast("cuda", enabled=False):
+            conv = torch.zeros((1, width + 2 * bc, tokens), dtype=torch.bfloat16, device=device, requires_grad=True)
+            x, B, C = torch.split(conv.transpose(1, 2), [width, bc, bc], dim=-1)
+            dt = torch.zeros((1, tokens, heads), dtype=torch.float32, device=device, requires_grad=True)
+            proj = torch.zeros((1, tokens, 2 * width + 2 * bc + heads), dtype=torch.bfloat16, device=device)
+            proj.requires_grad_()
+            per_head = torch.ones(heads, dtype=torch.float32, device=device)
+            operands = (x.view(1, tokens, heads, head_dim), dt, -per_head)
+            operands += (B.view(1, tokens, groups, state), C.view(1, tokens, groups, state), per_head, chunk)
+            if not fused_chunk_scan_supported(operands[0], operands[3], chunk):
+                return
+            scanned = fused_chunk_scan(*operands).reshape(1, tokens, width)
+            gate = proj.split([width, proj.shape[-1] - width], dim=-1)[0]
+            weight = torch.ones(width, dtype=torch.bfloat16, device=device)
+            if gated_group_norm_supported(scanned, gate, width // groups):
+                scanned = gated_group_norm(scanned, gate, weight, 1e-5, width // groups)
+            torch.autograd.grad(scanned.sum(), (conv, dt, proj), allow_unused=True)
+    except Exception as error:  # noqa: BLE001 — the first step compiles what this did not
+        logger.info(f"Nemotron-H kernel warm-up raised {type(error).__name__}: {str(error)[:200]}")
+
+
+def start_nemotron_h_kernel_warm_up(model_config) -> None:
+    """Start compiling the fused Mamba kernels for ``model_config``'s widths on a daemon thread, once per process, so
+    the compile runs beside the weight load."""
+    if _kernel_warm_up or not nemotron_fused_scan_enabled() or not torch.cuda.is_available():
+        return
+    text_config = model_config.get_text_config() if hasattr(model_config, "get_text_config") else model_config
+    try:
+        dims = tuple(
+            int(getattr(text_config, name))
+            for name in ("mamba_num_heads", "mamba_head_dim", "n_groups", "ssm_state_size", "chunk_size")
+        )
+    except (AttributeError, TypeError, ValueError):
+        return
+    args = (torch.cuda.current_device(), *dims)
+    thread = threading.Thread(target=_warm_fused_kernels, args=args, daemon=True, name="nemotron-h-kernel-warm-up")
+    _kernel_warm_up.append(thread)
+    thread.start()
+
+
+def _join_kernel_warm_up() -> None:
+    """Wait for a started warm-up, so the first launch compiles nothing the side thread is half way through."""
+    if _kernel_warm_up and _kernel_warm_up[0].is_alive() and _kernel_warm_up[0] is not threading.current_thread():
+        _kernel_warm_up[0].join()
+
+
+def _fused_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus, dt_limit) -> torch.Tensor:
+    """:func:`_grouped_chunk_scan`'s output for whole chunks from a zero state, through the fused scan. The time steps
+    are computed here as the eager body computes them, in their own dtype, so the two read the same ``dt``."""
+    _join_kernel_warm_up()
+    dt = dt + dt_bias.to(dt.dtype)
+    if dt_softplus:
+        dt = F.softplus(dt)
+    dt = torch.clamp(dt, min=dt_limit[0], max=dt_limit[1]).float()
+    return fused_chunk_scan(hidden_states, dt, A, B, C, D, chunk_size)
+
+
 def _split_documents(tensor: torch.Tensor, lengths_per_row: tuple[tuple[int, ...], ...]) -> list[torch.Tensor]:
     """One split per row, as one slice per document would zero-fill the whole row per document in the backward."""
     return [
@@ -185,16 +255,6 @@ def _document_chunk_scan(
         "dt_limit": dt_limit,
     }
     with torch.autocast(hidden_states.device.type, enabled=False):
-        if (
-            initial_states is None
-            and not return_final_states
-            and mamba_triton_scan_enabled()
-            and mamba2_ssd.supports(hidden_states, B)
-        ):
-            join_nemotron_h_kernel_warm_up()
-            return mamba2_ssd.mamba2_chunk_scan_documents(
-                hidden_states, dt, A, B, C, D, dt_bias, dt_softplus, dt_limit, seq_idx
-            )
         layout = None if seq_idx is None else _row_layout(seq_idx)
         if layout is not None and sum(map(len, layout.lengths_per_row)) > hidden_states.shape[0]:
             if initial_states is not None or return_final_states:
@@ -203,6 +263,13 @@ def _document_chunk_scan(
                     "training rows, which take none."
                 )
             return _scan_documents(layout, hidden_states, dt, A, B, C, initial_states=None, **scan_arguments)
+        if (
+            initial_states is None
+            and not return_final_states
+            and nemotron_fused_scan_enabled()
+            and fused_chunk_scan_supported(hidden_states, B, chunk_size)
+        ):
+            return _fused_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus, dt_limit)
         output, final_state = _grouped_chunk_scan(
             hidden_states, dt, A, B, C, initial_states=initial_states, **scan_arguments
         )
@@ -239,23 +306,16 @@ def _patch_mamba_mixer() -> None:
 
 
 def _patch_gated_norm() -> None:
-    """One Triton kernel each way for the mixer's gated group norm. Its output is written in the weight's dtype, the
-    dtype the mixer casts it to before ``out_proj``, rounded as that cast rounds the fp32 product."""
+    """The mixer's gated group norm through one kernel a pass where it applies (an fp32 scan output with its gate);
+    any other call takes upstream's body."""
     norm_cls = nemotron_modeling.NemotronHRMSNormGated
     original_forward = norm_cls.forward
 
     @functools.wraps(original_forward)
     def forward(self, hidden_states, gate=None):
-        if (
-            mamba_fused_norm_enabled()
-            and hidden_states.dtype == torch.float32
-            and self.weight.dtype in (torch.bfloat16, torch.float16)
-            and gated_rms_norm.supports(hidden_states, gate, self.group_size)
-        ):
-            join_nemotron_h_kernel_warm_up()
-            return gated_rms_norm.gated_rms_norm(
-                hidden_states, gate, self.weight, self.group_size, self.variance_epsilon, self.weight.dtype
-            )
+        if nemotron_fused_scan_enabled() and gated_group_norm_supported(hidden_states, gate, self.group_size):
+            _join_kernel_warm_up()
+            return gated_group_norm(hidden_states, gate, self.weight, self.variance_epsilon, self.group_size)
         return original_forward(self, hidden_states, gate)
 
     norm_cls.forward = forward
