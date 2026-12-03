@@ -54,7 +54,7 @@ def is_relu_squared_activation(act_fn: object) -> bool:
 
 
 class ReluSquared(torch.autograd.Function):
-    """``relu(x)²`` of a contiguous CUDA tensor in its own dtype."""
+    """``relu(x)²`` of a CUDA tensor in its own dtype."""
 
     @staticmethod
     def forward(ctx, x):

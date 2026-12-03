@@ -130,11 +130,20 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
     return True if requested else None
 
 
-# The loss arguments the wide-chunk head reproduces; any other leaves the call to Liger.
-_WIDE_HEAD_KWARGS = frozenset({"num_items_in_batch", "return_token_accuracy", "use_token_scaling"})
-# Which head a process's first training forward took, logged once.
+# The loss arguments the wide-chunk head reproduces, beside the varlen markers a packed row's forward hands attention
+# and Liger's loss ignores; any other leaves the call to Liger.
+_WIDE_HEAD_KWARGS = frozenset(
+    {
+        "num_items_in_batch",
+        "return_token_accuracy",
+        "use_token_scaling",
+        "cu_seq_lens_q",
+        "cu_seq_lens_k",
+        "max_length_q",
+        "max_length_k",
+    }
+)
 _wide_head_logged: list[bool] = []
-logger = logging.getLogger(__name__)
 
 
 def _wide_head_loss(
@@ -144,17 +153,21 @@ def _wide_head_loss(
     (``halo/kernels/wide_head_loss.py``), or None where Liger's loop must take the call: a mean reduction (no
     ``num_items_in_batch``), token scaling, an argument outside the three it reproduces, or rows off the GPU."""
     num_items = kwargs.get("num_items_in_batch")
+    if not wide_head_loss_enabled():
+        return None
     taken = not (
-        not wide_head_loss_enabled()
-        or num_items is None
+        num_items is None
         or kwargs.get("use_token_scaling")
         or not hidden_states.is_cuda
         or not _WIDE_HEAD_KWARGS.issuperset(kwargs)
         or (labels is None and shift_labels is None)
     )
-    if not _wide_head_logged and wide_head_loss_enabled():
+    if not _wide_head_logged:
         _wide_head_logged.append(True)
-        logger.info(f"Fused head loss: {'wide chunks' if taken else 'Liger chunks'} (loss arguments {sorted(kwargs)})")
+        logging.getLogger(__name__).info(
+            f"Fused head loss: {'wide chunks' if taken else 'Liger chunks'} (loss arguments {sorted(kwargs)}, "
+            f"num_items {type(num_items).__name__})"
+        )
     if not taken:
         return None
     if shift_labels is None:

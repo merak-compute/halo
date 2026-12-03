@@ -196,6 +196,7 @@ def enable_scoped_gradient_checkpointing(model: nn.Module, *, gradient_checkpoin
             f"run would issue a second DeepEP dispatch inside backward and corrupt every gradient."
         )
     _rescope_on_reenable(model)
+    _install_keep_plan(model)
     logger.info(
         f"Gradient checkpointing enabled on {scoped} modules (kwargs={kwargs}, every_n_layers={every_n_layers})"
     )
@@ -256,8 +257,95 @@ _stock_layer_call = GradientCheckpointingLayer.__call__
 @functools.wraps(_stock_layer_call)
 def _call_with_gradient_carrying_input(self, *args, **kwargs):
     if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
+        if keeps_activations(self, args, kwargs):
+            # transformers checkpoints inside the wrapper around ``forward``, which reads this flag per call.
+            self.gradient_checkpointing = False
+            try:
+                return _stock_layer_call(self, *args, **kwargs)
+            finally:
+                self.gradient_checkpointing = True
         args, kwargs = _with_gradient_carrying_input(self, args, kwargs)
     return _stock_layer_call(self, *args, **kwargs)
+
+
+class KeepPlan:
+    """Which checkpointed layers of a Nemotron-H stack keep their activations at a step's token count, instead of
+    recomputing their forward in the backward. Decided from the token count alone, so every rank decides alike and
+    the collectives a recompute or a backward issues stay paired; the MoE layers first, as their recompute replays
+    the routed GEMMs and the shared expert for the least memory kept.
+
+    The memory model is the 8x H100 EP8 full fine-tune of Lightning, measured with the whole stack checkpointed: about
+    36 GiB allocated up to 4,096 tokens a rank, then about 1.1 MiB more a token (46.8 GiB at 16,384, 55.9 at 3 x
+    8,192). A kept layer holds about 59 KB a token (MoE) or 92 KB (Mamba, attention), measured at 4,096 tokens a
+    rank, taken here with a margin."""
+
+    BASE_GIB = 36.0
+    BASE_FLAT_TOKENS = 4096
+    BASE_BYTES_PER_TOKEN = 1.25 * 2**20
+    KEEP_BYTES_PER_TOKEN = {"moe": 66e3}
+    OTHER_BYTES_PER_TOKEN = 102e3
+    # Past this a step checkpoints every layer: at 16,384 tokens six MoE layers kept saved 2.2% of the step (1.59 to
+    # 1.555 s) and raised the memory in use from 62.6 to 75.7 GB of the 80, too near the edge for what it saves.
+    MAX_TOKENS = 8192
+
+    def __init__(self, counts: dict[object, int], budget_gib: float):
+        self.counts = counts
+        self.budget_gib = budget_gib
+        self._cache: dict[int, dict[object, int]] = {}
+
+    def kept(self, tokens: int) -> dict[object, int]:
+        plan = self._cache.get(tokens)
+        if plan is None:
+            plan = self._cache[tokens] = self._plan(tokens)
+        return plan
+
+    def _plan(self, tokens: int) -> dict[object, int]:
+        base = self.BASE_GIB + max(0, tokens - self.BASE_FLAT_TOKENS) * self.BASE_BYTES_PER_TOKEN / 2**30
+        budget = self.budget_gib - base if tokens <= self.MAX_TOKENS else 0.0
+        plan: dict[object, int] = {}
+        kinds = sorted(self.counts, key=lambda kind: kind != "moe")
+        for kind in kinds:
+            cost = tokens * self.KEEP_BYTES_PER_TOKEN.get(kind, self.OTHER_BYTES_PER_TOKEN) / 2**30
+            keep = 0 if budget <= 0 else min(self.counts[kind], int(budget // cost))
+            plan[kind] = keep
+            budget -= keep * cost
+        return plan
+
+
+def keeps_activations(layer: nn.Module, args: tuple, kwargs: dict) -> bool:
+    """Whether this training call runs ``layer`` without its checkpoint, keeping its activations for the backward."""
+    plan: KeepPlan | None = getattr(layer, "_halo_keep_plan", None)
+    if plan is None:
+        return False
+    hidden = args[0] if args and isinstance(args[0], torch.Tensor) else kwargs.get("hidden_states")
+    if not isinstance(hidden, torch.Tensor) or hidden.dim() < 2:
+        return False
+    tokens = hidden.numel() // hidden.shape[-1]
+    kind = getattr(layer, "block_type", None)
+    return layer._halo_kind_index < plan.kept(tokens).get(kind, 0)
+
+
+def _install_keep_plan(model: nn.Module) -> None:
+    """Index each checkpointing layer among the layers of its block type, in forward order, and hand them one
+    :class:`KeepPlan`, for a Nemotron-H stack on a CUDA device with a budget (``HALO_GC_KEEP_BUDGET_GIB``)."""
+    from halo.env import gc_keep_budget_gib  # noqa: PLC0415
+
+    layers = [module for module in model.modules() if isinstance(module, GradientCheckpointingLayer)]
+    if not layers or not all(hasattr(layer, "block_type") for layer in layers):
+        return
+    if getattr(getattr(model, "config", None), "model_type", None) != "nemotron_h" or not torch.cuda.is_available():
+        return
+    budget = gc_keep_budget_gib(torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory / 2**30)
+    if budget <= 0:
+        return
+    counts: dict[object, int] = {}
+    for layer in layers:
+        layer._halo_kind_index = counts.get(layer.block_type, 0)
+        counts[layer.block_type] = layer._halo_kind_index + 1
+    plan = KeepPlan(counts, budget)
+    for layer in layers:
+        layer._halo_keep_plan = plan
+    logger.info(f"Checkpointed layers keep their activations within {budget:.1f} GiB a rank: {counts}")
 
 
 # At import, as every trainer imports this module and every transformers layer that checkpoints itself runs this call.

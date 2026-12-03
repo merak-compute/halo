@@ -123,41 +123,10 @@ def weight_sync_gather_ahead() -> int:
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
 
 
-def nemotron_fused_scan_enabled() -> bool:
-    """Whether Nemotron-H's Mamba layers run the fused chunk scan (``halo/kernels/mamba_chunk_scan.py``) where it
-    applies; off, every scan takes the eager body."""
-    return env_flag("HALO_NEMOTRON_FUSED_SCAN", True)
-
-
-def ep_shared_overlap_override() -> bool | None:
-    """``HALO_EP_SHARED_OVERLAP`` where it is set (the shared-expert FFN beside the dispatch, or not), else None: the
-    EP layer's family decides."""
-    return env_flag("HALO_EP_SHARED_OVERLAP") if _is_set(os.environ.get("HALO_EP_SHARED_OVERLAP")) else None
-
-
-def wide_head_loss_enabled() -> bool:
-    """Whether a training forward's fused head loss runs in a few wide chunks
-    (``halo/kernels/wide_head_loss.py``); off, Liger's fused linear cross-entropy takes it."""
-    return env_flag("HALO_WIDE_HEAD_LOSS", False)
-
-
-def fused_relu_squared_enabled() -> bool:
-    """Whether Nemotron-H's expert and shared-expert ``relu²`` runs as one kernel a pass
-    (``halo/kernels/relu_squared.py``); off, the eager ReLU and square."""
-    return env_flag("HALO_FUSED_RELU2", True)
-
-
-def checkpointing_relaxation_enabled() -> bool:
-    """Whether a checkpointed SFT run stops checkpointing the layers whose activations its measured memory budget
-    holds (``halo/callbacks/checkpointing_relaxation.py``); off, every layer the config checkpoints stays so."""
-    return env_flag("HALO_GC_RELAX", True)
-
-
-def checkpointing_relaxation_budget() -> float:
-    """Device share the relaxation's predicted reserved memory may fill, as a fraction in (0, 1)."""
-    default = 0.85
-    value = env_positive_float("HALO_GC_RELAX_BUDGET", default)
-    return value if value < 1.0 else default
+def mamba_triton_scan_enabled() -> bool:
+    """Whether Nemotron-H's Mamba-2 scan runs as the Triton kernels of ``halo/kernels/mamba2_ssd.py`` (each packed
+    document from a zero state, read off ``seq_idx``) instead of the PyTorch scan per document."""
+    return env_flag("HALO_MAMBA_TRITON_SCAN", True)
 
 
 def adamw_bf16_hopper_multi_launch() -> bool:
@@ -166,10 +135,66 @@ def adamw_bf16_hopper_multi_launch() -> bool:
     return env_flag("HALO_ADAMW_BF16_HOPPER_MULTI_LAUNCH", True)
 
 
+def ep_shared_overlap_override() -> bool | None:
+    """``HALO_EP_SHARED_OVERLAP`` where it is set (the shared-expert FFN beside the dispatch, or not), else None: the
+    EP layer's family decides."""
+    return env_flag("HALO_EP_SHARED_OVERLAP") if _is_set(os.environ.get("HALO_EP_SHARED_OVERLAP")) else None
+
+
 def ep_router_sweep_enabled() -> bool:
     """Whether a single EP group averages its router and replicated gradients once after the backward, bucketed,
     instead of in one in-backward collective per tensor."""
     return env_flag("HALO_EP_ROUTER_SWEEP", True)
+
+
+def wide_head_loss_enabled() -> bool:
+    """Whether a training forward's fused head loss runs in a few wide chunks (``halo/kernels/wide_head_loss.py``);
+    off, Liger's fused linear cross-entropy takes it. On 8x H100 (Nemotron 3.5 Lightning, ep8): 0.28 -> 0.25 s a step
+    at 1,024 tokens, 0.41 -> 0.37 at 4,096, 2.12 -> 2.10 at 3 x 8,192, the same step-1 loss."""
+    return env_flag("HALO_WIDE_HEAD_LOSS", True)
+
+
+def fused_relu_squared_enabled() -> bool:
+    """Whether Nemotron-H's expert and shared-expert ``relu²`` runs as one kernel a pass
+    (``halo/kernels/relu_squared.py``); off, the eager ReLU and square."""
+    return env_flag("HALO_FUSED_RELU2", True)
+
+
+def gc_keep_budget_gib(device_gib: float) -> float:
+    """The allocated GiB a rank's step may reach when checkpointed Nemotron-H layers keep their activations instead
+    of recomputing them (``halo/models/gradient_checkpointing.py``, ``KeepPlan``): 73% of the device by default, about
+    58 GiB on an 80 GB H100. ``0`` checkpoints every layer, as the run's config asks."""
+    value = env_float("HALO_GC_KEEP_BUDGET_GIB", None)
+    if value is None:
+        return 0.73 * device_gib
+    return max(0.0, value)
+
+
+def mamba_kernel_warm_up_enabled() -> bool:
+    """Whether Nemotron-H's Triton kernels compile on side threads while the weights load
+    (``halo/kernels/nemotron_h_warm_up.py``) instead of inside the first training step."""
+    return env_flag("HALO_MAMBA_KERNEL_WARM_UP", True)
+
+
+def mamba_kernel_warm_up_separate_process() -> bool:
+    """Whether that warm-up runs in a Python process of its own, filling the Triton disk cache the trainer reads;
+    off (the default), a thread of the trainer's. Measured on 8x H100 at 2,048 tokens with a cold cache: step 1 at
+    48.9 s with the thread, 54.0 s with the process (the trainer still waited ~4 s for it), 44.7 s with no warm-up
+    needed (the kernels off)."""
+    return env_flag("HALO_MAMBA_KERNEL_WARM_UP_PROCESS", False)
+
+
+def mamba_fused_norm_enabled() -> bool:
+    """Whether Nemotron-H's gated group norm runs as one Triton kernel each way (``halo/kernels/gated_rms_norm.py``)."""
+    return env_flag("HALO_MAMBA_FUSED_NORM", True)
+
+
+def mamba_ssd_precision() -> str:
+    """The products' precision in those kernels: ``split`` (the default: a bf16-born operand whole and the other as
+    two tf32 parts, fp32 to within the PyTorch scan's own rounding), ``tf32x3`` (three tf32 products each, the same
+    accuracy), ``ieee`` (fp32 on the FMA units, 25x slower) or ``tf32`` (about 1e-4 off)."""
+    value = (os.environ.get("HALO_MAMBA_SSD_PRECISION") or "split").strip().lower()
+    return value if value in ("split", "ieee", "tf32x3", "tf32") else "split"
 
 
 def watchdog_bounded_seconds() -> float:

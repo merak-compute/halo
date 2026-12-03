@@ -25,8 +25,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     # The router's module never runs here, and the modeling has no aux loss to lose: the bias is the one balancing.
     SEVERS_AUX_LOSS = True
 
-    # Lightning at ep8 on H100, 16,384 tokens a rank: 1,536 -> 1,523 ms a step with the shared expert beside the
-    # dispatch; within a few ms at 4,096.
+    # The shared expert reads only the layer input, so it runs beside the latency-bound dispatch on a side stream.
     _SHARED_OVERLAP_DEFAULT = True
 
     @classmethod

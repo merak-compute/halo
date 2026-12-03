@@ -64,14 +64,14 @@ class EPMoELayerBase(
     # rename would drop it from every output. False where the block may lack one, as a configuration and no rename.
     _SHARED_EXPERT_REQUIRED: bool = True
 
-    # Whether the shared expert runs beside the dispatch where ``HALO_EP_SHARED_OVERLAP`` is unset; a family measured
-    # faster with it declares True.
-    _SHARED_OVERLAP_DEFAULT: ClassVar[bool] = False
-
     # Attribute the router hangs off, on the wrapped HF block and on this EP layer, declared once per family so the
     # probe, the fp32 upcast and the grad-sync hook cannot point at different modules. ``None``: the router is external
     # (Gemma4's sibling module), so nothing is adopted, no routing knob read, and only expert grad-sync hooks register.
     _ROUTER_ATTR: str | None = "gate"
+
+    # Whether the shared expert runs beside the dispatch where ``HALO_EP_SHARED_OVERLAP`` is unset; a family measured
+    # faster with it declares True.
+    _SHARED_OVERLAP_DEFAULT: ClassVar[bool] = False
 
     def __init__(self, original_layer: nn.Module, ep_config: EPConfig, weights_already_sharded: bool = False):
         """Wrap ``original_layer``'s MoE compute. Every family runs this order and overrides a step's hook, never the

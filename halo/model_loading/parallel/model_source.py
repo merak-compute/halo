@@ -257,6 +257,12 @@ def probe_checkpoint(
             model_name_or_path, revision, trust_remote_code, local_files_only=local_files_only
         ),
     )
+    if config is not None and str(getattr(config, "model_type", "")).startswith("nemotron_h"):
+        # The first read of the config a run makes, before the dataset and the weights load: the Mamba kernels compile
+        # on a side thread through both.
+        from halo.kernels.nemotron_h_warm_up import start_nemotron_h_kernel_warm_up  # noqa: PLC0415
+
+        start_nemotron_h_kernel_warm_up(config)
     verdict = is_vlm_model(model_name_or_path, config) if config is not None else is_vlm_name(model_name_or_path)
     vlm = rank_consensus(verdict)
     if vlm.any_ok and not vlm.all_ok:
