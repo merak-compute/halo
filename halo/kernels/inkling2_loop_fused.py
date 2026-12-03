@@ -1434,16 +1434,37 @@ class LazyResidual:
         return _token_rows(value.select(-2, row), tokens)
 
 
+@triton.jit
+def _msg_normcat_bwd_acc_kernel(h_ptr, sh, m_ptr, sm, d_ptr, dh_ptr, dm_ptr, H, eps, BLOCK_H: tl.constexpr):
+    """:func:`_msg_normcat_bwd_kernel` adding its gradients to the ones already at ``dh`` and ``dm`` (the combine's):
+    the sum autograd makes of the two, without its two passes over each."""
+    t = tl.program_id(0).to(tl.int64)
+    hh = tl.arange(0, BLOCK_H)
+    hm = hh < H
+    h = tl.load(h_ptr + t * sh + hh, mask=hm, other=0.0).to(tl.float32)
+    m = tl.load(m_ptr + t * sm + hh, mask=hm, other=0.0).to(tl.float32)
+    row = d_ptr + t * (2 * H)
+    dh = tl.load(row + hh, mask=hm, other=0.0).to(tl.float32)
+    dm = tl.load(row + H + hh, mask=hm, other=0.0).to(tl.float32)
+    rh = tl.rsqrt(tl.sum(h * h, axis=0) / H + eps)
+    rm = tl.rsqrt(tl.sum(m * m, axis=0) / H + eps)
+    gh = rh * dh - h * (rh * rh * rh * tl.sum(dh * h, axis=0) / H)
+    gm = rm * dm - m * (rm * rm * rm * tl.sum(dm * m, axis=0) / H)
+    tl.store(dh_ptr + t * H + hh, tl.load(dh_ptr + t * H + hh, mask=hm, other=0.0) + gh, mask=hm)
+    tl.store(dm_ptr + t * H + hh, tl.load(dm_ptr + t * H + hh, mask=hm, other=0.0) + gm, mask=hm)
+
+
 class _LeanMessageGate(torch.autograd.Function):
     """``rms_norm_cast(message_combine(stacked(down(message_norm_cat(h, m))), h, m))`` through the same kernels and
-    GEMMs in the same order, holding ``h``, ``m`` and the rank-``r`` gate activations for the backward, which rebuilds
-    the ``[tokens, 2H]`` gate projections and the fp32 combined state from them (one GEMM and one kernel) instead of
+    GEMMs in the same order, as one node whose backward sums each input's two gradients (the combine's and the norm's)
+    in the norm kernel. ``lean``: it holds ``h``, ``m`` and the rank-``r`` gate activations alone and rebuilds the
+    ``[tokens, 2H]`` gate projections and the fp32 combined state in the backward (one GEMM and one kernel) instead of
     holding both from the forward: 18.4 kB a token and gate less in a decoder call that keeps its activations.
     ``h_lazy`` / ``m_lazy`` (``(LazyResidual, row)`` or None): ``h`` / ``m`` is that residual's row and is rebuilt in
     the backward too instead of held."""
 
     @staticmethod
-    def forward(ctx, h, m, down, stacked, norm_weight, gate_eps, norm_eps, out_dtype, h_lazy, m_lazy):
+    def forward(ctx, h, m, down, stacked, norm_weight, gate_eps, norm_eps, out_dtype, lean, h_lazy, m_lazy):
         H = h.shape[-1]
         tokens = h.numel() // H
         h2, sh = _token_rows(h, tokens)
@@ -1451,16 +1472,23 @@ class _LeanMessageGate(torch.autograd.Function):
         block = triton.next_power_of_2(H)
         out = torch.empty((*h.shape[:-1], H), device=h.device, dtype=out_dtype)
         low = torch.empty((tokens, down.shape[0]), device=h.device, dtype=stacked.dtype)
+        fg = combined = None
         if tokens:
             gate_in = torch.empty((tokens, 2 * H), device=h.device, dtype=down.dtype)
             _msg_normcat_fwd_kernel[(tokens,)](h2, sh, m2, sm, gate_in, H, gate_eps, BLOCK_H=block, num_warps=8)
             low = torch.mm(gate_in, down.t()).to(stacked.dtype)
             del gate_in
             fg, combined = _message_combined(low, stacked, h2, sh, m2, sm, H, tokens)
-            del fg
             _rms_cast_fwd_kernel[(tokens,)](combined, H, norm_weight, out, H, norm_eps, BLOCK_H=block, num_warps=4)
         ctx.save_for_backward(
-            h2 if h_lazy is None else None, m2 if m_lazy is None else None, low, down, stacked, norm_weight
+            h2 if h_lazy is None else None,
+            m2 if m_lazy is None else None,
+            low,
+            down,
+            stacked,
+            norm_weight,
+            None if lean else fg,
+            None if lean else combined,
         )
         ctx.lazy = (h_lazy, m_lazy)
         ctx.meta = (sh, sm, H, tokens, gate_eps, norm_eps, h.shape, h.dtype, m.dtype)
@@ -1468,7 +1496,7 @@ class _LeanMessageGate(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, d_out):
-        h2, m2, low, down, stacked, norm_weight = ctx.saved_tensors
+        h2, m2, low, down, stacked, norm_weight, fg, combined = ctx.saved_tensors
         sh, sm, H, tokens, gate_eps, norm_eps, shape, h_dtype, m_dtype = ctx.meta
         h_lazy, m_lazy = ctx.lazy
         if h_lazy is not None:
@@ -1481,7 +1509,8 @@ class _LeanMessageGate(torch.autograd.Function):
         if tokens:
             block = triton.next_power_of_2(H)
             d_out = d_out.contiguous()
-            fg, combined = _message_combined(low, stacked, h2, sh, m2, sm, H, tokens)
+            if fg is None:
+                fg, combined = _message_combined(low, stacked, h2, sh, m2, sm, H, tokens)
             d_combined = torch.empty((tokens, H), device=device, dtype=torch.float32)
             _rms_cast_bwd_kernel[(tokens,)](
                 combined, H, norm_weight, d_out, d_combined, H, norm_eps, BLOCK_H=block, num_warps=4
@@ -1496,15 +1525,12 @@ class _LeanMessageGate(torch.autograd.Function):
             d_low = torch.mm(dfg, stacked).to(down.dtype)
             del dfg
             d_gate_in = torch.mm(d_low, down)
-            dh_norm = torch.empty((tokens, H), device=device, dtype=torch.float32)
-            dm_norm = torch.empty((tokens, H), device=device, dtype=torch.float32)
-            _msg_normcat_bwd_kernel[(tokens,)](
-                h2, sh, m2, sm, d_gate_in, dh_norm, dm_norm, H, gate_eps, BLOCK_H=block, num_warps=8
+            # The norm's gradients added to the combine's, as autograd adds the two consumers' gradients of h (and
+            # of m) in that order, here in the norm's own kernel.
+            _msg_normcat_bwd_acc_kernel[(tokens,)](
+                h2, sh, m2, sm, d_gate_in, dh, dm, H, gate_eps, BLOCK_H=block, num_warps=8
             )
-            # As autograd adds the two consumers' gradients of h (and of m): the combine's, then the norm's.
-            dh.view(tokens, H).add_(dh_norm)
-            dm.view(tokens, H).add_(dm_norm)
-        return dh.to(h_dtype), dm.to(m_dtype), None, None, None, None, None, None, None, None
+        return dh.to(h_dtype), dm.to(m_dtype), None, None, None, None, None, None, None, None, None
 
 
 def lean_message_gate(
@@ -1516,6 +1542,7 @@ def lean_message_gate(
     gate_eps: float,
     norm_eps: float,
     out_dtype: torch.dtype,
+    lean: bool = True,
     h_lazy: tuple | None = None,
     m_lazy: tuple | None = None,
 ) -> torch.Tensor:
@@ -1523,7 +1550,7 @@ def lean_message_gate(
     ``g = down([rms(h) | rms(m)])`` and ``stacked = [F; M]``: the gate, the weighted RMS norm and the cast as one node
     (:class:`_LeanMessageGate`). ``down``, ``stacked`` and ``norm_weight`` frozen."""
     return _LeanMessageGate.apply(
-        h, m, down, stacked, norm_weight, float(gate_eps), float(norm_eps), out_dtype, h_lazy, m_lazy
+        h, m, down, stacked, norm_weight, float(gate_eps), float(norm_eps), out_dtype, bool(lean), h_lazy, m_lazy
     )
 
 

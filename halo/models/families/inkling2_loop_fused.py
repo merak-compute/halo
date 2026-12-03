@@ -141,6 +141,12 @@ def _warm_jobs(text, device: torch.device) -> list:
         projected = z(1, tokens, 2 * hidden)
         out = k.message_combine(projected, hidden_states, messages.select(-2, 1))
         run(out, [projected, hidden_states, messages])
+        rank = getattr(text, "loop_gate_rank", 64)
+        down, stacked = z(rank, 2 * hidden, grad=False), z(2 * hidden, rank, grad=False)
+        out = k.lean_message_gate(
+            hidden_states, messages.select(-2, 1), down, stacked, z(hidden, grad=False), 1e-6, 1e-6, bf16, False
+        )
+        run(out, [hidden_states, messages])
 
     def band():
         if not inkling2_band_attention_enabled():
@@ -326,21 +332,36 @@ def _message_gate(gate, hidden: torch.Tensor, message: torch.Tensor) -> torch.Te
 # combined states, the expert down projection's output), so the plan keeps more calls. Every other call (a shape that
 # fits whole, a checkpointed call's passes) runs the nodes that hold what their backward reads.
 _LEAN: list[bool] = [False]
+# The opposite case, set while a kept call runs at a shape that fits whole with room to spare: its attention holds the
+# relative logits for its backward instead of rebuilding them (the same values, so the same arithmetic).
+_HOLD_BIAS: list[bool] = [False]
+# Per token per call, the relative logits in their largest (sheared) layout: (extent 1024 + 128) x 24 heads, bf16.
+_HOLD_BIAS_BYTES_PER_TOKEN = 1152 * 24 * 2
+_HOLD_BIAS_ROOM_FACTOR = 1.5
 
 
 _MESSAGE_SOURCE_ATTR = "_halo_fused_message_source"
+# Row length above which every message gate and the norm after it run as one node (:func:`_message_gate_norm`). The
+# node is bit for bit the separate nodes, but where one hidden state feeds several gates autograd then adds their
+# gradients in another association, which at 1024x1 (a loss trajectory that repeats exactly, and moves 1% with any
+# rounding change) took the steps 2-5 mean loss from 0.8810 to 0.8884. Rows longer than the relative extent do not
+# repeat from run to run as it is (the far part's FA3 backward), so they take the node; at 1,024 tokens a row, only
+# the lean calls do, as before.
+_GATE_NODE_MIN_LENGTH = 1024
 
 
 def _message_gate_norm(
     gate, norm, hidden: torch.Tensor, message: torch.Tensor, dtype: torch.dtype, h_lazy=None, m_lazy=None
 ) -> torch.Tensor:
-    """``norm(message_gate(hidden, message)).to(dtype)``: in a lean call, for the family's weighted RMS norm with a
-    frozen weight on fp32 ``[B, S, H]`` states, one node holding its inputs and the rank-``r`` gate activations, or,
+    """``norm(message_gate(hidden, message)).to(dtype)``: for the family's weighted RMS norm with a frozen weight on
+    fp32 ``[B, S, H]`` states, one node (the same kernels and GEMMs, each input's two gradients summed in the norm
+    kernel instead of by autograd). In a lean call it holds only its inputs and the rank-``r`` gate activations, or,
     where ``hidden`` / ``message`` is a row of a lazily rebuilt residual (``(LazyResidual, row)``), not even those."""
     weight = getattr(norm, "weight", None)
     eps = getattr(norm, "variance_epsilon", None)
+    lean = _LEAN[0]
     if (
-        _LEAN[0]
+        (lean or hidden.shape[1] > _GATE_NODE_MIN_LENGTH)
         and type(norm) is loop_modeling.Inkling2LoopRMSNorm
         and isinstance(weight, torch.Tensor)
         and not weight.requires_grad
@@ -351,8 +372,19 @@ def _message_gate_norm(
         and message.shape == hidden.shape
         and weight.shape == hidden.shape[-1:]
     ):
+        # (The combine fused with the norm in one kernel each way measured no faster: 1.424 vs 1.430 s at 16384x1.)
         return _kernels().lean_message_gate(
-            hidden, message, gate.down_proj.weight, _gate_weight(gate), weight, gate.norm.eps, eps, dtype, h_lazy, m_lazy
+            hidden,
+            message,
+            gate.down_proj.weight,
+            _gate_weight(gate),
+            weight,
+            gate.norm.eps,
+            eps,
+            dtype,
+            lean,
+            h_lazy if lean else None,
+            m_lazy if lean else None,
         )
     return _norm_cast(norm, _message_gate(gate, hidden, message), dtype)
 
@@ -664,6 +696,7 @@ def _attention(attn, q_in, k_in, v_in, attention_mask, position_ids, extra):
             rel.rel_extent,
             full,
             stash,
+            _HOLD_BIAS[0],
         )
         out = out.reshape(batch, length, -1)
         return _output_projection(attn.o_proj.linear, k.gated_output(out, gate))
@@ -899,6 +932,9 @@ class _CheckpointPlan:
         # second step on, which is the step that measures what each kept call holds.
         self.lean_shapes: set[tuple[int, int]] = set()
         self.lean = False
+        # The shapes that keep every call with room for every call's relative logits too (:data:`_HOLD_BIAS`).
+        self.hold_shapes: set[tuple[int, int]] = set()
+        self.hold = False
         # A lean shape's measured costs (largest call per kind, fallback, message bytes) and refinement steps taken.
         self.costs: dict[tuple[int, int], tuple] = {}
         self.refined: dict[tuple[int, int], int] = {}
@@ -914,6 +950,7 @@ class _CheckpointPlan:
         self.tokens = (hidden.shape[0], hidden.shape[1])
         self.measure = None
         self.lean = self.tokens in self.lean_shapes
+        self.hold = self.tokens in self.hold_shapes
         if not inkling2_checkpoint_plan_enabled():
             self.keep = 0
             return
@@ -985,6 +1022,9 @@ class _CheckpointPlan:
                 self.final.add(tokens)
             if keep < self.total and inkling2_lean_kept_calls_enabled():
                 self.lean_shapes.add(tokens)
+            held = self.total * tokens[0] * tokens[1] * _HOLD_BIAS_BYTES_PER_TOKEN
+            if keep == self.total and budget - peak - self.total * extra >= _HOLD_BIAS_ROOM_FACTOR * held:
+                self.hold_shapes.add(tokens)
         elif measure["phase"] == 2:
             first = self.total - self.keep
             if len(self.kinds) < self.total or any(index not in deltas for index in range(first, self.total)):
@@ -1047,7 +1087,11 @@ def _planned_forward(inner):
             finally:
                 _LEAN[0] = False
         elif keep:
-            out = inner(self, *args, **kwargs)
+            _HOLD_BIAS[0] = _PLAN.hold
+            try:
+                out = inner(self, *args, **kwargs)
+            finally:
+                _HOLD_BIAS[0] = False
         else:
             out = self._gradient_checkpointing_func(functools.partial(inner, self, **kwargs), *args)
         if measuring:
