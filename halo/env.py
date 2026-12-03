@@ -123,6 +123,30 @@ def weight_sync_gather_ahead() -> int:
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
 
 
+def mamba_triton_scan_enabled() -> bool:
+    """Whether Nemotron-H's Mamba-2 scan runs as the Triton kernels of ``halo/kernels/mamba2_ssd.py`` (each packed
+    document from a zero state, read off ``seq_idx``) instead of the PyTorch scan per document."""
+    return env_flag("HALO_MAMBA_TRITON_SCAN", True)
+
+
+def mamba_kernel_warm_up_enabled() -> bool:
+    """Whether Nemotron-H's Triton kernels compile on side threads while the weights load
+    (``halo/kernels/nemotron_h_warm_up.py``) instead of inside the first training step."""
+    return env_flag("HALO_MAMBA_KERNEL_WARM_UP", True)
+
+
+def mamba_fused_norm_enabled() -> bool:
+    """Whether Nemotron-H's gated group norm runs as one Triton kernel each way (``halo/kernels/gated_rms_norm.py``)."""
+    return env_flag("HALO_MAMBA_FUSED_NORM", True)
+
+
+def mamba_ssd_precision() -> str:
+    """``tl.dot``'s input precision in those kernels: ``tf32x3`` (the default: fp32 to within the PyTorch scan's own
+    rounding, on tensor cores), ``ieee`` (fp32 on the FMA units, 25x slower) or ``tf32`` (about 1e-4 off)."""
+    value = (os.environ.get("HALO_MAMBA_SSD_PRECISION") or "tf32x3").strip().lower()
+    return value if value in ("ieee", "tf32x3", "tf32") else "tf32x3"
+
+
 def watchdog_bounded_seconds() -> float:
     """Longest a rank may block in one rollout call, since every peer waits at the next collective."""
     return nccl_timeout().total_seconds() * WATCHDOG_WARN_FRACTION

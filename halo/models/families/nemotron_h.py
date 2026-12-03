@@ -15,6 +15,9 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
+from halo.env import mamba_fused_norm_enabled, mamba_triton_scan_enabled
+from halo.kernels import gated_rms_norm, mamba2_ssd
+from halo.kernels.nemotron_h_warm_up import join_nemotron_h_kernel_warm_up
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.row_documents import row_documents
@@ -182,6 +185,16 @@ def _document_chunk_scan(
         "dt_limit": dt_limit,
     }
     with torch.autocast(hidden_states.device.type, enabled=False):
+        if (
+            initial_states is None
+            and not return_final_states
+            and mamba_triton_scan_enabled()
+            and mamba2_ssd.supports(hidden_states, B)
+        ):
+            join_nemotron_h_kernel_warm_up()
+            return mamba2_ssd.mamba2_chunk_scan_documents(
+                hidden_states, dt, A, B, C, D, dt_bias, dt_softplus, dt_limit, seq_idx
+            )
         layout = None if seq_idx is None else _row_layout(seq_idx)
         if layout is not None and sum(map(len, layout.lengths_per_row)) > hidden_states.shape[0]:
             if initial_states is not None or return_final_states:
@@ -223,6 +236,29 @@ def _patch_mamba_mixer() -> None:
 
     mixer_cls.__init__ = __init__
     patch_layer_forward(mixer_cls, forward)
+
+
+def _patch_gated_norm() -> None:
+    """One Triton kernel each way for the mixer's gated group norm. Its output is written in the weight's dtype, the
+    dtype the mixer casts it to before ``out_proj``, rounded as that cast rounds the fp32 product."""
+    norm_cls = nemotron_modeling.NemotronHRMSNormGated
+    original_forward = norm_cls.forward
+
+    @functools.wraps(original_forward)
+    def forward(self, hidden_states, gate=None):
+        if (
+            mamba_fused_norm_enabled()
+            and hidden_states.dtype == torch.float32
+            and self.weight.dtype in (torch.bfloat16, torch.float16)
+            and gated_rms_norm.supports(hidden_states, gate, self.group_size)
+        ):
+            join_nemotron_h_kernel_warm_up()
+            return gated_rms_norm.gated_rms_norm(
+                hidden_states, gate, self.weight, self.group_size, self.variance_epsilon, self.weight.dtype
+            )
+        return original_forward(self, hidden_states, gate)
+
+    norm_cls.forward = forward
 
 
 def _require_peft_mamba_target_check():
@@ -319,6 +355,7 @@ def apply_nemotron_h_patches() -> None:
     nemotron_modeling.mamba2_chunk_scan = _document_chunk_scan
     nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
     _patch_mamba_mixer()
+    _patch_gated_norm()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     if is_global_main_process():
