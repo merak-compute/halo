@@ -349,3 +349,7 @@ def apply_inkling2_patches() -> None:
     # FSDP2 wrap's forward-input cast would round them to the run dtype at every looped layer, so it is left off.
     for name in ("SlidingLoopDecoderLayer", "FullLoopDecoderLayer"):
         setattr(getattr(inkling2_loop_modeling, f"Inkling2Loop{name}"), FP32_INTERLAYER_RESIDUAL_ATTR, True)
+    # Mini's per-token elementwise chains as fused kernels, over the patched forwards above (HALO_INKLING2_FUSED).
+    from halo.models.families.inkling2_loop_fused import install_inkling2_loop_fused  # noqa: PLC0415
+
+    install_inkling2_loop_fused()

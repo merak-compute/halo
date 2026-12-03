@@ -23,9 +23,6 @@ _FUSED_GLU_ENABLED = env_flag("HALO_FUSED_GLU", True)
 _SILU = 0
 _GELU_TANH = 1
 _CLAMPED_SILU = 2  # alpha-scaled SiLU with the clamps of the GptOss/DeepSeek-V4/Step-3.7 family
-# Inkling 2's softcapped SwiGLU, ``softcap(gate, alpha) * sigmoid(gate) * softcap(up, limit)`` with
-# ``softcap(x, c) = c * tanh(x / c)``: the product runs in fp32 and is rounded once to the operands' dtype.
-_SOFTCAPPED_SILU = 3
 
 # torch's tanh-GELU, 0.5*x*(1 + tanh(sqrt(2/pi)*(x + k*x^3))); ``tl.constexpr`` because a ``@triton.jit``
 # body reads only constexpr module globals.
@@ -90,15 +87,6 @@ def silu_then_clamp_mul_eager(gate: torch.Tensor, up: torch.Tensor, limit: float
     return torch.nn.functional.silu(gate).clamp(max=limit) * up.clamp(min=-limit, max=limit)
 
 
-def softcapped_silu_mul_eager(gate: torch.Tensor, up: torch.Tensor, gate_cap: float, up_cap: float) -> torch.Tensor:
-    """Inkling 2's ``Inkling2SoftcappedSwiGLU``: fp32 inside, the operands' dtype out."""
-    input_dtype = gate.dtype
-    gate, up = gate.float(), up.float()
-    capped_gate = torch.tanh(gate / gate_cap) * gate_cap
-    capped_up = torch.tanh(up / up_cap) * up_cap
-    return (capped_gate * torch.sigmoid(gate) * capped_up).to(input_dtype)
-
-
 def _glu_launch(n_rows: int, width: int) -> tuple[tuple[int, int], dict]:
     """Keyed on the width alone, so the EP layer's small-token warmup compiles the binary a full dispatch runs. Tuned
     on the Gemma 4 and Qwen/GLM expert widths."""
@@ -158,9 +146,6 @@ def _glu_fwd_kernel(
         elif ACTIVATION == 1:
             activated, _ = _gelu_tanh_terms(gate)
             out = activated * up
-        elif ACTIVATION == 3:
-            # In the eager module's order: (softcap(gate) * sigmoid(gate)) * softcap(up).
-            out = (tanh(gate / alpha) * alpha) * tl.sigmoid(gate) * (tanh(up / limit) * limit)
         else:
             activated, up_g, _, _, _ = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
             out = activated * up_g
@@ -208,15 +193,6 @@ def _glu_bwd_kernel(
             activation_grad = 0.5 * (1.0 + tanh_inner) + 0.5 * gate * (1.0 - tanh_inner * tanh_inner) * inner_grad
             dgate = dout * up * activation_grad
             dup = dout * activated
-        elif ACTIVATION == 3:
-            tanh_gate = tanh(gate / alpha)
-            tanh_up = tanh(up / limit)
-            sigmoid = tl.sigmoid(gate)
-            capped_gate = tanh_gate * alpha
-            # d/dgate of softcap(gate) * sigmoid(gate): (1 - tanh^2) * sigmoid + softcap * sigmoid * (1 - sigmoid).
-            gate_grad = (1.0 - tanh_gate * tanh_gate) * sigmoid + capped_gate * sigmoid * (1.0 - sigmoid)
-            dgate = dout * (tanh_up * limit) * gate_grad
-            dup = dout * (capped_gate * sigmoid) * (1.0 - tanh_up * tanh_up)
         else:
             activated, up_g, gate_a, s, glu = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
             dglu = s + gate_a * alpha * s * (1.0 - s)
@@ -355,15 +331,8 @@ class GluCombine:
     def gptoss(cls, alpha: float, limit: float) -> GluCombine:
         return cls(_CLAMPED_SILU, alpha=float(alpha), limit=float(limit), up_plus_one=True)
 
-    @classmethod
-    def softcapped_silu(cls, gate_cap: float, up_cap: float) -> GluCombine:
-        """Inkling 2's ``softcap(gate, gate_cap) * sigmoid(gate) * softcap(up, up_cap)``, the product in fp32."""
-        return cls(_SOFTCAPPED_SILU, alpha=float(gate_cap), limit=float(up_cap))
-
     @property
     def name(self) -> str:
-        if self.activation == _SOFTCAPPED_SILU:
-            return "softcapped_silu"
         if self.activation != _CLAMPED_SILU:
             return "silu" if self.activation == _SILU else "gelu_tanh"
         if self.up_plus_one:
@@ -381,8 +350,6 @@ class GluCombine:
         return self._eager(*gate_up.chunk(2, dim=-1))
 
     def _eager(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-        if self.activation == _SOFTCAPPED_SILU:
-            return softcapped_silu_mul_eager(gate, up, self.alpha, self.limit)
         if self.activation == _SILU:
             return silu_mul_eager(gate, up)
         if self.activation == _GELU_TANH:

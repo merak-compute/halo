@@ -9,35 +9,7 @@ import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.frozen_banks import EPFrozenBankMixin
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
-from halo.env import inkling2_fused_kernels_enabled
-from halo.kernels.fused_glu import GluCombine
 from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP
-
-# Both saturating tails of either softcap, both signs, zero and near-zero.
-_COMBINE_PROBE = (-200.0, -30.0, -8.0, -1.0, -0.5, -1e-3, 0.0, 1e-3, 0.5, 1.0, 8.0, 30.0, 200.0)
-
-
-def _resolve_softcapped_combine(act_fn: nn.Module):
-    """The fused kernel pair for ``Inkling2SoftcappedSwiGLU`` (``softcap(gate) * sigmoid(gate) * softcap(up)`` in fp32,
-    rounded once to the operands' dtype), latched only where its eager form reproduces ``act_fn`` bit for bit on a
-    probe; else the module's own ``forward``, a dozen eager fp32 ops per expert call."""
-    gate_cap = getattr(getattr(act_fn, "gate_softcap", None), "softcap", None)
-    up_cap = getattr(getattr(act_fn, "up_softcap", None), "softcap", None)
-    if not inkling2_fused_kernels_enabled() or gate_cap is None or up_cap is None:
-        return act_fn.forward
-    try:
-        combine = GluCombine.softcapped_silu(float(gate_cap), float(up_cap))
-        probe = torch.tensor(_COMBINE_PROBE, dtype=torch.float32)
-        gate, up = probe.repeat_interleave(probe.numel()), probe.repeat(probe.numel())
-        with torch.no_grad():
-            matches = torch.equal(act_fn(gate, up), combine._eager(gate, up))
-            matches = matches and torch.equal(
-                act_fn(gate.to(torch.bfloat16), up.to(torch.bfloat16)),
-                combine._eager(gate.to(torch.bfloat16), up.to(torch.bfloat16)),
-            )
-    except Exception:  # noqa: BLE001 — an activation the probe cannot run keeps its own forward
-        return act_fn.forward
-    return combine if matches else act_fn.forward
 
 
 class EPInkling2MoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
@@ -62,7 +34,7 @@ class EPInkling2MoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
         """``Inkling2SoftcappedSwiGLU(gate, up)`` is the whole combine. The latch takes the bound ``forward``: assigning
         the module would register it as a submodule and leave the class-level ``None`` latch in place."""
         self.act_fn = experts.act_fn
-        self._fused_glu_mul = _resolve_softcapped_combine(experts.act_fn)
+        self._fused_glu_mul = experts.act_fn.forward
 
 
 class EPInkling2LoopMoELayer(EPInkling2MoELayer):

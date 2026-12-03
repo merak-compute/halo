@@ -123,10 +123,16 @@ def weight_sync_gather_ahead() -> int:
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
 
 
-def inkling2_fused_kernels_enabled() -> bool:
-    """Whether Inkling 2's and Inkling-2-Mini's elementwise chains (the softcapped SwiGLU, the block and message
-    residuals, the message gates, the short convolutions) run their fused kernels on CUDA instead of the eager ops."""
-    return env_flag("HALO_INKLING2_FUSED_KERNELS", True)
+def inkling2_fused_enabled() -> bool:
+    """Whether Inkling-2-Mini's decoder layers run their per-token elementwise chains as the fused kernels of
+    ``halo/kernels/inkling2_loop_fused.py`` (``halo/models/families/inkling2_loop_fused.py``)."""
+    return env_flag("HALO_INKLING2_FUSED", True)
+
+
+def inkling2_checkpoint_plan_enabled() -> bool:
+    """Whether Inkling-2-Mini's checkpointed decoder calls keep their activations, the last calls first, where a
+    measured first step shows the device holds them (``halo/models/families/inkling2_loop_fused.py``)."""
+    return env_flag("HALO_INKLING2_CHECKPOINT_PLAN", True)
 
 
 def watchdog_bounded_seconds() -> float:
