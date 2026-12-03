@@ -136,6 +136,13 @@ def inkling2_fused_head_enabled() -> bool:
     return env_flag("HALO_INKLING2_FUSED_HEAD", True)
 
 
+def inkling2_band_attention_enabled() -> bool:
+    """Whether Inkling-2-Mini's fused layers run their attention on the banded Triton kernel with the relative logits
+    read in place, plus FA3 for a full layer's bias-free far part (``halo/kernels/inkling2_band_attention.py``),
+    where no padding or packed document is in the batch; FlexAttention otherwise."""
+    return env_flag("HALO_INKLING2_BAND_ATTENTION", True)
+
+
 def inkling2_checkpoint_plan_enabled() -> bool:
     """Whether Inkling-2-Mini's checkpointed decoder calls keep their activations, the last calls first, where a
     measured first step shows the device holds them (``halo/models/families/inkling2_loop_fused.py``)."""

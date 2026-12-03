@@ -18,7 +18,12 @@ import torch
 import torch.nn.functional as F
 import transformers.models.inkling2_loop.modeling_inkling2_loop as loop_modeling
 
-from halo.env import inkling2_checkpoint_plan_enabled, inkling2_fused_enabled, inkling2_fused_head_enabled
+from halo.env import (
+    inkling2_band_attention_enabled,
+    inkling2_checkpoint_plan_enabled,
+    inkling2_fused_enabled,
+    inkling2_fused_head_enabled,
+)
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, inkling2_relative_flex_attention
 from halo.models.gradient_checkpointing import patch_layer_forward
 
@@ -122,7 +127,23 @@ def _warm_jobs(text, device: torch.device) -> list:
         out = k.message_combine(projected, hidden_states, messages.select(-2, 1))
         run(out, [projected, hidden_states, messages])
 
-    return [swiglu, residuals, convolutions, head_norms, gates]
+    def band():
+        if not inkling2_band_attention_enabled():
+            return
+        from halo.kernels.inkling2_band_attention import band_attention  # noqa: PLC0415
+
+        extent = text.rel_extent
+        length = extent + 128
+        for full in (False, True):
+            if full and not _fa3_available():
+                continue
+            q = z(1, length, heads, head_dim)
+            k_, v_ = z(1, length, kv_heads, head_dim), z(1, length, kv_heads, head_dim)
+            bias, sinks = z(1, length, heads, extent), z(1, length, heads)
+            out = band_attention(q, k_, v_, bias, sinks, head_dim**-0.5, extent, full)
+            run(out, [q, k_, v_, bias, sinks])
+
+    return [swiglu, residuals, convolutions, head_norms, gates, band]
 
 
 def _warm(text, device: torch.device) -> None:
@@ -257,6 +278,44 @@ def _message_gate(gate, hidden: torch.Tensor, message: torch.Tensor) -> torch.Te
     return k.message_combine(projected, hidden, message)
 
 
+_ALL_ONES_ATTR = "_halo_fused_all_ones"
+_FA3: list[bool] = []
+
+
+def _fa3_available() -> bool:
+    if not _FA3:
+        try:
+            from flash_attn_interface import _flash_attn_backward, _flash_attn_forward  # noqa: F401, PLC0415
+
+            _FA3.append(torch.cuda.get_device_capability()[0] == 9)
+        except Exception:  # noqa: BLE001 - no FA3 build: full layers keep FlexAttention
+            _FA3.append(False)
+    return _FA3[0]
+
+
+def _band_covers(attn, query: torch.Tensor, attention_mask, relative_logits: torch.Tensor) -> bool:
+    """The banded kernel's case: no padding (one document per row is the layer's own check), the band equal to the
+    relative extent (a sliding layer's window is its extent), bf16 head-dim-128 states, and FA3 for a full layer's
+    far part."""
+    if not inkling2_band_attention_enabled() or query.dtype != torch.bfloat16 or query.shape[-1] not in (64, 128):
+        return False
+    extent = relative_logits.shape[-1]
+    if attn.is_sliding and attn.sliding_window != extent:
+        return False
+    if not attn.is_sliding and query.shape[1] > extent and not _fa3_available():
+        return False
+    if attention_mask is not None:
+        if not isinstance(attention_mask, torch.Tensor) or attention_mask.dim() != 2:
+            return False
+        all_ones = getattr(attention_mask, _ALL_ONES_ATTR, None)
+        if all_ones is None:
+            all_ones = bool(attention_mask.bool().all())
+            setattr(attention_mask, _ALL_ONES_ATTR, all_ones)
+        if not all_ones:
+            return False
+    return True
+
+
 def _attention(attn, q_in, k_in, v_in, attention_mask, position_ids, extra):
     """``Inkling2Loop{Sliding,Full}Attention.forward`` with the compact relative logits, through o_proj."""
     k = _kernels()
@@ -305,7 +364,23 @@ def _attention(attn, q_in, k_in, v_in, attention_mask, position_ids, extra):
         rel_states = k.head_norm(
             rel.linear(q_in), rel.num_heads, k.NORM_L2_CLIP, scale=rel.norm.scale, threshold=rel.norm.threshold
         )
-    position_bias = (rel_states @ rel.proj).transpose(1, 2)
+    relative_logits = rel_states @ rel.proj
+    if _band_covers(attn, query, attention_mask, relative_logits):
+        from halo.kernels.inkling2_band_attention import band_attention  # noqa: PLC0415
+
+        out = band_attention(
+            query,
+            key_states.transpose(1, 2),
+            value_states.transpose(1, 2),
+            relative_logits,
+            attn.sink_proj(q_in),
+            attn.scaling,
+            rel.rel_extent,
+            full,
+        )
+        out = out.reshape(batch, length, -1)
+        return attn.o_proj.linear(k.gated_output(out, attn.o_proj.gate_proj(q_in)))
+    position_bias = relative_logits.transpose(1, 2)
     sinks = attn.sink_proj(q_in).transpose(1, 2).unsqueeze(-1)
     out, _ = inkling2_relative_flex_attention(
         attn,

@@ -349,9 +349,11 @@ def _block_rows(blocks: torch.Tensor, tokens: int) -> tuple[torch.Tensor, int, i
     return blocks, stride, blocks.stride(-2)
 
 
-# (BLOCK_H, num_warps) of the block-residual kernels.
-BR_FWD_CONFIG = (256, 4)
-BR_BWD_CONFIG = (128, 4)
+# (BLOCK_H, num_warps) of the block-residual kernels, measured at 16k tokens on H200: the forward at any query count,
+# the backward with one query and with several (whose [blocks, queries, BLOCK_H] products need the smaller tile).
+BR_FWD_CONFIG = (512, 4)
+BR_BWD_CONFIG = (256, 4)
+BR_BWD_MULTI_CONFIG = (64, 2)
 
 
 def _pow2(n: int, floor: int = 2) -> int:
@@ -415,6 +417,7 @@ class _BlockResidual(torch.autograd.Function):
         dblk = torch.empty((*blocks_shape[:-2], n, H), device=device, dtype=blocks_dtype) if n else None
         dpar = torch.empty(partial_shape, device=device, dtype=par.dtype)
         dext = torch.empty(extra_meta[0], device=device, dtype=extra_meta[1]) if has_ext else None
+        block_h, warps = BR_BWD_CONFIG if k == 1 else BR_BWD_MULTI_CONFIG
         if tokens:
             _br_bwd_kernel[(tokens,)](
                 blk,
@@ -437,8 +440,8 @@ class _BlockResidual(torch.autograd.Function):
                 HAS_EXT=has_ext,
                 K=k,
                 KP=_pow2(k),
-                BLOCK_H=BR_BWD_CONFIG[0],
-                num_warps=BR_BWD_CONFIG[1],
+                BLOCK_H=block_h,
+                num_warps=warps,
             )
         if dblk is None:
             dblk = torch.zeros(blocks_shape, device=device, dtype=blocks_dtype)
