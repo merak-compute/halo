@@ -19,6 +19,10 @@ CHUNK_ROWS = 2048
 # Above this many rows the input gradient GEMM runs over the padded vocabulary too (a different accumulation order
 # than Liger's GEMM over the vocabulary itself, which runs at and below it); every size takes it.
 PADDED_GRADIENT_MIN_ROWS = 0
+# Above this many rows the cross-entropy kernel runs with CE_CONFIG_LARGE (block, warps) instead of Liger's own
+# (another reduction order within a row).
+CE_LARGE_MIN_ROWS = 1024
+CE_CONFIG_LARGE = (16384, 16)
 
 
 def padded_weight(weight: torch.Tensor) -> torch.Tensor:
@@ -53,7 +57,11 @@ class _PaddedHeadCrossEntropy(torch.autograd.Function):
         accuracy_1d = torch.zeros(rows, dtype=torch.float32, device=hidden.device)
         n_non_ignore = int((target != ignore_index).sum().item())
         storage = torch.empty((chunk, weight_padded.shape[0]), dtype=hidden.dtype, device=hidden.device)
-        block = min(flce.MAX_FUSED_SIZE, triton.next_power_of_2(vocab))
+        if rows > CE_LARGE_MIN_ROWS:
+            # tools/cebench.py, 2048 rows of 200058: 3.8 ms at Liger's (32768, 32 warps), 2.2 ms here.
+            block, warps = CE_CONFIG_LARGE
+        else:
+            block, warps = min(flce.MAX_FUSED_SIZE, triton.next_power_of_2(vocab)), 32
         for start in range(0, rows, chunk):
             end = min(start + chunk, rows)
             logits = storage[: end - start]
@@ -88,7 +96,7 @@ class _PaddedHeadCrossEntropy(torch.autograd.Function):
                 HAS_SOFTCAPPING=True,
                 HAS_GRADIENTS=needs_grad,
                 BLOCK_SIZE=block,
-                num_warps=32,
+                num_warps=warps,
             )
             if needs_grad:
                 if padded_gradient:
