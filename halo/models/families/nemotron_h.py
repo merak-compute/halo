@@ -16,11 +16,12 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
-from halo.env import nemotron_fused_scan_enabled
+from halo.env import fused_relu_squared_enabled, nemotron_fused_scan_enabled
 from halo.kernels.gated_group_norm import gated_group_norm, gated_group_norm_supported
-from halo.kernels.mamba_chunk_scan import fused_chunk_scan, fused_chunk_scan_supported
+from halo.kernels.mamba_chunk_scan import fused_chunk_scan, fused_chunk_scan_supported, recompute_keeps_planes
+from halo.kernels.relu_squared import is_relu_squared_activation, relu_squared
 from halo.models.attention.tensor_memo import TensorMemo
-from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.gradient_checkpointing import in_backward_pass, patch_layer_forward
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
@@ -157,6 +158,9 @@ def _warm_fused_kernels(device_index: int, heads: int, head_dim: int, groups: in
             if gated_group_norm_supported(scanned, gate, width // groups):
                 scanned = gated_group_norm(scanned, gate, weight, 1e-5, width // groups)
             torch.autograd.grad(scanned.sum(), (conv, dt, proj), allow_unused=True)
+            if fused_relu_squared_enabled():
+                activated = torch.zeros((8, width), dtype=torch.bfloat16, device=device, requires_grad=True)
+                torch.autograd.grad(relu_squared(activated).sum(), activated)
     except Exception as error:  # noqa: BLE001 — the first step compiles what this did not
         logger.info(f"Nemotron-H kernel warm-up raised {type(error).__name__}: {str(error)[:200]}")
 
@@ -194,7 +198,10 @@ def _fused_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus,
     if dt_softplus:
         dt = F.softplus(dt)
     dt = torch.clamp(dt, min=dt_limit[0], max=dt_limit[1]).float()
-    return fused_chunk_scan(hidden_states, dt, A, B, C, D, chunk_size)
+    # A checkpoint recompute runs its backward at once, so the planes it built are kept for it; a layer whose graph
+    # waits through the rest of the forward rebuilds them instead of holding them.
+    keep_planes = in_backward_pass() and recompute_keeps_planes()
+    return fused_chunk_scan(hidden_states, dt, A, B, C, D, chunk_size, keep_planes)
 
 
 def _split_documents(tensor: torch.Tensor, lengths_per_row: tuple[tuple[int, ...], ...]) -> list[torch.Tensor]:
@@ -321,6 +328,25 @@ def _patch_gated_norm() -> None:
     norm_cls.forward = forward
 
 
+def _patch_mlp() -> None:
+    """The shared expert's ``relu²`` through one kernel a pass. Under autocast the eager square returns an fp32 plane
+    the down projection casts back, so the bf16 kernel's output is the value that projection reads either way."""
+    mlp_cls = nemotron_modeling.NemotronHMLP
+    original_forward = mlp_cls.forward
+
+    @functools.wraps(original_forward)
+    def forward(self, x):
+        fused = self.__dict__.get("_fused_relu2")
+        if fused is None:
+            fused = fused_relu_squared_enabled() and is_relu_squared_activation(self.act_fn)
+            self.__dict__["_fused_relu2"] = fused
+        if fused and x.is_cuda:
+            return self.down_proj(relu_squared(self.up_proj(x)))
+        return original_forward(self, x)
+
+    mlp_cls.forward = forward
+
+
 def _require_peft_mamba_target_check():
     check = getattr(peft_tuners_utils, "_check_lora_target_modules_mamba", None)
     if check is None:
@@ -416,6 +442,7 @@ def apply_nemotron_h_patches() -> None:
     nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
     _patch_mamba_mixer()
     _patch_gated_norm()
+    _patch_mlp()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     if is_global_main_process():

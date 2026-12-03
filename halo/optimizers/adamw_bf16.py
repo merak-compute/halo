@@ -14,6 +14,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from halo.env import adamw_bf16_hopper_multi_launch
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -56,9 +57,10 @@ _ROW_ONE_MINUS_BETA1 = tl.constexpr(6)
 _ROW_ONE_MINUS_BETA2 = tl.constexpr(7)
 # Each program binary-searches its launch's first-program row, one probe per halving: 8 probes at this cap.
 _MAX_TENSORS_PER_LAUNCH = 256
-# B200 and B300, where the multi-tensor launch is measured. Elsewhere each launch steps one tensor at TABLE_SIZE 1,
-# which compiles to a lone tensor's per-element code.
-_MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(10, 0), (10, 3)})
+# H100, B200 and B300, where the multi-tensor launch is measured. Elsewhere each launch steps one tensor at
+# TABLE_SIZE 1, which compiles to a lone tensor's per-element code. On H100 a launch and its two host-built tables cost
+# the host about 90 us, and a Nemotron 3.5 Lightning rank at ep8 steps 378 tensors.
+_MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(9, 0), (10, 0), (10, 3)})
 # A program's lookup and table reads run once for all its blocks (the two 1 - beta reads run per block), so a block
 # costs about what a lone launch's program does; more would leave a launch of small tensors too few programs to fill
 # the GPU.
@@ -324,7 +326,8 @@ def _launch_fused(
 
 @functools.cache
 def _tensors_per_launch(device: torch.device) -> int:
-    if torch.cuda.get_device_capability(device) in _MULTI_TENSOR_LAUNCH_CAPABILITIES:
+    capability = torch.cuda.get_device_capability(device)
+    if capability in _MULTI_TENSOR_LAUNCH_CAPABILITIES and (capability != (9, 0) or adamw_bf16_hopper_multi_launch()):
         return _MAX_TENSORS_PER_LAUNCH
     return 1
 

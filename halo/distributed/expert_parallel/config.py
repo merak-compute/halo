@@ -8,6 +8,7 @@ from typing import Literal
 import torch.distributed as dist
 
 from halo.distributed.group_layout import CrossNodeLayout, NodeLocalLayout, ep_layout, etp_rank_lists, job_group_lists
+from halo.env import ep_router_sweep_enabled
 from halo.hardware import supports_grouped_mm
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec
 from halo.runtime.collectives import build_groups
@@ -130,6 +131,13 @@ class EPConfig:
         """Whether the EP layer syncs its router and replicated grads with in-backward hooks, neither FSDP2 nor the
         deferred sweep doing it. The expert grads are the sweep's either way (``runs_post_backward_sweep``)."""
         return not self.experts_fsdp_managed and not self.sweep_reduces_across_replicas
+
+    @property
+    def sweeps_router_grads(self) -> bool:
+        """Whether a single-group topology averages its router and replicated grads in the post-backward sweep, a few
+        bucketed all-reduces a step, where the in-backward hooks issue one collective per tensor per layer. The sum and
+        the divide are the hook's, per element; only the order NCCL adds the ranks in may differ."""
+        return self.uses_backward_grad_hooks and self.has_grad_sync_peers and ep_router_sweep_enabled()
 
     @property
     def keeps_fp32_experts(self) -> bool:

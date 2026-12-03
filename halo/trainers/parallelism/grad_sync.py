@@ -182,6 +182,16 @@ class GradientSyncMixin:
             # grads train with.
             for grad in (param.grad for param in expert_params if param.grad is not None):
                 grad.div_(expert_divisor)
+            if ep_cfg.sweeps_router_grads:
+                # The router hook's SUM over the DP scope and divide, in a few collectives for every layer's tensors.
+                averaged = agree_grad_presence(self._ep_dp_averaged_params(), ep_cfg.dp_scope_group)
+                reduce_grads_bucketed(
+                    [param.grad for param in averaged],
+                    op=dist.ReduceOp.SUM,
+                    divisor=ep_cfg.stage_world_size,
+                    group=ep_cfg.dp_scope_group,
+                    fp32=fp32,
+                )
             return
 
         if replica_group is not None:
@@ -208,6 +218,18 @@ class GradientSyncMixin:
             )
         replica_grads = [p.grad._local_tensor for p in agree_grad_presence(replica_params, replica_group)]
         reduce_grads_bucketed(replica_grads, op=dist.ReduceOp.AVG, group=replica_group, fp32=fp32)
+
+    def _ep_dp_averaged_params(self) -> list[nn.Parameter]:
+        """Every EP layer's trainable router and replicated parameters, in module order, the same on every rank; read
+        each step, as PEFT ``modules_to_save`` swaps in a copy after construction."""
+        seen: set[int] = set()
+        params: list[nn.Parameter] = []
+        for layer in self._ep_layers():
+            for _name, param in layer._dp_averaged_named_params():
+                if param.requires_grad and id(param) not in seen:
+                    seen.add(id(param))
+                    params.append(param)
+        return params
 
     def _classify_deferred_params(self, ep_cfg) -> tuple[list[nn.Parameter], list[nn.Parameter], list[nn.Parameter]]:
         """``(expert, world, replica)``: expert FFN shards (SUM over replicas, then the DP divide), router / replicated

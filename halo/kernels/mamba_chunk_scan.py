@@ -30,6 +30,17 @@ _STATE_ROWS = 8
 # The chunk count and the strides of ``x`` change with the batch and the caller's layout; one binary serves them all,
 # the one the load-time warm-up compiles (a launch otherwise specializes on an argument that equals 1).
 _SHAPE_ARGS = ["chunks_per_row", "sb", "sc", "sl", "sh", "sp"]
+# Whether a scan inside a checkpoint recompute keeps its planes for the backward that follows at once. The
+# checkpointing relaxation turns it off for the step it measures, so a recompute holds what an unchecked layer would.
+_recompute_keeps_planes = [True]
+
+
+def set_recompute_keeps_planes(keep: bool) -> None:
+    _recompute_keeps_planes[0] = keep
+
+
+def recompute_keeps_planes() -> bool:
+    return _recompute_keeps_planes[0]
 
 
 @triton.jit(do_not_specialize=_SHAPE_ARGS)
@@ -332,7 +343,10 @@ class FusedChunkScan(torch.autograd.Function):
     softplus and clamp, ``A`` and ``D`` fp32 per head. Returns fp32 ``[rows, tokens, heads, head_dim]``."""
 
     @staticmethod
-    def forward(ctx, x, dt, A, B, C, D, chunk: int):
+    def forward(ctx, x, dt, A, B, C, D, chunk: int, keep_planes: bool = True):
+        """``keep_planes`` holds the planes the backward reads beyond the operands (the Gram matrix, ``W``, both scaled
+        copies of ``x`` and the cross-chunk output) from this pass; off, the backward rebuilds them from the operands
+        and the entering states, for a layer whose graph outlives the forward."""
         rows, tokens, H, P = x.shape
         G, N = B.shape[2:]
         Q, L = H // G, chunk
@@ -375,7 +389,8 @@ class FusedChunkScan(torch.autograd.Function):
         if any(ctx.needs_input_grad):
             ctx.save_for_backward(x, A, D)
             ctx.dims = (rows, tokens, H, P, G, N, Q, L, chunks, K)
-            ctx.kept = (dt_t, cs, ecs, dec, etot, b_f, c_f, gram, xdt, xdec, w, entering, y_off)
+            ctx.kept = (dt_t, cs, ecs, dec, etot, b_f, c_f, entering)
+            ctx.planes = (gram, xdt, xdec, w, y_off) if keep_planes else None
             ctx.grad_dtypes = (B.dtype, C.dtype)
         return out
 
@@ -384,13 +399,25 @@ class FusedChunkScan(torch.autograd.Function):
     def backward(ctx, grad_out):
         x, A, D = ctx.saved_tensors
         rows, tokens, H, P, G, N, Q, L, chunks, K = ctx.dims
-        dt_t, cs, ecs, dec, etot, b_f, c_f, gram, xdt, xdec, w, entering, y_off = ctx.kept
-        ctx.kept = None
+        dt_t, cs, ecs, dec, etot, b_f, c_f, entering = ctx.kept
+        planes, ctx.kept, ctx.planes = ctx.planes, None, None
         device = x.device
         f32 = torch.float32
         grad_out = grad_out.contiguous()
         x_v = x.reshape(rows, chunks, L, H, P)
         strides = x_v.stride()
+        if planes is None:
+            # As the forward built them, from the same operands.
+            gram = torch.bmm(c_f, b_f.transpose(1, 2))
+            xdt = torch.empty((K * H, L, P), dtype=f32, device=device)
+            xdec = torch.empty((K * G, L, Q * P), dtype=f32, device=device)
+            _prep_kernel[(K, H)](x_v, dt_t, dec, xdt, xdec, chunks, *strides, H=H, Q=Q, L=L, P=P)
+            w = torch.empty((K * H, L, L), dtype=f32, device=device)
+            _w_kernel[(K * H, L // _W_ROWS)](gram, cs, w, H=H, Q=Q, L=L, RB=_W_ROWS)
+            y_off = torch.bmm(c_f, entering.transpose(1, 2))
+        else:
+            gram, xdt, xdec, w, y_off = planes
+            del planes
 
         d_yoff = torch.empty((K * G, L, Q * P), dtype=f32, device=device)
         d_out = torch.empty((K * H, L, P), dtype=f32, device=device)
@@ -444,7 +471,7 @@ class FusedChunkScan(torch.autograd.Function):
         def per_token(grad: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
             return grad.view(rows, chunks, G, L, N).permute(0, 1, 3, 2, 4).reshape(rows, tokens, G, N).to(dtype)
 
-        return grad_x, grad_dt, grad_a, per_token(grad_b, b_dtype), per_token(grad_c, c_dtype), grad_d, None
+        return grad_x, grad_dt, grad_a, per_token(grad_b, b_dtype), per_token(grad_c, c_dtype), grad_d, None, None
 
 
 def fused_chunk_scan(
@@ -455,6 +482,7 @@ def fused_chunk_scan(
     C: torch.Tensor,
     D: torch.Tensor,
     chunk_size: int,
+    keep_planes: bool = True,
 ) -> torch.Tensor:
     """The scan's output for whole chunks from zero states; see :class:`FusedChunkScan`."""
-    return FusedChunkScan.apply(hidden_states, dt.float(), A.float(), B, C, D.float(), chunk_size)
+    return FusedChunkScan.apply(hidden_states, dt.float(), A.float(), B, C, D.float(), chunk_size, keep_planes)

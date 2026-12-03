@@ -129,6 +129,9 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
     # False for a subclass whose own loss records none of the loss metrics below: their per-log flush would be a
     # world collective carrying nothing.
     RECORDS_LOSS_METRICS: ClassVar[bool] = True
+    # A step forwards each example once, in rows of at most ``max_length`` tokens, so one measured step prices the
+    # activations of every later one (``halo/callbacks/checkpointing_relaxation.py``).
+    RELAXES_CHECKPOINTING: ClassVar[bool] = True
 
     def __init__(self, *args, **kwargs):
         _replace_chunked_nll_loss_type(get_ctor_config(args, kwargs, _CTOR_POSITIONS))

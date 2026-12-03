@@ -21,15 +21,16 @@ from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
 from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin
 from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
-from halo.env import env_flag
+from halo.env import ep_shared_overlap_override
 from halo.hardware import current_device
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
-# Opt-in overlap of the shared-expert FFN with the latency-bound dispatch all-to-all; one stream per device.
-_SHARED_OVERLAP_ENABLED = env_flag("HALO_EP_SHARED_OVERLAP")
+# Overlap of the shared-expert FFN with the latency-bound dispatch all-to-all; one stream per device. Whether
+# ``HALO_EP_SHARED_OVERLAP`` says so, read once, or unset (None), where a family's own default applies.
+_SHARED_OVERLAP_ENV = ep_shared_overlap_override()
 _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
 
 
@@ -62,6 +63,10 @@ class EPMoELayerBase(
     # A declared shared expert is always built unless a family says otherwise, as adopting nothing after an upstream
     # rename would drop it from every output. False where the block may lack one, as a configuration and no rename.
     _SHARED_EXPERT_REQUIRED: bool = True
+
+    # Whether the shared expert runs beside the dispatch where ``HALO_EP_SHARED_OVERLAP`` is unset; a family measured
+    # faster with it declares True.
+    _SHARED_OVERLAP_DEFAULT: ClassVar[bool] = False
 
     # Attribute the router hangs off, on the wrapped HF block and on this EP layer, declared once per family so the
     # probe, the fp32 upcast and the grad-sync hook cannot point at different modules. ``None``: the router is external
@@ -289,7 +294,8 @@ class EPMoELayerBase(
         if shared_fn is None:
             return self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
 
-        if _SHARED_OVERLAP_ENABLED and flat.is_cuda:
+        overlap = self._SHARED_OVERLAP_DEFAULT if _SHARED_OVERLAP_ENV is None else _SHARED_OVERLAP_ENV
+        if overlap and flat.is_cuda:
             idx = flat.device.index if flat.device.index is not None else torch.cuda.current_device()
             if idx not in _shared_overlap_streams:
                 _shared_overlap_streams[idx] = torch.cuda.Stream(device=idx)

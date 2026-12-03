@@ -129,6 +129,49 @@ def nemotron_fused_scan_enabled() -> bool:
     return env_flag("HALO_NEMOTRON_FUSED_SCAN", True)
 
 
+def ep_shared_overlap_override() -> bool | None:
+    """``HALO_EP_SHARED_OVERLAP`` where it is set (the shared-expert FFN beside the dispatch, or not), else None: the
+    EP layer's family decides."""
+    return env_flag("HALO_EP_SHARED_OVERLAP") if _is_set(os.environ.get("HALO_EP_SHARED_OVERLAP")) else None
+
+
+def wide_head_loss_enabled() -> bool:
+    """Whether a training forward's fused head loss runs in a few wide chunks
+    (``halo/kernels/wide_head_loss.py``); off, Liger's fused linear cross-entropy takes it."""
+    return env_flag("HALO_WIDE_HEAD_LOSS", False)
+
+
+def fused_relu_squared_enabled() -> bool:
+    """Whether Nemotron-H's expert and shared-expert ``relu²`` runs as one kernel a pass
+    (``halo/kernels/relu_squared.py``); off, the eager ReLU and square."""
+    return env_flag("HALO_FUSED_RELU2", True)
+
+
+def checkpointing_relaxation_enabled() -> bool:
+    """Whether a checkpointed SFT run stops checkpointing the layers whose activations its measured memory budget
+    holds (``halo/callbacks/checkpointing_relaxation.py``); off, every layer the config checkpoints stays so."""
+    return env_flag("HALO_GC_RELAX", True)
+
+
+def checkpointing_relaxation_budget() -> float:
+    """Device share the relaxation's predicted reserved memory may fill, as a fraction in (0, 1)."""
+    default = 0.85
+    value = env_positive_float("HALO_GC_RELAX_BUDGET", default)
+    return value if value < 1.0 else default
+
+
+def adamw_bf16_hopper_multi_launch() -> bool:
+    """Whether AdamWBF16 steps many tensors per kernel launch on Hopper (sm_90), as it does on Blackwell; off, one
+    tensor per launch."""
+    return env_flag("HALO_ADAMW_BF16_HOPPER_MULTI_LAUNCH", True)
+
+
+def ep_router_sweep_enabled() -> bool:
+    """Whether a single EP group averages its router and replicated gradients once after the backward, bucketed,
+    instead of in one in-backward collective per tensor."""
+    return env_flag("HALO_EP_ROUTER_SWEEP", True)
+
+
 def watchdog_bounded_seconds() -> float:
     """Longest a rank may block in one rollout call, since every peer waits at the next collective."""
     return nccl_timeout().total_seconds() * WATCHDOG_WARN_FRACTION

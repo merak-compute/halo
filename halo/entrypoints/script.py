@@ -14,6 +14,7 @@ from huggingface_hub import constants as hub_constants
 from transformers import TrainingArguments
 
 from halo.callbacks.balancing import configure_moe_balancing
+from halo.callbacks.checkpointing_relaxation import build_checkpointing_relaxation_callback
 from halo.callbacks.early_stop import StopsTrainingEarly
 from halo.callbacks.factory import build_run_callbacks, reorder_integration_callbacks_last
 from halo.callbacks.gradient_checkpointing_plan import build_gradient_checkpointing_plan_callback
@@ -249,6 +250,11 @@ def configure_balancing_and_build_callbacks(
                 multimodal_rows=multimodal_rows,
             )
         )
+    relaxation = build_checkpointing_relaxation_callback(
+        args, training_config, model, context.parallelism_config, context.trainer_cls, multimodal_rows=multimodal_rows
+    )
+    if relaxation is not None:
+        callbacks.append(relaxation)
     return callbacks
 
 

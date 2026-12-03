@@ -4,6 +4,7 @@ toolkit causal-LM spec installs, and the fused head loss a caller scoring hidden
 from __future__ import annotations
 
 import functools
+import logging
 from collections.abc import Callable
 
 import torch
@@ -15,7 +16,9 @@ from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unp
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
 
+from halo.env import wide_head_loss_enabled
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
+from halo.kernels.wide_head_loss import wide_head_cross_entropy
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -127,6 +130,45 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
     return True if requested else None
 
 
+# The loss arguments the wide-chunk head reproduces; any other leaves the call to Liger.
+_WIDE_HEAD_KWARGS = frozenset({"num_items_in_batch", "return_token_accuracy", "use_token_scaling"})
+# Which head a process's first training forward took, logged once.
+_wide_head_logged: list[bool] = []
+logger = logging.getLogger(__name__)
+
+
+def _wide_head_loss(
+    model: nn.Module, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
+) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+    """``LigerForCausalLMLoss``'s loss and token accuracy through the wide-chunk head
+    (``halo/kernels/wide_head_loss.py``), or None where Liger's loop must take the call: a mean reduction (no
+    ``num_items_in_batch``), token scaling, an argument outside the three it reproduces, or rows off the GPU."""
+    num_items = kwargs.get("num_items_in_batch")
+    taken = not (
+        not wide_head_loss_enabled()
+        or num_items is None
+        or kwargs.get("use_token_scaling")
+        or not hidden_states.is_cuda
+        or not _WIDE_HEAD_KWARGS.issuperset(kwargs)
+        or (labels is None and shift_labels is None)
+    )
+    if not _wide_head_logged and wide_head_loss_enabled():
+        _wide_head_logged.append(True)
+        logger.info(f"Fused head loss: {'wide chunks' if taken else 'Liger chunks'} (loss arguments {sorted(kwargs)})")
+    if not taken:
+        return None
+    if shift_labels is None:
+        # Liger's shift: tokens < n predict n, the last position ignored.
+        shift_labels = F.pad(labels, (0, 1), value=LABEL_IGNORE_INDEX)[..., 1:]
+    hidden = hidden_states.reshape(-1, hidden_states.shape[-1])
+    targets = shift_labels.reshape(-1).to(hidden.device)
+    loss_sum, correct = wide_head_cross_entropy(hidden, model.lm_head.weight, targets, LABEL_IGNORE_INDEX)
+    token_accuracy = None
+    if kwargs.get("return_token_accuracy"):
+        token_accuracy = correct / (targets != LABEL_IGNORE_INDEX).sum().clamp_min(1)
+    return loss_sum / num_items, token_accuracy
+
+
 def _fused_causal_lm_loss(
     model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -144,6 +186,9 @@ def _fused_causal_lm_loss(
     fused_hidden_states = transform.scale_hidden(hidden_states)
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale
+    wide = _wide_head_loss(model, fused_hidden_states, labels, shift_labels, kwargs)
+    if wide is not None:
+        return wide
     result = LigerForCausalLMLoss(
         hidden_states=fused_hidden_states,
         lm_head_weight=model.lm_head.weight,

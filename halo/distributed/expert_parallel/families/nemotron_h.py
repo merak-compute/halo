@@ -9,6 +9,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.env import fused_relu_squared_enabled
+from halo.kernels.relu_squared import is_relu_squared_activation, relu_squared
 from halo.models.moe.family_specs import NEMOTRON_H
 
 
@@ -23,6 +25,10 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     # The router's module never runs here, and the modeling has no aux loss to lose: the bias is the one balancing.
     SEVERS_AUX_LOSS = True
 
+    # Lightning at ep8 on H100, 16,384 tokens a rank: 1,536 -> 1,523 ms a step with the shared expert beside the
+    # dispatch; within a few ms at 4,096.
+    _SHARED_OVERLAP_DEFAULT = True
+
     @classmethod
     def _detect_hidden_dim(cls, router: nn.Module | None, experts: nn.Module) -> int:
         """The latent; the router's input width is the hidden state's, which never reaches the wire."""
@@ -32,6 +38,8 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         super()._adopt_expert_compute(original_layer, experts)
         self.fc1_latent_proj = original_layer.fc1_latent_proj
         self.fc2_latent_proj = original_layer.fc2_latent_proj
+        # Latched: the kernel is the activation only while the activation is relu².
+        self._fused_relu2 = fused_relu_squared_enabled() and is_relu_squared_activation(self.act_fn)
 
     def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False) -> None:
         start, end = self._local_expert_range(weights_already_sharded)
@@ -45,6 +53,8 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     def _expert_activation(self, tokens: torch.Tensor) -> torch.Tensor:
         """Autocast off: its relu2 squares, which autocast returns in fp32, and ``grouped_mm`` casts nothing back."""
         with torch.amp.autocast("cuda", enabled=False):
+            if self._fused_relu2 and tokens.is_cuda:
+                return relu_squared(tokens)
             return self.act_fn(tokens)
 
     def _glu_ffn(self, x: torch.Tensor, proj: Callable[[torch.Tensor, str], torch.Tensor]) -> torch.Tensor:
