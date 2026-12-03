@@ -331,6 +331,12 @@ class KeepPlan:
     KEEP_BYTES_PER_TOKEN = {"full_attention": 28e3, "moe": 52e3}
     OTHER_BYTES_PER_TOKEN = 95e3
     ORDER = ("full_attention", "moe")
+    # Up to about 20k tokens a rank the reserved-over-allocated gap stays small (16,384 x 1 peaked at 55-56 GiB
+    # allocated, 68.6 reserved, with the bf16 router logits holding no fp32 copy): 4 GiB more, and a kept MoE layer
+    # costed at what it holds there (41 KB a token, agent-0's measure). Longer rows keep the model above.
+    SHORT_ROW_TOKENS = 20480
+    SHORT_ROW_EXTRA_GIB = 4.0
+    SHORT_ROW_KEEP_BYTES_PER_TOKEN = {"moe": 41e3}
 
     def __init__(self, counts: dict[object, int], budget_gib: float):
         self.counts = counts
@@ -347,11 +353,14 @@ class KeepPlan:
     def _plan(self, tokens: int) -> dict[object, int]:
         from halo.env import gc_keep_order  # noqa: PLC0415
 
+        short = tokens <= self.SHORT_ROW_TOKENS
         budget = self.budget_gib - self.PERSISTENT_GIB - tokens * self.CHECKPOINTED_BYTES_PER_TOKEN / 2**30
+        budget += self.SHORT_ROW_EXTRA_GIB if short else 0.0
+        keep_bytes = {**self.KEEP_BYTES_PER_TOKEN, **(self.SHORT_ROW_KEEP_BYTES_PER_TOKEN if short else {})}
         plan: dict[object, int] = {}
         rank = {kind: position for position, kind in enumerate(gc_keep_order(self.ORDER))}
         for kind in sorted(self.counts, key=lambda kind: rank.get(kind, len(rank))):
-            cost = tokens * self.KEEP_BYTES_PER_TOKEN.get(kind, self.OTHER_BYTES_PER_TOKEN) / 2**30
+            cost = tokens * keep_bytes.get(kind, self.OTHER_BYTES_PER_TOKEN) / 2**30
             keep = 0 if budget <= 0 else min(self.counts[kind], int(budget // cost))
             plan[kind] = keep
             budget -= keep * cost

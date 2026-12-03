@@ -8,12 +8,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from halo.distributed.expert_parallel.deepep.dispatcher import PendingGradWait
-from halo.distributed.expert_parallel.moe_layer import layer as _layer_module
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.env import (
     ep_early_combine_backward_enabled,
-    ep_late_shared_node_enabled,
+    ep_wire_output_enabled,
     fused_relu_squared_enabled,
     nemotron_fused_routing_enabled,
     nemotron_lean_ffn_enabled,
@@ -21,28 +19,13 @@ from halo.env import (
 )
 from halo.kernels import sigmoid_topk
 from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
-from halo.kernels.lean_expert_ffn import (
-    LateSharedFFN,
-    late_shared_ffn_forward,
-    lean_dense_ffn,
-    lean_routed_ffn,
-    warm_lean_routed_ffn,
-)
+from halo.kernels.lean_expert_ffn import lean_dense_ffn, lean_routed_ffn, warm_lean_routed_ffn
 from halo.kernels.moe_route_sort import sort_routing_by_expert
 from halo.kernels.relu_squared import is_relu_squared_activation, relu_squared
 from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.family_specs import NEMOTRON_H
 
 _LEAN_DTYPES = (torch.bfloat16, torch.float16)
-
-
-def _late_side_stream(device: torch.device) -> torch.cuda.Stream:
-    """The EP layers' shared-expert side stream of ``device`` (``layer._shared_overlap_streams``)."""
-    index = device.index if device.index is not None else torch.cuda.current_device()
-    streams = _layer_module._shared_overlap_streams
-    if index not in streams:
-        streams[index] = torch.cuda.Stream(device=index)
-    return streams[index]
 
 
 class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
@@ -227,8 +210,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         divisor = self.__dict__.get("_expert_grad_divisor")
         if divisor is None:
             divisor = self.__dict__["_expert_grad_divisor"] = self._resolve_expert_grad_divisor()
-        late = self.__dict__.get("_late_shared")
-        out = lean_routed_ffn(
+        return lean_routed_ffn(
             tokens,
             sorted_weights.to(output_dtype),
             self.up_proj,
@@ -238,73 +220,15 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
             offs,
             skip_output=self._skips_recompute_output(),
             weight_grad_scale=1.0 / divisor,
-            pending=None if late is None else late["pending"],
-        )
-        if late is not None and "node" not in late:
-            # The shared expert's node, between the routed experts' and the combine's (see _late_shared_applies).
-            late["node"] = LateSharedFFN.apply(*late["args"])
-        return out
-
-    def _combine_pending_backward(self):
-        late = self.__dict__.get("_late_shared")
-        return None if late is None or "node" not in late else late["pending"]
-
-    def _late_shared_applies(self, flat: torch.Tensor, shared_fn) -> bool:
-        """An unchecked training forward with the lean experts and shared expert: the combine's backward can then run
-        beside the shared expert's backward (``HALO_EP_LATE_SHARED_NODE``)."""
-        if not (
-            ep_late_shared_node_enabled()
-            and shared_fn is not None
-            and self.training
-            and torch.is_grad_enabled()
-            and flat.is_cuda
-            and active_recompute_scope() is None
-            and self.ep_size > 1
-            and self.expert_tp_size == 1
-            and isinstance(self.fc2_latent_proj, nn.Identity)
-            and self._runs_lean_routed_ffn(True, flat.dtype)
-        ):
-            return False
-        hidden = shared_fn.args[0] if getattr(shared_fn, "args", None) else None
-        return isinstance(hidden, torch.Tensor) and self._runs_lean_shared_ffn(
-            getattr(self, self._shared_expert_attr), hidden
+            wire_width=self._wire_width(),
         )
 
-    def _dispatch_compute_combine_shared(
-        self,
-        flat: torch.Tensor,
-        experts: torch.Tensor,
-        weights: torch.Tensor,
-        input_dtype: torch.dtype,
-        orig_shape: torch.Size,
-        shared_fn,
-    ) -> torch.Tensor:
-        """With :meth:`_late_shared_applies`: the shared expert's forward without autograd on the side stream beside
-        the dispatch, its node created after the routed experts' (in :meth:`_compute_experts_grouped`), and the
-        combine's backward asynchronous with its wait left for the routed experts' backward."""
-        if not self._late_shared_applies(flat, shared_fn):
-            return super()._dispatch_compute_combine_shared(flat, experts, weights, input_dtype, orig_shape, shared_fn)
-        hidden = shared_fn.args[0]
-        shared = getattr(self, self._shared_expert_attr)
-        up, down = shared.up_proj.weight, shared.down_proj.weight
-        current = torch.cuda.current_stream()
-        side = _late_side_stream(flat.device)
-        side.wait_stream(current)
-        with torch.cuda.stream(side):
-            u, out = late_shared_ffn_forward(hidden, up, down)
-        self.__dict__["_late_shared"] = {"pending": PendingGradWait(), "args": (hidden, up, down, u, out)}
-        try:
-            routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
-            node = self.__dict__["_late_shared"].get("node")
-        finally:
-            self.__dict__["_late_shared"] = None
-        current.wait_stream(side)
-        u.record_stream(current)
-        out.record_stream(current)
-        if node is None:
-            # The routed experts never reached the lean node: the shared expert's node joins here, as the eager path's.
-            node = LateSharedFFN.apply(hidden, up, down, u, out)
-        return routed + node
+    def _wire_width(self) -> int:
+        """The DeepEP transport's padded row width where it pads (``HALO_EP_WIRE_OUTPUT``): the routed node then
+        writes its output and its rows' gradient at that width and the transport skips its padding copy; else 0."""
+        if self.ep_size <= 1 or not ep_wire_output_enabled():
+            return 0
+        return int(getattr(getattr(self.dispatcher, "backend", None), "wire_width", 0) or 0)
 
     def _resolve_expert_grad_divisor(self) -> int:
         """The data-parallel divide the post-backward sweep owes this rank's expert gradients, where it is that
@@ -333,7 +257,9 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
             return
         # The two tiles torch's grouped GEMM picks between, as the eager warm-up above runs them.
         for rows_per_expert in (1, GROUPED_MM_SMALL_TILE_DIM + 1):
-            warm_lean_routed_ffn(self.up_proj, self.down_proj, rows_per_expert, self.top_k, dtype)
+            warm_lean_routed_ffn(
+                self.up_proj, self.down_proj, rows_per_expert, self.top_k, dtype, wire_width=self._wire_width()
+            )
 
     def _shared_expert_output(self, hidden_states: torch.Tensor) -> torch.Tensor:
         shared = getattr(self, self._shared_expert_attr)

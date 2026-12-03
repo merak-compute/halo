@@ -1,29 +1,22 @@
-"""Nemotron-H's Triton kernels (the Mamba-2 scan and the gated norm) compiled on side threads while the weights load.
+"""Nemotron-H's Triton kernels compiled on side threads while the weights load, instead of inside the first step.
 
-Each kernel compiles on its first launch in a process, a second or so apiece, about fifteen of them one after the
-other inside the first training step otherwise. Every kernel is launched once, forward and backward, on zeros of the
-checkpoint's widths and in the layout a training forward hands it (the conv's channel-first output transposed, which
-a padding mask's multiply keeps), so Triton specializes them as the training launches do: every length the row
-measures is a multiple of 16, as this one is. A kernel this misses, or a failure here, costs nothing but the compile
-the first step would have paid anyway. Measured on one H100: a cold first mixer forward and backward took 8.7 s, and
-0.3 s after the warm-up.
+Every kernel is launched once, forward and backward, on zeros of the checkpoint's widths and in the layout a training
+forward hands it (the conv's channel-first output transposed), so Triton specializes them as the training launches
+do. A kernel this misses, or a failure here, costs only the compile the first step would have paid anyway. One H100:
+a cold first mixer forward and backward took 8.7 s, 0.3 s after the warm-up.
 """
 
 from __future__ import annotations
 
-import json
 import logging
 import os
-import subprocess
-import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from types import SimpleNamespace
 
 import torch
 
-from halo.env import mamba_kernel_warm_up_enabled, mamba_kernel_warm_up_separate_process
+from halo.env import mamba_kernel_warm_up_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -114,10 +107,10 @@ def _relu_squared_job(config, device: torch.device):
 
 
 def _lean_ffn_job(config, device: torch.device):
-    """The routed experts' fused backward kernel, on rows of the experts' intermediate width."""
+    """The routed experts' fused backward kernel and the wire-width gather, at the model's widths."""
 
     def lean_ffn() -> None:
-        from halo.env import nemotron_lean_ffn_enabled  # noqa: PLC0415
+        from halo.env import ep_wire_output_enabled, nemotron_lean_ffn_enabled  # noqa: PLC0415
         from halo.kernels import lean_expert_ffn  # noqa: PLC0415
 
         if not nemotron_lean_ffn_enabled():
@@ -137,14 +130,19 @@ def _lean_ffn_job(config, device: torch.device):
             1.0,
             BLOCK=lean_expert_ffn._BLOCK_M,
         )
+        hidden = getattr(config, "hidden_size", None)
+        top_k = getattr(config, "num_experts_per_tok", None)
+        if hidden and top_k and ep_wire_output_enabled():
+            from halo.distributed.expert_parallel.deepep.capacity import padded_wire_hidden  # noqa: PLC0415
+
+            lean_expert_ffn.warm_gather_reduce_wire(hidden, padded_wire_hidden(hidden), top_k, device, bf16)
         torch.cuda.synchronize(device)
 
     return lean_ffn
 
 
 def _routing_job(config, device: torch.device):
-    """The fused routing kernels, forward and backward, at the router's width and top-k with one selection bias (the
-    adopted native correction bias), as the EP layers launch them."""
+    """The fused routing kernels, forward and backward, at the router's width and top-k with one selection bias."""
 
     def routing() -> None:
         from halo.env import nemotron_fused_routing_enabled  # noqa: PLC0415
@@ -168,19 +166,9 @@ def _routing_job(config, device: torch.device):
     return routing
 
 
-def _jobs(config, device: torch.device) -> list:
-    return [
-        _scan_job(config, device),
-        _norm_job(config, device),
-        _relu_squared_job(config, device),
-        _lean_ffn_job(config, device),
-        _routing_job(config, device),
-    ]
-
-
 def _warm(config, device: torch.device) -> None:
     started = time.perf_counter()
-    jobs = _jobs(config, device)
+    jobs = [job(config, device) for job in (_scan_job, _norm_job, _relu_squared_job, _lean_ffn_job, _routing_job)]
 
     def guarded(job) -> None:
         try:
@@ -193,90 +181,24 @@ def _warm(config, device: torch.device) -> None:
     logger.info(f"Nemotron-H kernel warm-up: {len(jobs)} kernel families compiled in {time.perf_counter() - started:.1f} s.")
 
 
-_CONFIG_FIELDS = (
-    "mamba_num_heads",
-    "mamba_head_dim",
-    "n_groups",
-    "ssm_state_size",
-    "moe_intermediate_size",
-    "n_routed_experts",
-    "num_experts_per_tok",
-    "norm_topk_prob",
-)
-# The longest the first kernel call waits for a warm-up process before compiling in this one.
-_PROCESS_WAIT_SECONDS = 180.0
-_processes: list[subprocess.Popen] = []
-
-
 def start_nemotron_h_kernel_warm_up(model_config) -> None:
-    """Start compiling, once per process, for a CUDA process whose model has Mamba layers: in a Python process of its
-    own by default (``HALO_MAMBA_KERNEL_WARM_UP_PROCESS``), which fills the Triton disk cache this process then reads,
-    so the compile takes none of this process's interpreter while the weights load; else on a daemon thread."""
-    if _threads or _processes or not mamba_kernel_warm_up_enabled() or not torch.cuda.is_available():
+    """Start compiling on a daemon thread, once per process, for a CUDA process whose model has Mamba layers."""
+    if _threads or not mamba_kernel_warm_up_enabled() or not torch.cuda.is_available():
         return
     config = model_config.get_text_config() if hasattr(model_config, "get_text_config") else model_config
-    if not all(hasattr(config, name) for name in _CONFIG_FIELDS[:4]):
+    if not all(hasattr(config, name) for name in ("mamba_num_heads", "mamba_head_dim", "n_groups", "ssm_state_size")):
         return
-    # The launcher's local rank: the process may not have selected its device yet, and device 0 would take every
-    # rank's warm-up.
+    # The launcher's local rank: the process may not have selected its device yet.
     local_rank = os.environ.get("LOCAL_RANK")
     index = int(local_rank) % torch.cuda.device_count() if local_rank is not None else torch.cuda.current_device()
-    if mamba_kernel_warm_up_separate_process():
-        dims = {name: getattr(config, name, None) for name in _CONFIG_FIELDS}
-        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        env = dict(os.environ)
-        env["PYTHONPATH"] = os.pathsep.join(filter(None, (root, env.get("PYTHONPATH"))))
-        try:
-            _processes.append(
-                subprocess.Popen(
-                    [sys.executable, "-m", "halo.kernels.nemotron_h_warm_up", json.dumps({"device": index, **dims})],
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            )
-            return
-        except OSError as error:
-            logger.info(f"Nemotron-H kernel warm-up process did not start ({error}); warming on a thread.")
-    device = torch.device("cuda", index)
-    thread = threading.Thread(target=_warm, args=(config, device), daemon=True, name="nemotron-h-warm-up")
+    thread = threading.Thread(
+        target=_warm, args=(config, torch.device("cuda", index)), daemon=True, name="nemotron-h-warm-up"
+    )
     _threads.append(thread)
     thread.start()
 
 
 def join_nemotron_h_kernel_warm_up() -> None:
-    """Wait for a started warm-up, so the first step compiles nothing a side thread or process is half way through.
-    The model's patched forwards call it; the warm-up calls the kernels directly, never through them."""
+    """Wait for a started warm-up, so the first step compiles nothing a side thread is half way through."""
     if _threads and _threads[0].is_alive():
         _threads[0].join()
-    if _processes and _processes[0].returncode is None:
-        started = time.perf_counter()
-        try:
-            code = _processes[0].wait(timeout=_PROCESS_WAIT_SECONDS)
-        except subprocess.TimeoutExpired:
-            _processes[0].kill()
-            code = "killed"
-        logger.info(
-            f"Nemotron-H kernel warm-up process exited ({code}); the first kernel call waited "
-            f"{time.perf_counter() - started:.1f} s for it."
-        )
-
-
-def _main(argv: list[str]) -> int:
-    """The warm-up process: every kernel family once, one after the other, on the device the trainer's rank uses."""
-    spec = json.loads(argv[0])
-    config = SimpleNamespace(**{name: spec.get(name) for name in _CONFIG_FIELDS})
-    device = torch.device("cuda", int(spec["device"]))
-    torch.cuda.set_device(device)
-    failed = 0
-    for job in _jobs(config, device):
-        try:
-            job()
-        except Exception:  # noqa: BLE001 — the trainer compiles what this could not
-            failed += 1
-    return 1 if failed else 0
-
-
-if __name__ == "__main__":
-    sys.exit(_main(sys.argv[1:]))

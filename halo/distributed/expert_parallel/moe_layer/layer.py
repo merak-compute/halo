@@ -352,7 +352,6 @@ class EPMoELayerBase(
                 handle,
                 owner=self,
                 replay_value=self._replays_combined_value(),
-                pending_backward=self._combine_pending_backward(),
             )
 
         if self.expert_tp_size > 1:
@@ -371,11 +370,6 @@ class EPMoELayerBase(
         """Whether a checkpoint recompute of this layer is handed the first pass's combined output. A family whose
         recompute saves nothing computed from it returns False, and the output is not held between the passes."""
         return True
-
-    def _combine_pending_backward(self):
-        """A :class:`PendingGradWait` the combine's backward leaves its wait in, for a family whose expert backward
-        runs it before reading the gradient; None (the default) keeps the backward synchronous."""
-        return None
 
     def _rank_uniform_dispatch_input(self, flat: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         """``flat`` as a grad-requiring leaf when the experts train but no dispatch operand needs grad, so every rank

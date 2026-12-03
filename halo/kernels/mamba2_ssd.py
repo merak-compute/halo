@@ -20,15 +20,29 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from halo.env import mamba_fused_dt_prep_enabled, mamba_ssd_precision
+from halo.env import mamba_fused_dt_prep_enabled, mamba_ssd_backward_precision, mamba_ssd_precision
 from halo.models.attention.tensor_memo import TensorMemo
 
 CHUNK = 64
 _PN_BLOCK = 1024
 # Launch shapes of the two large backward kernels: the state dims one ``_chunk_bwd_bc`` program takes, and the warps.
 _BC_BLOCK_N = 64
-_BC_WARPS = 4
+# One H100, 16,384 tokens: _chunk_bwd_bc 2.53 ms at 4 warps and Triton's default pipelining, 1.53 at 8 warps and
+# one stage (the pipelined loads' shared memory held occupancy down).
+_BC_WARPS = 8
 _X_WARPS = 4
+# Software-pipelining depths (num_stages; None keeps Triton's default) of the backward and forward chunk kernels.
+_BC_STAGES = 1
+_X_STAGES = None
+_FWD_STAGES = None
+_FWD_WARPS = 4
+_PASS_WARPS = 4
+
+
+def _stages(value) -> dict:
+    return {} if value is None else {"num_stages": value}
+
+
 # torch's softplus threshold (beta 1): above it the input passes through.
 _SOFTPLUS_THRESHOLD = tl.constexpr(20.0)
 
@@ -37,6 +51,11 @@ def _precision() -> str:
     """``split`` and ``tf32x3`` keep the products at fp32's accuracy: against the PyTorch scan, 2e-7 on the output and
     5e-5 on the gradients at 4,096 tokens, the same as ``ieee``."""
     return mamba_ssd_precision()
+
+
+def _backward_precision() -> str:
+    """The backward kernels' (:func:`halo.env.mamba_ssd_backward_precision`)."""
+    return mamba_ssd_backward_precision()
 
 
 @triton.jit
@@ -481,15 +500,15 @@ def _scan_forward(x, dt, acs, decay, B, C, D, seg):
     )  # fmt: skip
     _chunk_state_fwd[(chunks, batch * heads)](
         x, B, dt, acs, seg, states, length, padded, chunks, *x.stride(), *B.stride(),
-        H=heads, G=groups, P=head_dim, N=state, Q=CHUNK, PREC=prec, num_warps=4,
+        H=heads, G=groups, P=head_dim, N=state, Q=CHUNK, PREC=prec, num_warps=_FWD_WARPS, **_stages(_FWD_STAGES),
     )  # fmt: skip
     pn = head_dim * state
     _state_pass_fwd[(batch * heads, pn // _PN_BLOCK)](
-        states, decay, chunks, H=heads, PN=pn, BLOCK=_PN_BLOCK, num_warps=4
+        states, decay, chunks, H=heads, PN=pn, BLOCK=_PN_BLOCK, num_warps=_PASS_WARPS
     )
     _chunk_scan_fwd[(chunks, batch * heads)](
         x, C, cb, dt, acs, seg, states, D, y, length, padded, chunks, *x.stride(), *C.stride(),
-        H=heads, G=groups, P=head_dim, N=state, Q=CHUNK, PREC=prec, num_warps=4,
+        H=heads, G=groups, P=head_dim, N=state, Q=CHUNK, PREC=prec, num_warps=_FWD_WARPS, **_stages(_FWD_STAGES),
     )  # fmt: skip
     return y, cb, states
 
@@ -500,18 +519,18 @@ def _scan_backward(dy, x, dt, acs, decay, B, C, D, seg, cb, states):
     groups, state = B.shape[2:]
     padded = acs.shape[1]
     chunks = padded // CHUNK
-    prec = _precision()
+    prec = _backward_precision()
     dy = dy.contiguous().float()
     dstates = torch.empty_like(states)
     _dstate_local_bwd[(chunks, batch * heads)](
         dy, C, acs, seg, dstates, length, padded, chunks, *C.stride(),
-        H=heads, G=groups, P=head_dim, N=state, Q=CHUNK, PREC=prec, num_warps=4,
+        H=heads, G=groups, P=head_dim, N=state, Q=CHUNK, PREC=prec, num_warps=_FWD_WARPS, **_stages(_FWD_STAGES),
     )  # fmt: skip
     pn = head_dim * state
     blocks = pn // _PN_BLOCK
     ddecay = torch.empty(batch, chunks, heads, blocks, device=x.device, dtype=torch.float32)
     _state_pass_bwd[(batch * heads, blocks)](
-        dstates, states, decay, ddecay, chunks, H=heads, PN=pn, BLOCK=_PN_BLOCK, num_warps=4
+        dstates, states, decay, ddecay, chunks, H=heads, PN=pn, BLOCK=_PN_BLOCK, num_warps=_PASS_WARPS
     )
     dx = torch.empty(x.shape, device=x.device, dtype=x.dtype)
     ddt = torch.empty_like(dt)
@@ -520,7 +539,7 @@ def _scan_backward(dy, x, dt, acs, decay, B, C, D, seg, cb, states):
     _chunk_bwd_x[(chunks, batch * heads)](
         x, dy, B, cb, dt, acs, seg, dstates, D, dx, ddt, dacs, dd, length, padded, chunks,
         *x.stride(), *B.stride(),
-        H=heads, G=groups, P=head_dim, N=state, Q=CHUNK, PREC=prec, num_warps=_X_WARPS,
+        H=heads, G=groups, P=head_dim, N=state, Q=CHUNK, PREC=prec, num_warps=_X_WARPS, **_stages(_X_STAGES),
     )  # fmt: skip
     db = torch.empty(B.shape, device=x.device, dtype=B.dtype)
     dc = torch.empty(C.shape, device=x.device, dtype=C.dtype)
@@ -530,6 +549,7 @@ def _scan_backward(dy, x, dt, acs, decay, B, C, D, seg, cb, states):
         x, dy, B, C, dt, acs, seg, states, dstates, db, dc, dacs_state, length, padded, chunks, batch,
         *x.stride(), *B.stride(), *C.stride(),
         H=heads, G=groups, P=head_dim, N=state, Q=CHUNK, BN=block_n, PREC=prec, num_warps=_BC_WARPS,
+        **_stages(_BC_STAGES),
     )  # fmt: skip
     dacs = dacs + dacs_state.sum(0)
     return dx, ddt, dacs, ddecay, db, dc, dd

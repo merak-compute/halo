@@ -16,7 +16,7 @@ from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unp
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
 
-from halo.env import wide_head_loss_enabled
+from halo.env import trained_rows_head_enabled, wide_head_loss_enabled
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.kernels.wide_head_loss import wide_head_cross_entropy
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
@@ -175,10 +175,18 @@ def _wide_head_loss(
         shift_labels = F.pad(labels, (0, 1), value=LABEL_IGNORE_INDEX)[..., 1:]
     hidden = hidden_states.reshape(-1, hidden_states.shape[-1])
     targets = shift_labels.reshape(-1).to(hidden.device)
+    trained = targets != LABEL_IGNORE_INDEX
+    if trained_rows_head_enabled():
+        # Only the rows that predict a trained token go through the head: an ignored row adds zero to the loss, to
+        # the accuracy and to the weight's gradient, and its hidden state's gradient is zero, which the gather's
+        # backward writes. One host read of the count a step; all rows (or none) keep the plain call.
+        positions = trained.nonzero().squeeze(1)
+        if 0 < positions.numel() < targets.numel():
+            hidden, targets = hidden.index_select(0, positions), targets.index_select(0, positions)
     loss_sum, correct = wide_head_cross_entropy(hidden, model.lm_head.weight, targets, LABEL_IGNORE_INDEX)
     token_accuracy = None
     if kwargs.get("return_token_accuracy"):
-        token_accuracy = correct / (targets != LABEL_IGNORE_INDEX).sum().clamp_min(1)
+        token_accuracy = correct / trained.sum().clamp_min(1)
     return loss_sum / num_items, token_accuracy
 
 

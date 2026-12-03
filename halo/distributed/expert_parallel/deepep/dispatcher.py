@@ -19,16 +19,11 @@ from halo.distributed.expert_parallel.deepep.backends import (
     free_all_ep_buffers,
 )
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
-from halo.env import env_flag
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
 from halo.runtime.collectives import barrier
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
-
-# Diagnostics only: the early combine backward also runs the plain one and compares (``HALO_EP_EARLY_COMBINE_BWD_CHECK``).
-_EARLY_CHECK = env_flag("HALO_EP_EARLY_COMBINE_BWD_CHECK", False)
-_early_check_counts = [0, 0]
 
 # Dispatchers holding a claim, which teardown drops. Weak, so it follows each rank's garbage collector and never
 # decides which buffers are freed or in what order.
@@ -53,10 +48,19 @@ def _release_uninitialized_memory_fill() -> None:
             )
 
 
+def _wire_contiguous(backend, t: torch.Tensor) -> torch.Tensor:
+    """``t`` contiguous, unless the backend sends it as it lies (a row view at the wire width, written there by its
+    producer so the padding copy is skipped)."""
+    accepts = getattr(backend, "accepts_wire_view", None)
+    if accepts is not None and accepts(t):
+        return t
+    return t.contiguous()
+
+
 def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -> tuple[torch.Tensor, torch.Tensor]:
     """The gradient of a dispatch: a combine over the layout cached on ``ctx.handle``."""
     grad_x, grad_topk_weights = ctx.dispatcher.backend.dispatch_backward(
-        grad_recv_x.contiguous(), grad_recv_topk_weights, ctx.handle
+        _wire_contiguous(ctx.dispatcher.backend, grad_recv_x), grad_recv_topk_weights, ctx.handle
     )
     if grad_x.dtype != ctx.input_dtype:
         grad_x = grad_x.to(ctx.input_dtype)
@@ -94,47 +98,22 @@ class DeepEPDispatchFunction(torch.autograd.Function):
         return grad_x, None, grad_topk_weights, None
 
 
-class PendingGradWait:
-    """Where an async combine backward leaves the wait its gradient's one reader runs before reading it."""
-
-    __slots__ = ("wait",)
-
-    def __init__(self):
-        self.wait = None
-
-    def run(self) -> None:
-        wait, self.wait = self.wait, None
-        if wait is not None:
-            wait()
-
-
 class DeepEPCombineFunction(torch.autograd.Function):
-    """DeepEP combine; its backward is a dispatch reusing the layout ``handle`` carries. With ``pending`` the backward
-    launches that dispatch without the compute stream waiting for it and leaves the wait in ``pending``, for the
-    gradient's one reader to run: autograd's next nodes (a shared expert's backward) run beside the dispatch."""
+    """DeepEP combine; its backward is a dispatch reusing the layout ``handle`` carries."""
 
     @staticmethod
-    def forward(ctx, x: torch.Tensor, topk_weights: torch.Tensor, handle: object, dispatcher, pending=None):
-        x = x.contiguous()
+    def forward(ctx, x: torch.Tensor, topk_weights: torch.Tensor, handle: object, dispatcher):
+        x = _wire_contiguous(dispatcher.backend, x)
         topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
         combined_x = dispatcher.backend.combine_forward(x, topk_weights, handle)
         ctx.dispatcher = dispatcher
         ctx.handle = handle
         ctx.input_dtype = x.dtype
-        ctx.pending = pending
         return combined_x
 
     @staticmethod
     def backward(ctx, grad_combined_x):
-        pending, ctx.pending = ctx.pending, None
-        launch = getattr(ctx.dispatcher.backend, "combine_backward_launch", None)
-        if pending is not None and launch is not None:
-            grad_x, pending.wait = launch(grad_combined_x.contiguous(), ctx.handle)
-            if grad_x.dtype != ctx.input_dtype:
-                pending.run()
-                grad_x = grad_x.to(ctx.input_dtype)
-            return grad_x, None, None, None, None
-        return _combine_backward(ctx, grad_combined_x), None, None, None, None
+        return _combine_backward(ctx, grad_combined_x), None, None, None
 
 
 class ReplayDispatchFunction(torch.autograd.Function):
@@ -194,13 +173,6 @@ class ReplayCombineFunction(torch.autograd.Function):
             grad_x = finish()
             if grad_x.dtype != ctx.input_dtype:
                 grad_x = grad_x.to(ctx.input_dtype)
-            if _EARLY_CHECK:
-                # Every rank runs the check, so the extra dispatch pairs across the group.
-                reference = _combine_backward(ctx, grad_combined_x)
-                _early_check_counts[0] += 1
-                _early_check_counts[1] += int(not torch.equal(reference, grad_x))
-                if _early_check_counts[0] % 23 == 0 and is_global_main_process():
-                    logger.info(f"Early combine backward check: {_early_check_counts[1]} of {_early_check_counts[0]} differ")
             return grad_x, None, None, None, None, None
         return _combine_backward(ctx, grad_combined_x), None, None, None, None, None
 
@@ -292,7 +264,6 @@ class DeepEPDispatcher:
         *,
         owner: nn.Module,
         replay_value: bool = True,
-        pending_backward: PendingGradWait | None = None,
     ) -> torch.Tensor:
         """Combine expert outputs back to their tokens' positions; the identity in no-op mode. Replayed under
         ``owner`` in a recompute like :meth:`dispatch`, since the combine writes the same shared buffer. With
@@ -303,7 +274,7 @@ class DeepEPDispatcher:
             return x
         scope = active_recompute_scope()
         if scope is None:
-            return DeepEPCombineFunction.apply(x, topk_weights, handle, self, pending_backward)
+            return DeepEPCombineFunction.apply(x, topk_weights, handle, self)
         slot = scope.slot(owner, "combine")
         if scope.is_recompute:
             cached = slot["combined"]

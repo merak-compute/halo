@@ -59,6 +59,55 @@ def _routed_bwd_kernel(u_ptr, z_ptr, w_ptr, du_ptr, h_ptr, gw_ptr, width, scale,
     tl.store(gw_ptr + row, tl.where(w != 0.0, total / w, 0.0))
 
 
+# The source row count follows the dispatch; the widths are the model's, one binary for every step.
+@triton.jit(do_not_specialize=["n_src"])
+def _gather_reduce_wire_kernel(
+    src_ptr, weight_ptr, inv_map_ptr, out_ptr, n_src, hidden, out_stride,
+    TOP_K: tl.constexpr, HAS_WEIGHT: tl.constexpr, BLOCK_H: tl.constexpr,
+):  # fmt: skip
+    """``moe_permute._gather_reduce_kernel``'s sums, the same fp32 adds in the same order, written into rows of
+    ``out_stride`` columns: the real ``hidden`` columns, then zeros up to the row's end."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    col_mask = cols < hidden
+    acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    for k in tl.static_range(TOP_K):
+        src_row = tl.load(inv_map_ptr + row * TOP_K + k)
+        valid = src_row < n_src
+        vals = tl.load(src_ptr + src_row * hidden + cols, mask=col_mask & valid, other=0.0).to(tl.float32)
+        if HAS_WEIGHT:
+            vals = vals * tl.load(weight_ptr + src_row, mask=valid, other=0.0).to(tl.float32)
+        acc += vals
+    tl.store(out_ptr + row * out_stride + cols, acc.to(out_ptr.dtype.element_ty), mask=cols < out_stride)
+
+
+def gather_reduce_rows_wire(
+    src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tensor | None, wire_width: int
+) -> torch.Tensor:
+    """:func:`halo.kernels.moe_permute.gather_reduce_rows`, the same values, as the leading ``hidden`` columns of
+    rows ``wire_width`` wide whose padding is zero: the DeepEP transport sends that buffer without a padding copy."""
+    hidden = src.shape[-1]
+    if wire_width <= hidden or not src.is_cuda:
+        return gather_reduce_rows(src, inv_map, weight)
+    n_out, top_k = inv_map.shape
+    out = torch.empty((n_out, wire_width), device=src.device, dtype=src.dtype)
+    if n_out:
+        src = src.contiguous()
+        _gather_reduce_wire_kernel[(n_out, triton.cdiv(wire_width, _UNPERMUTE_BLOCK_H))](
+            src,
+            weight.contiguous() if weight is not None else src,
+            inv_map.contiguous(),
+            out,
+            src.shape[0],
+            hidden,
+            wire_width,
+            TOP_K=top_k,
+            HAS_WEIGHT=weight is not None,
+            BLOCK_H=_UNPERMUTE_BLOCK_H,
+        )
+    return out[:, :hidden]
+
+
 def _relu_squared(u: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(u)
     launch_relu_squared_fwd(u, out)
@@ -79,7 +128,17 @@ class LeanRoutedFFN(torch.autograd.Function):
 
     @staticmethod
     def forward(
-        ctx, tokens, weights, up, down, sorted_token_idx, inv_map, offs, skip_output, weight_grad_scale, pending=None
+        ctx,
+        tokens,
+        weights,
+        up,
+        down,
+        sorted_token_idx,
+        inv_map,
+        offs,
+        skip_output,
+        weight_grad_scale,
+        wire_width=0,
     ):
         offs = offs.to(torch.int32)
         sorted_rows = tokens.index_select(0, sorted_token_idx)
@@ -87,20 +146,16 @@ class LeanRoutedFFN(torch.autograd.Function):
         # Intermediates, so held on the node and dropped by the backward.
         ctx.sorted_rows, ctx.u = sorted_rows, u
         ctx.weight_grad_scale = float(weight_grad_scale)
-        # The combine's async backward leaves its wait here: run before ``grad_out`` is read.
-        ctx.pending = pending
+        ctx.wire_width = int(wire_width)
         ctx.save_for_backward(weights, up, down, sorted_token_idx, inv_map, offs)
         if skip_output:
             return tokens.new_empty((inv_map.shape[0], down.shape[-1]))
         expert_out = F.grouped_mm(_relu_squared(u), down, offs=offs)
-        return gather_reduce_rows(expert_out, inv_map, weights.contiguous())
+        return gather_reduce_rows_wire(expert_out, inv_map, weights.contiguous(), ctx.wire_width)
 
     @staticmethod
     @torch.autograd.function.once_differentiable
     def backward(ctx, grad_out):
-        pending, ctx.pending = ctx.pending, None
-        if pending is not None:
-            pending.run()
         weights, up, down, sorted_token_idx, inv_map, offs = ctx.saved_tensors
         sorted_rows, u = ctx.sorted_rows, ctx.u
         ctx.sorted_rows = ctx.u = None
@@ -145,7 +200,9 @@ class LeanRoutedFFN(torch.autograd.Function):
         if needs_tokens:
             # The rows' gradient takes the scale back out in the reduce that sums each row's slots.
             unscale = None if scale == 1.0 else torch.full((n_sorted,), 1.0 / scale, device=du.device, dtype=du.dtype)
-            grad_tokens = gather_reduce_rows(F.grouped_mm(du, up.transpose(-2, -1), offs=offs), inv_map, unscale)
+            grad_tokens = gather_reduce_rows_wire(
+                F.grouped_mm(du, up.transpose(-2, -1), offs=offs), inv_map, unscale, ctx.wire_width
+            )
         return (
             grad_tokens,
             grad_weights.to(weights.dtype) if needs_weights else None,
@@ -199,48 +256,34 @@ def lean_routed_ffn(
     *,
     skip_output: bool = False,
     weight_grad_scale: float = 1.0,
-    pending=None,
+    wire_width: int = 0,
 ):
     """``weight_grad_scale``, a power of two, multiplies the gradients of ``up`` and ``down`` and no other: with
-    ``1 / d`` they are the unscaled gradients divided by ``d``, bit for bit short of bf16's underflow. ``pending``
-    (a ``PendingGradWait``) is run before the backward reads its incoming gradient."""
+    ``1 / d`` they are the unscaled gradients divided by ``d``, bit for bit short of bf16's underflow. With
+    ``wire_width`` above the hidden width the output and the rows' gradient are zero-padded rows that wide
+    (:func:`gather_reduce_rows_wire`)."""
     return LeanRoutedFFN.apply(
-        tokens, weights, up, down, sorted_token_idx, inv_map, offs, skip_output, weight_grad_scale, pending
+        tokens, weights, up, down, sorted_token_idx, inv_map, offs, skip_output, weight_grad_scale, wire_width
     )
-
-
-class LateSharedFFN(torch.autograd.Function):
-    """:class:`LeanDenseFFN`'s node over a forward already run without autograd (``u`` and ``out``, on a side stream
-    beside the dispatch): created after the routed experts' node and before the combine's, so autograd runs its
-    backward after it has launched the combine's backward and before the routed experts' backward. The backward is
-    :class:`LeanDenseFFN`'s, on the same operands."""
-
-    @staticmethod
-    def forward(ctx, x, up, down, u, out):
-        ctx.u = u
-        ctx.save_for_backward(x, up, down)
-        return out.view_as(out)
-
-    @staticmethod
-    @torch.autograd.function.once_differentiable
-    def backward(ctx, grad_out):
-        grad_x, grad_up, grad_down, _ = LeanDenseFFN.backward(ctx, grad_out)
-        return grad_x, grad_up, grad_down, None, None
-
-
-def late_shared_ffn_forward(x, up, down):
-    """``(u, out)`` of :class:`LeanDenseFFN`'s forward, without autograd."""
-    with torch.no_grad():
-        u = F.linear(x, up)
-        return u, F.linear(_relu_squared(u), down)
 
 
 def lean_dense_ffn(x, up, down, *, skip_output: bool = False):
     return LeanDenseFFN.apply(x, up, down, skip_output)
 
 
+def warm_gather_reduce_wire(hidden: int, wire_width: int, top_k: int, device: torch.device, dtype: torch.dtype) -> None:
+    """Compile and load :func:`gather_reduce_rows_wire`'s kernel at the model's widths, weighted, as both of the
+    routed node's calls launch it. Zeros, drawn from no generator."""
+    if wire_width <= hidden:
+        return
+    src = torch.zeros((2, hidden), device=device, dtype=dtype)
+    inv_map = torch.full((1, top_k), 2, dtype=torch.long, device=device)
+    inv_map[0, 0] = 0
+    gather_reduce_rows_wire(src, inv_map, torch.zeros(2, device=device, dtype=dtype), wire_width)
+
+
 def warm_lean_routed_ffn(
-    up: torch.Tensor, down: torch.Tensor, rows_per_expert: int, top_k: int, dtype: torch.dtype
+    up: torch.Tensor, down: torch.Tensor, rows_per_expert: int, top_k: int, dtype: torch.dtype, wire_width: int = 0
 ) -> None:
     """One forward and backward over zero rows, ``rows_per_expert`` for each expert of ``up``, in the layout a
     dispatch hands over: every kernel the node launches compiles and loads before the first dispatch. Call with grad
@@ -254,6 +297,6 @@ def warm_lean_routed_ffn(
     inv_map = torch.full((rows, top_k), rows, dtype=torch.long, device=device)
     inv_map[:, 0] = sorted_token_idx
     offs = torch.arange(1, experts + 1, device=device, dtype=torch.int32) * rows_per_expert
-    out = lean_routed_ffn(tokens, weights, up, down, sorted_token_idx, inv_map, offs)
+    out = lean_routed_ffn(tokens, weights, up, down, sorted_token_idx, inv_map, offs, wire_width=wire_width)
     trainable = [tensor for tensor in (tokens, weights, up, down) if tensor.requires_grad]
     torch.autograd.grad(out.sum(), trainable, allow_unused=True)

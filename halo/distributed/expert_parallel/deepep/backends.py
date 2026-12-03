@@ -429,31 +429,30 @@ class _ElasticBackend(DeepEPBackend):
 
         return finish
 
-    def combine_backward_launch(self, grad_combined_x, handle):
-        """:meth:`combine_backward_async`, handing back ``(the result, its wait)`` at once: the result's rows arrive on
-        DeepEP's stream, so nothing may read it before the wait has run on the reading stream."""
-        padded = self._pad(grad_combined_x.contiguous())
-        grad_x, _, _, _, event = self.buffer.dispatch(
-            padded,
-            handle=handle,
-            num_sms=self._resolved_num_sms,
-            num_qps=DEEPEP_NUM_QPS,
-            async_with_compute_stream=True,
-            allocate_on_comm_stream=False,
-        )
-        keep = [padded, grad_x]
+    @property
+    def wire_width(self) -> int:
+        """The padded width a producer may write its rows at (:meth:`accepts_wire_view`), or 0 where none is padded."""
+        return self._padded_hidden if self._needs_pad else 0
 
-        def wait():
-            event.current_stream_wait()
-            keep.clear()
-
-        return self._slice(grad_x), wait
+    def accepts_wire_view(self, t: torch.Tensor) -> bool:
+        """Whether ``t`` is the leading ``hidden`` columns of rows laid out at the wire width, in storage that holds
+        every row's padding: such a tensor goes on the wire as it lies, without the padding copy. Its padding columns
+        are carried and sliced off, never read into a real column: the dispatch copies rows and the combine sums them
+        column by column."""
+        if not self._needs_pad or t.dim() != 2 or t.shape[-1] != self._d.hidden_dim or t.shape[0] == 0:
+            return False
+        if t.stride(1) != 1 or t.stride(0) != self._padded_hidden:
+            return False
+        needed = (t.storage_offset() + t.shape[0] * self._padded_hidden) * t.element_size()
+        return t.untyped_storage().nbytes() >= needed
 
     def _pad(self, t: torch.Tensor) -> torch.Tensor:
         """Zero-pad the feature dim to the wire width in one kernel: a concatenation with a cached zero block (a copy
-        and a fill otherwise, as ``F.pad`` makes too)."""
+        and a fill otherwise, as ``F.pad`` makes too). A wire view (:meth:`accepts_wire_view`) is widened in place."""
         if not self._needs_pad:
             return t
+        if self.accepts_wire_view(t):
+            return t.as_strided((t.shape[0], self._padded_hidden), (self._padded_hidden, 1))
         rows = t.numel() // t.shape[-1] if t.shape[-1] else 0
         zeros = _zero_block(rows, self._padded_hidden - self._d.hidden_dim, t.dtype, t.device)
         return torch.cat([t, zeros.view(*t.shape[:-1], zeros.shape[-1])], dim=-1)

@@ -154,6 +154,13 @@ def wide_head_loss_enabled() -> bool:
     return env_flag("HALO_WIDE_HEAD_LOSS", True)
 
 
+def trained_rows_head_enabled() -> bool:
+    """Whether that wide-chunk head projects only the rows whose shifted label is trained (a completions-only run
+    ignores every prompt token), gathered before the head and scattered back by the gather's backward; off, every
+    row is projected and an ignored one contributes zeros."""
+    return env_flag("HALO_HEAD_TRAINED_ROWS", True)
+
+
 def fused_relu_squared_enabled() -> bool:
     """Whether Nemotron-H's expert and shared-expert ``relu²`` runs as one kernel a pass
     (``halo/kernels/relu_squared.py``); off, the eager ReLU and square."""
@@ -181,14 +188,6 @@ def mamba_kernel_warm_up_enabled() -> bool:
     """Whether Nemotron-H's Triton kernels compile on side threads while the weights load
     (``halo/kernels/nemotron_h_warm_up.py``) instead of inside the first training step."""
     return env_flag("HALO_MAMBA_KERNEL_WARM_UP", True)
-
-
-def mamba_kernel_warm_up_separate_process() -> bool:
-    """Whether that warm-up runs in a Python process of its own, filling the Triton disk cache the trainer reads;
-    off (the default), a thread of the trainer's. Measured on 8x H100 at 2,048 tokens with a cold cache: step 1 at
-    48.9 s with the thread, 54.0 s with the process (the trainer still waited ~4 s for it), 44.7 s with no warm-up
-    needed (the kernels off)."""
-    return env_flag("HALO_MAMBA_KERNEL_WARM_UP_PROCESS", False)
 
 
 def mamba_fused_norm_enabled() -> bool:
@@ -239,11 +238,11 @@ def ep_early_combine_backward_enabled() -> bool:
     return env_flag("HALO_EP_EARLY_COMBINE_BWD", True)
 
 
-def ep_late_shared_node_enabled() -> bool:
-    """Whether an unchecked Nemotron-H MoE layer runs its shared expert's forward without autograd beside the dispatch
-    and creates its node after the routed experts', so the combine's backward (asynchronous) runs beside the shared
-    expert's backward (``halo/distributed/expert_parallel/families/nemotron_h.py``)."""
-    return env_flag("HALO_EP_LATE_SHARED_NODE", False)
+def ep_wire_output_enabled() -> bool:
+    """Whether Nemotron-H's lean routed experts write their output and their rows' gradient as rows at DeepEP's padded
+    wire width (zero padding), which the transport then sends without its padding copy
+    (``halo/kernels/lean_expert_ffn.py``, ``gather_reduce_rows_wire``)."""
+    return env_flag("HALO_EP_WIRE_OUTPUT", True)
 
 
 def recompute_output_grads_enabled() -> bool:
@@ -265,6 +264,15 @@ def mamba_ssd_precision() -> str:
     accuracy), ``ieee`` (fp32 on the FMA units, 25x slower) or ``tf32`` (about 1e-4 off)."""
     value = (os.environ.get("HALO_MAMBA_SSD_PRECISION") or "split").strip().lower()
     return value if value in ("split", "ieee", "tf32x3", "tf32") else "split"
+
+
+def mamba_ssd_backward_precision() -> str:
+    """The products' precision in the scan's backward kernels (``HALO_MAMBA_SSD_BWD_PRECISION``), the same choices;
+    ``tf32`` by default: one tensor-core pass per product where ``split`` takes two or three. The gradients those
+    kernels write for ``x``, ``B``, ``C`` and the time step are stored in bf16, whose rounding (2^-9) is four times
+    tf32's (2^-11); the forward, whose output the loss reads, keeps :func:`mamba_ssd_precision`."""
+    value = (os.environ.get("HALO_MAMBA_SSD_BWD_PRECISION") or "tf32").strip().lower()
+    return value if value in ("split", "ieee", "tf32x3", "tf32") else "tf32"
 
 
 def watchdog_bounded_seconds() -> float:
