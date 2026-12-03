@@ -9,6 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.distributed.grad_reduce import early_grad_reducer
 from halo.env import (
     ep_early_combine_backward_enabled,
     ep_wire_output_enabled,
@@ -166,7 +167,15 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
                 and grad.is_contiguous()
             ):
                 self.dispatcher.prelaunch_combine_backward(self, grad.view(-1, grad.shape[-1]))
+        if early_grad_reducer.armed and self.training and torch.is_grad_enabled() and hidden_states.requires_grad:
+            # The input's gradient is complete once the router's, the shared expert's and the dispatch's backward have
+            # run, each parameter's gradient accumulated before it: this layer's router and replicated gradients are
+            # then final for the step, and their all-reduce may start.
+            hidden_states.register_hook(self._hand_over_dp_averaged_grads)
         return super().forward(hidden_states, **kwargs)
+
+    def _hand_over_dp_averaged_grads(self, _grad: torch.Tensor) -> None:
+        early_grad_reducer.add_layer([param for _name, param in self._dp_averaged_named_params() if param.requires_grad])
 
     def _skips_recompute_output(self) -> bool:
         """Inside a checkpoint recompute whose values past the up projections nothing reads."""

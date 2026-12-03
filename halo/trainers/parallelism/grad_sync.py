@@ -15,7 +15,7 @@ from halo.distributed.fsdp import (
     fsdp2_param_groups,
     reject_unfinished_fsdp2_backward,
 )
-from halo.distributed.grad_reduce import agree_grad_presence, reduce_grads_bucketed
+from halo.distributed.grad_reduce import agree_grad_presence, early_grad_reducer, reduce_grads_bucketed
 from halo.distributed.mesh import MeshDim, mesh_dim_names, tp_group
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, per_head_norm_param_names
 from halo.runtime.ranks import is_global_main_process
@@ -192,8 +192,10 @@ class GradientSyncMixin:
             if ep_cfg.sweeps_router_grads:
                 # The router hook's SUM over the DP scope and divide, in a few collectives for every layer's tensors.
                 averaged = agree_grad_presence(self._ep_dp_averaged_params(), ep_cfg.dp_scope_group)
+                # Less what the layers sent out during the backward (``_arm_early_dp_reduce``), written back here.
+                sent = early_grad_reducer.finish()
                 reduce_grads_bucketed(
-                    [param.grad for param in averaged],
+                    [param.grad for param in averaged if id(param.grad) not in sent],
                     op=dist.ReduceOp.SUM,
                     divisor=ep_cfg.stage_world_size,
                     group=ep_cfg.dp_scope_group,
@@ -228,6 +230,39 @@ class GradientSyncMixin:
         replica_grads = [p.grad._local_tensor for p in agree_grad_presence(replica_params, replica_group)]
         reduce_grads_bucketed(replica_grads, op=dist.ReduceOp.AVG, group=replica_group, fp32=fp32)
         return False
+
+    def _arm_early_dp_reduce(self) -> None:
+        """Before a training step's forward: let the EP layers send their router and shared-expert gradients out
+        during the backward, a few layers a collective (``EarlyGradReducer``), where the post-backward sweep is the
+        one-group router sweep and this backward is the optimizer step's only one. The sweep collects them. Every
+        rank decides alike: the conditions read the run's configuration and the step's place in its window."""
+        from halo.env import ep_early_dp_reduce_layers  # noqa: PLC0415
+
+        ep_cfg = self._ep_config
+        layers_per_launch = ep_early_dp_reduce_layers()
+        if (
+            ep_cfg is None
+            or not layers_per_launch
+            or not ep_cfg.runs_post_backward_sweep
+            or ep_cfg.sweep_reduces_across_replicas
+            or not ep_cfg.sweeps_router_grads
+            or self.args.gradient_accumulation_steps != 1
+            or not self.accelerator.sync_gradients
+            or self._pp_runner is not None
+            or not self.model.training
+        ):
+            return
+        layers = [layer for layer in self._ep_layers() if hasattr(layer, "_hand_over_dp_averaged_grads")]
+        if not layers or len(layers) != len(self._ep_layers()):
+            return
+        early_grad_reducer.arm(
+            op=dist.ReduceOp.SUM,
+            divisor=ep_cfg.stage_world_size,
+            group=ep_cfg.dp_scope_group,
+            fp32=ep_cfg.fp32_grad_reduce,
+            total_layers=len(layers),
+            layers_per_launch=layers_per_launch,
+        )
 
     def _ep_dp_averaged_params(self) -> list[nn.Parameter]:
         """Every EP layer's trainable router and replicated parameters, in module order, the same on every rank; read

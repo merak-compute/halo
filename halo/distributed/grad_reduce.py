@@ -141,23 +141,8 @@ def _finish_flat_chunk(pending: _PendingChunk, *, divisor: float | None) -> None
         offset += n
 
 
-def reduce_grads_bucketed(
-    grads: list[torch.Tensor],
-    *,
-    op: dist.ReduceOp = dist.ReduceOp.SUM,
-    divisor: float | None = None,
-    group: dist.ProcessGroup | None = None,
-    fp32: bool = False,
-    while_in_flight: Callable[[], None] | None = None,
-) -> None:
-    """Reduce many gradients in few collectives per dtype, numerically identical to :func:`reduce_grad` per tensor.
-    Every rank of ``group`` must pass matching shapes in the same order so chunk boundaries line up.
-    ``while_in_flight`` runs once, after the first collectives are launched and before any is waited on (or at once
-    without gradients): device work it queues that reads none of ``grads`` runs beside the transfer."""
-    if not grads:
-        if while_in_flight is not None:
-            while_in_flight()
-        return
+def _bucket_chunks(grads: list[torch.Tensor]) -> list[list[torch.Tensor]]:
+    """``grads`` in chunks of one dtype each, in order, of at most :data:`BUCKET_MAX_BYTES`."""
     by_dtype: dict[torch.dtype, list[torch.Tensor]] = defaultdict(list)
     for grad in grads:
         by_dtype[grad.dtype].append(grad)
@@ -176,6 +161,114 @@ def reduce_grads_bucketed(
             chunk_numel += grad.numel()
         if chunk:
             chunks.append(chunk)
+    return chunks
+
+
+class EarlyGradReducer:
+    """Bucketed all-reduces started while a backward is still running, for gradients that are final before it ends.
+
+    A layer hands over its parameters once nothing later in the backward adds to their gradients
+    (:meth:`add_layer`); every ``layers_per_launch`` layers their gradients go out as :func:`reduce_grads_bucketed`
+    would send them (the same flat buffer, ``fp32`` upcast, collective, divide and write-back per element), without
+    the compute stream waiting: the transfer runs beside the layers still to run backward. The chunks in flight are
+    written back when the next ones launch, by which time the transfer has finished, and the rest in
+    :meth:`finish`, which the post-backward sweep calls and which names the gradients already reduced.
+
+    Every rank must arm alike and hand over the same layers in the same order: the launches are collectives. A
+    parameter without a gradient gets a zero one, as :func:`agree_grad_presence` gives it wherever a peer holds one."""
+
+    def __init__(self):
+        self._config: tuple | None = None
+        self._waiting: list[torch.Tensor] = []
+        self._waiting_layers = 0
+        self._seen_layers = 0
+        self._inflight: list[_PendingChunk] = []
+        self._reduced: list[torch.Tensor] = []
+
+    @property
+    def armed(self) -> bool:
+        return self._config is not None
+
+    def arm(
+        self,
+        *,
+        op: dist.ReduceOp,
+        divisor: float | None,
+        group: dist.ProcessGroup | None,
+        fp32: bool,
+        total_layers: int,
+        layers_per_launch: int,
+    ) -> None:
+        """Start a step: a state left by a step that never reached :meth:`finish` is completed and dropped first."""
+        self.finish()
+        self._config = (op, divisor, group, fp32, total_layers, max(1, layers_per_launch))
+
+    def add_layer(self, params: list[torch.nn.Parameter]) -> None:
+        if self._config is None:
+            return
+        _op, _divisor, _group, _fp32, total_layers, layers_per_launch = self._config
+        for param in params:
+            if param.grad is None:
+                param.grad = torch.zeros_like(param)
+            self._waiting.append(param.grad)
+        self._waiting_layers += 1
+        self._seen_layers += 1
+        if self._waiting_layers >= layers_per_launch or self._seen_layers >= total_layers:
+            self._launch()
+
+    def _launch(self) -> None:
+        op, _divisor, group, fp32, _total, _per_launch = self._config
+        # The chunks launched a few layers ago have arrived by now: their write-back waits on nothing.
+        self._finish_inflight()
+        with torch.profiler.record_function("grad_sync.reduce_early"):
+            for chunk in _bucket_chunks(self._waiting):
+                self._inflight.append(_launch_flat_chunk(chunk, op=op, group=group, fp32=fp32))
+        self._reduced.extend(self._waiting)
+        self._waiting = []
+        self._waiting_layers = 0
+
+    def _finish_inflight(self) -> None:
+        divisor = self._config[1]
+        for pending in self._inflight:
+            _finish_flat_chunk(pending, divisor=divisor)
+        self._inflight = []
+
+    def finish(self) -> set[int]:
+        """COLLECTIVE wait. Write back what is in flight and disarm; returns the ``id`` of every gradient tensor
+        reduced since :meth:`arm` (held until here, so no id was reused). Gradients handed over but not launched are
+        left to the caller's own reduce."""
+        if self._config is None:
+            return set()
+        self._finish_inflight()
+        reduced = {id(grad) for grad in self._reduced}
+        self._config = None
+        self._waiting, self._reduced = [], []
+        self._waiting_layers = self._seen_layers = 0
+        return reduced
+
+
+# One per process: the EP layers hand their parameters to it from their backward, the trainer arms and finishes it.
+early_grad_reducer = EarlyGradReducer()
+
+
+def reduce_grads_bucketed(
+    grads: list[torch.Tensor],
+    *,
+    op: dist.ReduceOp = dist.ReduceOp.SUM,
+    divisor: float | None = None,
+    group: dist.ProcessGroup | None = None,
+    fp32: bool = False,
+    while_in_flight: Callable[[], None] | None = None,
+) -> None:
+    """Reduce many gradients in few collectives per dtype, numerically identical to :func:`reduce_grad` per tensor.
+    Every rank of ``group`` must pass matching shapes in the same order so chunk boundaries line up.
+    ``while_in_flight`` runs once, after the first collectives are launched and before any is waited on (or at once
+    without gradients): device work it queues that reads none of ``grads`` runs beside the transfer."""
+    if not grads:
+        if while_in_flight is not None:
+            while_in_flight()
+        return
+    chunks = _bucket_chunks(grads)
 
     with torch.profiler.record_function("grad_sync.reduce_bucketed"):
         inflight: list[_PendingChunk] = []

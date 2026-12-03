@@ -245,6 +245,14 @@ def ep_wire_output_enabled() -> bool:
     return env_flag("HALO_EP_WIRE_OUTPUT", True)
 
 
+def ep_early_dp_reduce_layers() -> int:
+    """How many Nemotron-H MoE layers' router and shared-expert gradients go out together in one bucketed all-reduce
+    while the backward is still running, as soon as those layers have run theirs
+    (``halo/distributed/grad_reduce.py``, ``EarlyGradReducer``): the transfer then runs beside the rest of the
+    backward instead of after it, inside the clip. ``0`` leaves them all to the post-backward sweep."""
+    return env_non_negative_int("HALO_EP_EARLY_DP_REDUCE_LAYERS", 4)
+
+
 def recompute_output_grads_enabled() -> bool:
     """Whether the reentrant checkpoint hands a recompute its outputs' gradients (for the early combine backward)."""
     return ep_early_combine_backward_enabled()
