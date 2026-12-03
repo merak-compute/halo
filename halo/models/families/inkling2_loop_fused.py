@@ -10,6 +10,7 @@ attention, a trained weight the kernels hold frozen, a dtype other than bf16) ru
 from __future__ import annotations
 
 import functools
+import gc
 import logging
 import threading
 import time
@@ -21,8 +22,10 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as loop_modeling
 from halo.env import (
     inkling2_band_attention_enabled,
     inkling2_checkpoint_plan_enabled,
+    inkling2_cuda_graphs_enabled,
     inkling2_fused_enabled,
     inkling2_fused_head_enabled,
+    inkling2_padded_head_enabled,
 )
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, inkling2_relative_flex_attention
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -737,6 +740,97 @@ def _head_covers(model, labels, logits_to_keep, pixel_values, kwargs) -> bool:
     )
 
 
+class _TextStack(torch.nn.Module):
+    """The embedding and the text decoder of a composite Inkling-2-Mini, ``input_ids -> last hidden state``, as one
+    module for :func:`torch.cuda.make_graphed_callables`; positions are the fixed ``arange`` of the shape."""
+
+    def __init__(self, composite, position_ids: torch.Tensor):
+        super().__init__()
+        self.embedding = composite.get_input_embeddings()
+        self.text = composite.language_model
+        self.position_ids = position_ids
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        embeds = self.embedding(input_ids)
+        return self.text(inputs_embeds=embeds, position_ids=self.position_ids, use_cache=False).last_hidden_state
+
+
+_GRAPHED: dict = {}
+_GRAPHS_OFF: list[str] = []
+# A captured shape's activations stay in its graph pool for the run; past this many tokens a step is device-bound.
+_GRAPH_MAX_TOKENS = 4096
+
+
+def _graph_position_ids(batch: int, length: int, device: torch.device) -> torch.Tensor:
+    """``arange`` positions for every row, known to hold one document: no convolution tap crosses a start."""
+    from halo.models.families.inkling2 import _CROSSING_TAPS_ATTR  # noqa: PLC0415
+
+    positions = torch.arange(length, device=device).unsqueeze(0).expand(batch, -1).contiguous()
+    setattr(positions, _NO_TAPS_ATTR, True)
+    if batch == 1:
+        setattr(positions, _CROSSING_TAPS_ATTR, {})
+    return positions
+
+
+def _release_graphs() -> None:
+    """Drop the captured graphs and return their pool. A graphed module's forward closure refers back to the module,
+    so only the cycle collector frees it, and with it the pool's activations."""
+    if _GRAPHED:
+        _GRAPHED.clear()
+        gc.collect()
+        torch.cuda.empty_cache()
+        # The step's peak began with the pool held: the next shape's checkpoint plan measures from here.
+        torch.cuda.reset_peak_memory_stats()
+
+
+def _graphed_stack(model, input_ids, kwargs):
+    """A graphed ``input_ids -> last hidden state`` for this batch, or None for the eager forward. Only for a shape
+    whose checkpoint plan keeps every decoder call (no checkpoint to replay), a step bound by the host (few tokens),
+    and a batch with no padding; the capture is held to the eager forward of the same batch bit for bit."""
+    if _GRAPHS_OFF or not inkling2_cuda_graphs_enabled():
+        return None
+    if input_ids is None or input_ids.dim() != 2 or not input_ids.is_cuda:
+        return None
+    batch, length = input_ids.shape
+    key = (batch, length)
+    if _GRAPHED and key not in _GRAPHED:
+        # Another shape: its graph pool would sit in this shape's memory plan.
+        _release_graphs()
+    if key not in _PLAN.final or _PLAN.plans.get(key) != _PLAN.total or _PLAN.total == 0:
+        return None
+    if batch * length > _GRAPH_MAX_TOKENS:
+        return None
+    benign = {"attention_mask", "use_cache", "output_attentions", "output_hidden_states", "return_dict"}
+    if any(name not in benign for name, value in kwargs.items() if value is not None):
+        return None
+    if kwargs.get("output_attentions") or kwargs.get("output_hidden_states"):
+        return None
+    mask = kwargs.get("attention_mask")
+    if mask is not None and not bool(mask.bool().all()):
+        return None
+    graphed = _GRAPHED.get(key)
+    if graphed is not None:
+        return graphed
+    try:
+        stack = _TextStack(model.model, _graph_position_ids(batch, length, input_ids.device))
+        sample = input_ids.clone()
+        graphed = torch.cuda.make_graphed_callables(stack, (sample,), num_warmup_iters=3)
+        with torch.no_grad():
+            eager = model.model(input_ids=input_ids, position_ids=stack.position_ids, use_cache=False).last_hidden_state
+            replayed = graphed(input_ids)
+            agrees = torch.equal(eager, replayed)
+        if not agrees:
+            raise RuntimeError("the captured forward differs from the eager one")
+    except Exception as error:  # noqa: BLE001 - any capture problem keeps the eager step
+        _GRAPHS_OFF.append(f"{type(error).__name__}: {error}")
+        logger.warning(f"Inkling-2-Mini CUDA graphs off: {_GRAPHS_OFF[0][:300]}")
+        _release_graphs()
+        return None
+    logger.info(f"Inkling-2-Mini decoder captured as CUDA graphs at batch x length {key}")
+    _GRAPHED[key] = graphed
+    return graphed
+
+
 def _install_flce_backward_without_sync() -> None:
     """Liger's fused linear cross-entropy backward skips scaling its stored gradient when ``grad_output`` equals 1.0,
     which it tests with ``torch.equal`` against a new device tensor: a host sync at the start of every backward, which
@@ -798,27 +892,40 @@ def _head_forward(upstream):
         kwargs.pop("logits_to_keep", None)
         shift_labels = kwargs.pop("shift_labels", None)
         num_items_in_batch = kwargs.pop("num_items_in_batch", None)
-        outputs = self.model(input_ids=input_ids, pixel_values=pixel_values, **kwargs)
+        graphed = _graphed_stack(self, input_ids, kwargs) if pixel_values is None else None
+        if graphed is not None:
+            hidden = graphed(input_ids)
+            outputs = None
+        else:
+            outputs = self.model(input_ids=input_ids, pixel_values=pixel_values, **kwargs)
+            hidden = outputs.last_hidden_state
         text = self.config.get_text_config()
-        result = LigerForCausalLMLoss(
-            hidden_states=outputs.last_hidden_state,
-            lm_head_weight=self.lm_head.weight,
-            labels=labels,
-            shift_labels=shift_labels,
-            hidden_size=self.lm_head.weight.shape[-1],
-            num_items_in_batch=num_items_in_batch,
-            final_logit_softcapping=text.final_logit_softcapping,
-            return_token_accuracy=True,
-        )
-        loss, _, token_accuracy, *_ = unpack_cross_entropy_result(result)
+        if shift_labels is None and num_items_in_batch is None and inkling2_padded_head_enabled():
+            from halo.kernels.inkling2_padded_head import padded_head_cross_entropy  # noqa: PLC0415
+
+            loss, token_accuracy = padded_head_cross_entropy(
+                hidden, self.lm_head.weight, labels, text.final_logit_softcapping
+            )
+        else:
+            result = LigerForCausalLMLoss(
+                hidden_states=hidden,
+                lm_head_weight=self.lm_head.weight,
+                labels=labels,
+                shift_labels=shift_labels,
+                hidden_size=self.lm_head.weight.shape[-1],
+                num_items_in_batch=num_items_in_batch,
+                final_logit_softcapping=text.final_logit_softcapping,
+                return_token_accuracy=True,
+            )
+            loss, _, token_accuracy, *_ = unpack_cross_entropy_result(result)
         return LigerMoeCausalLMOutputWithPast(
             loss=loss,
             aux_loss=None,
             token_accuracy=token_accuracy,
             logits=None,
             cache=getattr(outputs, "cache", None),
-            hidden_states=outputs.hidden_states,
-            attentions=outputs.attentions,
+            hidden_states=getattr(outputs, "hidden_states", None),
+            attentions=getattr(outputs, "attentions", None),
             router_logits=getattr(outputs, "router_logits", None),
         )
 
@@ -828,7 +935,9 @@ def _head_forward(upstream):
 
 def install_inkling2_loop_fused() -> None:
     """Wrap Inkling-2-Mini's decoder layers, residual reads and expert combine; idempotent, and re-wraps a class whose
-    forward another patch replaced since."""
+    forward another patch replaced since. Runs before every model load, so a previous launch's captured graphs, which
+    hold its model and their pool, are dropped before the next model is built."""
+    _release_graphs()
     if not inkling2_fused_enabled():
         return
     for name, params in (

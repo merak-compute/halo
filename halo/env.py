@@ -143,6 +143,19 @@ def inkling2_band_attention_enabled() -> bool:
     return env_flag("HALO_INKLING2_BAND_ATTENTION", True)
 
 
+def inkling2_padded_head_enabled() -> bool:
+    """Whether Inkling-2-Mini's fused head runs its GEMMs on a 64-aligned zero-padded copy of the frozen head weight in
+    2,048-row chunks, with Liger's cross-entropy kernel on the unpadded columns (``halo/kernels/inkling2_padded_head.py``).
+    """
+    return env_flag("HALO_INKLING2_PADDED_HEAD", True)
+
+
+def inkling2_cuda_graphs_enabled() -> bool:
+    """Whether Inkling-2-Mini's embedding and decoder run as captured CUDA graphs (forward and backward) at a short,
+    unpadded shape whose decoder calls all keep their activations (``halo/models/families/inkling2_loop_fused.py``)."""
+    return env_flag("HALO_INKLING2_CUDA_GRAPHS", True)
+
+
 def inkling2_checkpoint_plan_enabled() -> bool:
     """Whether Inkling-2-Mini's checkpointed decoder calls keep their activations, the last calls first, where a
     measured first step shows the device holds them (``halo/models/families/inkling2_loop_fused.py``)."""
