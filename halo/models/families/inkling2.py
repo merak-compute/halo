@@ -13,7 +13,9 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
-from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
+from halo.env import inkling2_fused_kernels_enabled
+from halo.kernels import inkling2_fused as fused
+from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, lazy_relative_logits
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.segment_markers import positions_restart
@@ -31,6 +33,9 @@ UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2Loo
 # whether a row restarts.
 _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
 _RESTARTS_ATTR = "_inkling2_restarts"
+# Read once: whether the residuals, the message gates and the short convolutions run their fused kernels
+# (``halo/kernels/inkling2_fused.py``) on CUDA; ``HALO_INKLING2_FUSED_KERNELS=0`` keeps the eager chains below.
+_FUSED_KERNELS = inkling2_fused_kernels_enabled()
 
 
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -49,7 +54,11 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
     """Each position's queries attend over its block states, as two matmuls and a softmax over the blocks. Under SDPA the
     memory-efficient kernel's backward holds a gradient tile of a whole query block per position, three times this peak
     at Inkling-2-Small's width; upstream's attention interface runs the eager attention for this family, the same two
-    matmuls."""
+    matmuls. On CUDA the whole read is one fused kernel, forward and backward."""
+    if _FUSED_KERNELS:
+        queries = self.query.float().view(-1, block_states.shape[-1])
+        if fused.can_fuse_block_residual(block_states, partial_block_states, queries):
+            return fused.block_residual(block_states, partial_block_states, queries, self.norm.eps).unbind(-2)
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]
@@ -68,7 +77,15 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
 
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
     """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
-    inputs against the weights it pins to fp32, which the run dtype casts."""
+    inputs against the weights it pins to fp32, which the run dtype casts. On CUDA the two norms and the concatenation
+    are one kernel and the two ``tanh`` and the blend another, around the same three projections."""
+    if _FUSED_KERNELS and fused.can_fuse_message_gate(hidden_states, message):
+        gate_hidden_states = self.down_proj(
+            fused.norm_cat(hidden_states, message, self.norm.eps, self.down_proj.weight.dtype)
+        )
+        forget_logits = self.forget_gate_proj(gate_hidden_states.to(self.forget_gate_proj.weight.dtype))
+        message_logits = self.message_gate_proj(gate_hidden_states.to(self.message_gate_proj.weight.dtype))
+        return fused.gate_blend(forget_logits, message_logits, hidden_states, message)
     hidden_states, message = hidden_states.float(), message.float()
     gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1)
     gate_hidden_states = self.down_proj(gate_hidden_states.to(self.down_proj.weight.dtype)).float()
@@ -81,6 +98,10 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
     pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
     which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads."""
+    if _FUSED_KERNELS:
+        queries = self.query[loop_layer_idx].float()
+        if fused.can_fuse_block_residual(block_states, partial_block_states, queries):
+            return fused.block_residual(block_states, partial_block_states, queries, self.norm.eps)
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]
@@ -121,6 +142,11 @@ def _relative_position_bias_forward(upstream):
         relative_states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
         relative_states = self.norm(relative_states, position_ids)
         # relative_states: [batch, q_len, num_heads, d_rel] -> [batch, num_heads, q_len, rel_extent]
+        # On CUDA the attention function takes the two factors and builds the product where it reads it: the plane
+        # is ten hidden-state row sets a layer call would otherwise hold for its backward.
+        logits = lazy_relative_logits(relative_states, self.proj)
+        if logits is not None:
+            return logits
         return (relative_states @ self.proj).transpose(1, 2)
 
     return forward
@@ -211,6 +237,15 @@ def _short_convolution_forward(upstream):
     def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
         if not taps:
+            if (
+                _FUSED_KERNELS
+                and cache is None
+                and kwargs.get("seq_idx") is None
+                and self.conv1d.bias is None
+                and fused.can_fuse_short_conv(hidden_states, self.conv1d.weight, conv_mask)
+            ):
+                # One kernel for the taps, the residual and the scale, and one for their backward.
+                return fused.short_conv(hidden_states, self.conv1d.weight, conv_mask)
             return upstream(
                 self,
                 hidden_states,
@@ -274,6 +309,105 @@ def _dynamic_short_convolution_forward(upstream):
     return forward
 
 
+_POSITION_SCALE_ATTR = "_inkling2_position_scales"
+
+
+def _position_scale(log_scale, position_ids: torch.Tensor, batch: int) -> torch.Tensor:
+    """``Inkling2LogScale``'s per-token factor as ``[batch * seq]`` fp32, cached on the forward's ``position_ids``."""
+    key = (batch, float(log_scale.log_scaling_alpha), float(log_scale.log_scaling_n_floor))
+    cache = getattr(position_ids, _POSITION_SCALE_ATTR, None)
+    if cache is None:
+        cache = {}
+        setattr(position_ids, _POSITION_SCALE_ATTR, cache)
+    scale = cache.get(key)
+    if scale is None:
+        with torch.no_grad():
+            scale = 1.0 + log_scale.log_scaling_alpha * torch.log(
+                ((position_ids + 1).float() / log_scale.log_scaling_n_floor).clamp(min=1.0)
+            )
+            scale = scale.expand(batch, -1).reshape(-1).contiguous()
+        cache[key] = scale
+    return scale
+
+
+def _scaled_l2_clip_forward(upstream):
+    """The per-head scale and L2 clip of a projection as one kernel (and one for its backward)."""
+
+    def forward(self, hidden_states, position_ids=None):
+        if _FUSED_KERNELS and fused.can_fuse_head_norm(hidden_states, self.scale):
+            return fused.head_norm(hidden_states, fused.NORM_L2_CLIP, scale=self.scale, threshold=self.threshold)
+        return upstream(self, hidden_states, position_ids)
+
+    return forward
+
+
+def _l2_clip_forward(upstream):
+    def forward(self, hidden_states):
+        if _FUSED_KERNELS and fused.can_fuse_head_norm(hidden_states, None):
+            return fused.head_norm(hidden_states, fused.NORM_L2_CLIP, threshold=self.threshold)
+        return upstream(self, hidden_states)
+
+    return forward
+
+
+def _log_scaled_l2_clip_forward(upstream):
+    """The scale, the clip, the rounding and the per-token log scale of a full-attention projection in one kernel."""
+
+    def forward(self, hidden_states, position_ids):
+        if (
+            _FUSED_KERNELS
+            and isinstance(position_ids, torch.Tensor)
+            and hidden_states.dim() == 4
+            and position_ids.dim() == 2
+            and position_ids.shape[-1] == hidden_states.shape[1]
+            and position_ids.shape[0] in (1, hidden_states.shape[0])
+            and fused.can_fuse_head_norm(hidden_states, self.scale)
+        ):
+            return fused.head_norm(
+                hidden_states,
+                fused.NORM_L2_CLIP,
+                scale=self.scale,
+                position_scale=_position_scale(self.log_scale, position_ids, hidden_states.shape[0]),
+                threshold=self.l2_clip.threshold,
+            )
+        return upstream(self, hidden_states, position_ids)
+
+    return forward
+
+
+def _unweighted_rms_norm_forward(upstream):
+    """The per-head norm of the value projection as one kernel; a width the kernel does not tile runs upstream."""
+
+    def forward(self, hidden_states):
+        if _FUSED_KERNELS and fused.can_fuse_head_norm(hidden_states, None):
+            return fused.head_norm(hidden_states, fused.NORM_RMS, eps=self.eps)
+        return upstream(self, hidden_states)
+
+    return forward
+
+
+def _gated_output_projection_forward(upstream):
+    """``linear(attn * sigmoid(gate_proj(hidden)))``, the fp32 product in one kernel."""
+
+    def forward(self, attn_output, hidden_states):
+        if not _FUSED_KERNELS:
+            return upstream(self, attn_output, hidden_states)
+        gate = self.gate_proj(hidden_states)
+        if fused.can_fuse_gated_output(attn_output, gate):
+            return self.linear(fused.gated_output(attn_output, gate))
+        return self.linear((attn_output.float() * torch.sigmoid(gate.float())).to(attn_output.dtype))
+
+    return forward
+
+
+_FUSED_FORWARDS = (
+    ("ScaledL2Clip", _scaled_l2_clip_forward),
+    ("L2Clip", _l2_clip_forward),
+    ("LogScaledL2Clip", _log_scaled_l2_clip_forward),
+    ("UnweightedRMSNorm", _unweighted_rms_norm_forward),
+    ("GatedOutputProjection", _gated_output_projection_forward),
+)
+
 _CONVOLUTION_PARAMETERS = ("self", "hidden_states", "dynamic_input", "cache", "conv_mask", "cache_offset", "kwargs")
 
 
@@ -323,6 +457,11 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     for name in decoder_layers:
         layer = cls(name)
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
+    if _FUSED_KERNELS:
+        for name, wrap in _FUSED_FORWARDS:
+            target = getattr(modeling, f"{prefix}{name}", None)
+            if target is not None:
+                patch_layer_forward(target, wrap(target.forward))
 
 
 def apply_inkling2_patches() -> None:
@@ -349,7 +488,3 @@ def apply_inkling2_patches() -> None:
     # FSDP2 wrap's forward-input cast would round them to the run dtype at every looped layer, so it is left off.
     for name in ("SlidingLoopDecoderLayer", "FullLoopDecoderLayer"):
         setattr(getattr(inkling2_loop_modeling, f"Inkling2Loop{name}"), FP32_INTERLAYER_RESIDUAL_ATTR, True)
-    # Mini's per-token elementwise chains as fused kernels, over the patched forwards above (HALO_INKLING2_FUSED).
-    from halo.models.families.inkling2_loop_fused import install_inkling2_loop_fused  # noqa: PLC0415
-
-    install_inkling2_loop_fused()

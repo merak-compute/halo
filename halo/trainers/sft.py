@@ -24,6 +24,7 @@ from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config, resolve_ctor_positions
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator, reject_multi_document_collator
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
+from halo.trainers.lean_sft_step import LeanSFTStep
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
@@ -129,6 +130,9 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
     # False for a subclass whose own loss records none of the loss metrics below: their per-log flush would be a
     # world collective carrying nothing.
     RECORDS_LOSS_METRICS: ClassVar[bool] = True
+    # Resolved at the first training step, once ``train()`` has set the model up.
+    _lean_step: LeanSFTStep | None = None
+    _lean_step_resolved: bool = False
 
     def __init__(self, *args, **kwargs):
         _replace_chunked_nll_loss_type(get_ctor_config(args, kwargs, _CTOR_POSITIONS))
@@ -177,6 +181,26 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             self._loss_metrics["train" if training else "eval"], outputs, inputs, labels, cp_shard, training=training
         )
         return (loss, outputs) if return_outputs else loss
+
+    def train(self, *args, **kwargs):
+        """Training, then the lean step's captured graphs released: their memory pool would outlive the run."""
+        try:
+            return super().train(*args, **kwargs)
+        finally:
+            if self._lean_step is not None:
+                self._lean_step.release()
+
+    def _lean_training_step(self, model, inputs, num_items_in_batch):
+        """The lean step where it covers the run and the batch (``halo/trainers/lean_sft_step.py``). This class only:
+        a subclass's loss is its own."""
+        if type(self) is not DistributedSFTTrainer:
+            return None
+        if not self._lean_step_resolved:
+            self._lean_step_resolved = True
+            self._lean_step = LeanSFTStep.build(self)
+        if self._lean_step is None:
+            return None
+        return self._lean_step.training_step(self, model, inputs, num_items_in_batch)
 
     def _add_trl_forward_inputs(self, inputs, prediction_loss_only: bool | None) -> None:
         """The forward inputs ``SFTTrainer.compute_loss`` adds: router logits where TRL weighs the aux loss and, under

@@ -35,7 +35,9 @@ class _GroupedMMFunction(Function):
     def forward(ctx, mat_a, mat_b, offs):
         if offs is not None:
             offs = offs.to(torch.int32)
-        ctx.save_for_backward(mat_a, mat_b, offs)
+        # Only the weight gradient reads ``mat_a``: over frozen experts (LoRA elsewhere, frozen banks) the activation
+        # is not kept, which is 12 hidden-widths per routed token of an Inkling-2-Mini layer call.
+        ctx.save_for_backward(mat_a if ctx.needs_input_grad[1] else None, mat_b, offs)
         return F.grouped_mm(mat_a, mat_b, offs=offs)
 
     @staticmethod

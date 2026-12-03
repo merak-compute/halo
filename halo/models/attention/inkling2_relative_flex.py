@@ -15,6 +15,8 @@ from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_bloc
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from halo.env import inkling2_fused_kernels_enabled
+
 logger = logging.getLogger(__name__)
 
 INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
@@ -22,6 +24,14 @@ INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
 # Set on the forward's ``position_ids``, so every layer and the checkpoint recompute share the masks and they are freed
 # with the forward.
 _BLOCK_MASKS_ATTR = "_inkling2_relative_flex_block_masks"
+
+# Set on the forward's ``position_ids``: whether every row is one document from position 0.
+_WHOLE_ROWS_ATTR = "_inkling2_whole_rows"
+# Set on the stand-in :func:`lazy_relative_logits` returns: the ``(relative_states, proj)`` whose product the compact
+# relative logits are.
+_RELATIVE_FACTORS_ATTR = "_inkling2_relative_factors"
+# Read once: whether rows of one unpadded document take the hand-written kernels (``HALO_INKLING2_FUSED_KERNELS``).
+_FAST_KERNELS = inkling2_fused_kernels_enabled()
 
 # Inkling-2-Mini's are transformers' copies of Inkling 2's, classes of their own.
 _ATTENTION_CLASSES = (
@@ -234,9 +244,105 @@ def inkling2_relative_flex_attention(
     return out.transpose(1, 2).contiguous(), None
 
 
+def lazy_relative_logits(relative_states: torch.Tensor, proj: torch.Tensor) -> torch.Tensor | None:
+    """A stand-in for the compact ``[batch, heads, q_len, rel_extent]`` logits ``relative_states @ proj`` (states
+    ``[batch, q_len, heads, d_rel]``) that holds no memory and carries the two factors, for
+    :func:`inkling2_relative_attention` alone to read: its kernels build the product where they use it, and any other
+    path it takes builds it once. ``None`` where the logits must be built here (off CUDA, the fast kernels off, a
+    trained ``proj``)."""
+    if not _FAST_KERNELS or not relative_states.is_cuda or proj.requires_grad or relative_states.dim() != 4:
+        return None
+    batch, length, heads, _ = relative_states.shape
+    stand_in = relative_states.new_zeros(()).expand(batch, heads, length, proj.shape[-1])
+    setattr(stand_in, _RELATIVE_FACTORS_ATTR, (relative_states, proj))
+    return stand_in
+
+
+def _holds_whole_rows(position_ids: torch.Tensor | None, batch: int, length: int) -> bool:
+    """Whether every batch row is one document from position 0 (``position_ids`` counts up from 0, as the model builds
+    it for unpacked rows). Cached on the forward's ``position_ids``: one host read per forward."""
+    if position_ids is None:
+        return True
+    cached = getattr(position_ids, _WHOLE_ROWS_ATTR, None)
+    if cached is None:
+        cached = False
+        if position_ids.dim() == 2 and position_ids.shape[1] == length and position_ids.shape[0] in (1, batch):
+            index = torch.arange(length, device=position_ids.device, dtype=position_ids.dtype)
+            cached = bool((position_ids == index).all())
+        setattr(position_ids, _WHOLE_ROWS_ATTR, cached)
+    return cached
+
+
+def inkling2_relative_attention(
+    module: torch.nn.Module,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    scaling: float,
+    dropout: float = 0.0,
+    sliding_window: int | None = None,
+    position_bias: torch.Tensor | None = None,
+    sinks: torch.Tensor | None = None,
+    position_ids: torch.Tensor | None = None,
+    **kwargs,
+) -> tuple[torch.Tensor, None]:
+    """The attention the family's layers call: the hand-written kernels of ``halo/kernels/inkling2_attention.py`` for
+    unpadded rows of one document each (every batch row and head in one launch, the relative logits read in place),
+    and :func:`inkling2_relative_flex_attention` for every other call (padding, packed documents, a KV-cache decode
+    step, the vision tower, fp32)."""
+    factors = None if position_bias is None else getattr(position_bias, _RELATIVE_FACTORS_ATTR, None)
+    if factors is not None:
+        relative_states, relative_proj = factors
+        if (
+            attention_mask is None
+            and not dropout
+            and sinks is not None
+            and query.dim() == 4
+            and key.shape[2] == query.shape[2]
+            and sinks.dim() == 4
+            and _holds_whole_rows(position_ids, query.shape[0], query.shape[2])
+        ):
+            from halo.kernels import inkling2_attention as fast  # noqa: PLC0415 — Triton loads with the first call
+
+            # Token-major, the layout the projections were made in: these are the tensors under the layers'
+            # transposes. The kernels read the logits reversed along the distance axis.
+            query_rows, key_rows, value_rows, states, sink_rows = (
+                tensor if tensor.is_contiguous() else tensor.contiguous()
+                for tensor in (
+                    query.transpose(1, 2),
+                    key.transpose(1, 2),
+                    value.transpose(1, 2),
+                    relative_states,
+                    sinks.squeeze(-1).transpose(1, 2),
+                )
+            )
+            reversed_proj = relative_proj.flip(-1)
+            if fast.can_fuse_relative_attention(query_rows, key_rows, value_rows, states, reversed_proj, sink_rows):
+                attended = fast.relative_attention(
+                    query_rows, key_rows, value_rows, states, reversed_proj, sink_rows, scaling, sliding_window
+                )
+                return attended, None
+        position_bias = (relative_states @ relative_proj).transpose(1, 2)
+    return inkling2_relative_flex_attention(
+        module,
+        query,
+        key,
+        value,
+        attention_mask,
+        scaling,
+        dropout=dropout,
+        sliding_window=sliding_window,
+        position_bias=position_bias,
+        sinks=sinks,
+        position_ids=position_ids,
+        **kwargs,
+    )
+
+
 def register_inkling2_relative_flex() -> str:
     if INKLING2_RELATIVE_FLEX not in ALL_ATTENTION_FUNCTIONS:
-        ALL_ATTENTION_FUNCTIONS.register(INKLING2_RELATIVE_FLEX, inkling2_relative_flex_attention)
+        ALL_ATTENTION_FUNCTIONS.register(INKLING2_RELATIVE_FLEX, inkling2_relative_attention)
         ALL_MASK_ATTENTION_FUNCTIONS.register(INKLING2_RELATIVE_FLEX, inkling2_relative_flex_mask)
         logger.info(
             f"Registered attention '{INKLING2_RELATIVE_FLEX}': Inkling 2's relative logits and sinks on compiled "
