@@ -15,12 +15,18 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
-from halo.env import fused_relu_squared_enabled, mamba_fused_norm_enabled, mamba_triton_scan_enabled
+from halo.env import (
+    fused_relu_squared_enabled,
+    mamba_fused_norm_enabled,
+    mamba_triton_scan_enabled,
+    recompute_skip_outputs_enabled,
+)
 from halo.kernels import gated_rms_norm, mamba2_ssd
 from halo.kernels.relu_squared import is_relu_squared_activation, relu_squared
 from halo.kernels.nemotron_h_warm_up import join_nemotron_h_kernel_warm_up
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.recompute_skip import install_output_skip
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
@@ -225,6 +231,9 @@ def _patch_mamba_mixer() -> None:
         original_init(self, config, *args, **kwargs)
         # Upstream clamps at ``time_step_min``; both engines apply (0, inf) whether a release declares it or not.
         self.time_step_limit = tuple(config.time_step_limit)
+        # The mixer returns ``out_proj``'s output to the block's residual add.
+        if recompute_skip_outputs_enabled():
+            install_output_skip(self.out_proj)
 
     @functools.wraps(original_forward)
     def forward(self, *args, **kwargs):
@@ -260,6 +269,22 @@ def _patch_gated_norm() -> None:
         return original_forward(self, hidden_states, gate)
 
     norm_cls.forward = forward
+
+
+def _patch_output_skips() -> None:
+    """The attention's ``o_proj`` and the MLP's (the MoE's shared expert's) ``down_proj`` take the recompute skip of
+    ``halo/models/recompute_skip.py``: their outputs reach the block's residual add through the MoE's routed sum at
+    most, which keeps neither operand."""
+    for cls, attr in ((nemotron_modeling.NemotronHAttention, "o_proj"), (nemotron_modeling.NemotronHMLP, "down_proj")):
+        original_init = cls.__init__
+
+        def __init__(self, *args, __original=original_init, __attr=attr, **kwargs):
+            __original(self, *args, **kwargs)
+            if recompute_skip_outputs_enabled():
+                install_output_skip(getattr(self, __attr, None))
+
+        functools.update_wrapper(__init__, original_init)
+        cls.__init__ = __init__
 
 
 def _patch_mlp() -> None:
@@ -377,6 +402,7 @@ def apply_nemotron_h_patches() -> None:
     _patch_mamba_mixer()
     _patch_gated_norm()
     _patch_mlp()
+    _patch_output_skips()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     if is_global_main_process():

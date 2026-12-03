@@ -196,6 +196,46 @@ def mamba_fused_norm_enabled() -> bool:
     return env_flag("HALO_MAMBA_FUSED_NORM", True)
 
 
+def mamba_fused_dt_prep_enabled() -> bool:
+    """Whether the Triton scan's time-step preparation (bias add, softplus, clamp, ``dt * A``, its chunk cumsum and the
+    decay a chunk's state keeps) runs as one kernel each way inside the scan's autograd node
+    (``halo/kernels/mamba2_ssd.py``), the same ops in the same order, instead of about fifteen PyTorch ops forward and
+    twenty backward per Mamba layer."""
+    return env_flag("HALO_MAMBA_FUSED_DT_PREP", True)
+
+
+def fsdp_layers_per_unit(default: int) -> int:
+    """Decoder layers per FSDP2 shard group under ZeRO-2 (``halo/distributed/fsdp.py``), ``HALO_FSDP_LAYERS_PER_UNIT``
+    where set: fewer groups, fewer hooks and collectives a step."""
+    return env_positive_int("HALO_FSDP_LAYERS_PER_UNIT", default)
+
+
+def nemotron_fused_routing_enabled() -> bool:
+    """Whether Nemotron-H's EP layers run the routing after the router's fp32 logits (sigmoid, the selection bias,
+    top-k, gather, renormalization, scaling) as one Triton kernel each way (``halo/kernels/sigmoid_topk.py``)."""
+    return env_flag("HALO_NEMOTRON_FUSED_ROUTING", True)
+
+
+def ep_early_combine_backward_enabled() -> bool:
+    """Whether a checkpointed Nemotron-H MoE layer starts its combine's backward (a DeepEP dispatch of the layer
+    output's gradient) on DeepEP's stream as its recompute begins, beside the recompute, instead of after it; the
+    reentrant checkpoint then hands the recompute the outputs' gradients."""
+    return env_flag("HALO_EP_EARLY_COMBINE_BWD", True)
+
+
+def recompute_output_grads_enabled() -> bool:
+    """Whether the reentrant checkpoint hands a recompute its outputs' gradients (for the early combine backward)."""
+    return ep_early_combine_backward_enabled()
+
+
+def recompute_skip_outputs_enabled() -> bool:
+    """Whether a checkpoint recompute skips the forward of a block's last projections (Nemotron-H's Mamba
+    ``out_proj``, attention ``o_proj`` and shared-expert ``down_proj``), whose values the recompute's backward never
+    reads: their autograd node keeps the input and weight and computes the same two gradient GEMMs
+    (``halo/models/recompute_skip.py``)."""
+    return env_flag("HALO_RECOMPUTE_SKIP_OUTPUTS", True)
+
+
 def mamba_ssd_precision() -> str:
     """The products' precision in those kernels: ``split`` (the default: a bf16-born operand whole and the other as
     two tf32 parts, fp32 to within the PyTorch scan's own rounding), ``tf32x3`` (three tf32 products each, the same

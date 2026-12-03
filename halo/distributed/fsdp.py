@@ -219,7 +219,9 @@ def _layer_units(
 
 
 def layers_per_shard_group(reshard_after_forward: bool) -> int:
-    return 1 if reshard_after_forward else LAYERS_PER_UNIT
+    from halo.env import fsdp_layers_per_unit  # noqa: PLC0415
+
+    return 1 if reshard_after_forward else fsdp_layers_per_unit(LAYERS_PER_UNIT)
 
 
 def _install_unit_hooks(unit: list[nn.Module]) -> None:

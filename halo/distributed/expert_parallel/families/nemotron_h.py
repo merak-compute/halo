@@ -9,7 +9,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
-from halo.env import fused_relu_squared_enabled, nemotron_lean_ffn_enabled
+from halo.env import (
+    ep_early_combine_backward_enabled,
+    fused_relu_squared_enabled,
+    nemotron_fused_routing_enabled,
+    nemotron_lean_ffn_enabled,
+)
+from halo.kernels import sigmoid_topk
 from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
 from halo.kernels.lean_expert_ffn import lean_dense_ffn, lean_routed_ffn, warm_lean_routed_ffn
 from halo.kernels.moe_route_sort import sort_routing_by_expert
@@ -53,6 +59,13 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         self._lean_ffn_enabled = nemotron_lean_ffn_enabled() and is_relu_squared_activation(self.act_fn)
         # With a latent, ``fc2_latent_proj`` saves the combined output as its input.
         self._recompute_values_unused = self._lean_ffn_enabled and isinstance(self.fc2_latent_proj, nn.Identity)
+        # The block adds this layer's output to its residual, and the output is the combined rows plus the shared
+        # expert's: without a latent or expert TP the combine's gradient is the block output's, viewed as rows.
+        self._early_combine_backward = (
+            ep_early_combine_backward_enabled()
+            and isinstance(self.fc2_latent_proj, nn.Identity)
+            and self.expert_tp_size == 1
+        )
 
     def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False) -> None:
         start, end = self._local_expert_range(weights_already_sharded)
@@ -91,6 +104,32 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         with torch.amp.autocast("cuda", enabled=False):
             return F.linear(flat.float(), self.gate.weight.float())
 
+    def route_tokens_to_experts(self, router_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """The eager routing's values through :func:`halo.kernels.sigmoid_topk.sigmoid_topk` where it applies: plain
+        top-k (one group), no routing replay armed, and the selection biases :meth:`_selection_scores` would add."""
+        if (
+            nemotron_fused_routing_enabled()
+            and self.n_group <= 1
+            and self._forced_topk_indices is None
+            and sigmoid_topk.supports(router_logits, self.top_k)
+        ):
+            target = self._native_balancing_target()
+            if target is not None or not self._native_balancing_attr or self._native_slot_absence_is_legal():
+                native = getattr(*target) if target is not None else None
+                if native is not None and native.dtype != torch.float32:
+                    native = native.float()
+                transient = self._transient_balancing_bias(router_logits)
+                return sigmoid_topk.sigmoid_topk(
+                    router_logits,
+                    None if native is None else native.contiguous(),
+                    None if transient is None else transient.float().contiguous(),
+                    self.top_k,
+                    bool(self.norm_topk_prob),
+                    self.routed_scaling_factor,
+                    self._TOPK_WEIGHT_NORM_EPS,
+                )
+        return super().route_tokens_to_experts(router_logits)
+
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
     ) -> torch.Tensor:
@@ -101,6 +140,22 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         return super().replicated_named_params() + self._submodule_named_params(
             [("fc1_latent_proj", self.fc1_latent_proj), ("fc2_latent_proj", self.fc2_latent_proj)]
         )
+
+    def forward(self, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
+        """In a checkpoint recompute, first start the combine's backward beside the recompute (see
+        :meth:`DeepEPDispatcher.prelaunch_combine_backward`): it reads only the block output's gradient."""
+        if self._early_combine_backward and self.training:
+            scope = active_recompute_scope()
+            grads = scope.output_grads if scope is not None and scope.is_recompute else None
+            grad = grads[0] if grads else None
+            if (
+                isinstance(grad, torch.Tensor)
+                and grad.shape == hidden_states.shape
+                and grad.dtype == hidden_states.dtype
+                and grad.is_contiguous()
+            ):
+                self.dispatcher.prelaunch_combine_backward(self, grad.view(-1, grad.shape[-1]))
+        return super().forward(hidden_states, **kwargs)
 
     def _skips_recompute_output(self) -> bool:
         """Inside a checkpoint recompute whose values past the up projections nothing reads."""
