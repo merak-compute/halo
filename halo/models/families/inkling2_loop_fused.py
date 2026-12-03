@@ -110,6 +110,8 @@ def _warm_jobs(text, device: torch.device) -> list:
         run(k.conv_residual_fp32(x, weight, add), [x, add])
         run(k.conv_residual_fp32(x, weight, None), [x])
         run(k.conv_residual_out(x, weight, residual), [x, residual])
+        normed = z(1, tokens, hidden, dtype=fp32)
+        run(k.rms_norm_cast(normed, z(hidden, grad=False), 1e-6, bf16), [normed])
 
     def head_norms():
         position_scale = torch.ones(tokens, device=device, dtype=fp32)
@@ -144,8 +146,8 @@ def _warm_jobs(text, device: torch.device) -> list:
         from halo.kernels.inkling2_band_attention import band_attention  # noqa: PLC0415
 
         extent = text.rel_extent
-        length = extent + 128
-        for full in (False, True):
+        # One length per forward tile config (at most LARGE_TOKENS tokens, and above it with the far part).
+        for length, full in ((extent, False), (extent + 128, False), (extent + 128, True)):
             if full and not _fa3_available():
                 continue
             q = z(1, length, heads, head_dim)
@@ -425,16 +427,17 @@ def _merged_linears(owner, group: str, x: torch.Tensor, linears) -> list | None:
 
 
 # Above this many tokens per step, the full layers' K/V dynamic short convolution and norm run as one kernel pair
-# (~50 ms of generic fp32 ops per 16k-token step). At and below it they keep the module's own ops, whose rounding the
-# short runs' loss trajectories were validated with.
-_FUSED_DYNAMIC_CONV_MIN_TOKENS = 4096
+# (~50 ms of generic fp32 ops per 16k-token step), the projections reading one input as one autograd node
+# (_ProjectionGroup) and the weighted norms with their cast as one kernel; at and below it, the modules' own ops.
+# Every size takes them (measured: 1024x1 0.19 -> 0.18 s, 4096x1 0.46 -> 0.42 s, 16384x1 1.99 -> 1.78 s).
+_LARGE_STEP_TOKENS = 0
 
 
 def _dynamic_key_value(proj, x: torch.Tensor, norm: int):
     """A full layer's ``KeyValueProjection.forward`` (linear, dynamic short convolution, L2 clip or RMS norm) through
     the fused per-head kernel, ``[B, heads, S, D]``; None where the shape is small or the modules are not the plain
     frozen ones it covers."""
-    if x.shape[0] * x.shape[1] <= _FUSED_DYNAMIC_CONV_MIN_TOKENS:
+    if x.shape[0] * x.shape[1] <= _LARGE_STEP_TOKENS:
         return None
     sconv = getattr(proj, "sconv", None)
     static = getattr(sconv, "static_weight", None)
@@ -450,8 +453,8 @@ def _dynamic_key_value(proj, x: torch.Tensor, norm: int):
     if weight_proj.out_features != heads * kernel or x.dtype != torch.bfloat16:
         return None
     k = _kernels()
-    states = proj.linear(x)
-    dynamic = weight_proj(x)
+    grouped = _projection_group(x, [proj.linear, weight_proj])
+    states, dynamic = grouped if grouped is not None else (proj.linear(x), weight_proj(x))
     if states.dtype != x.dtype or dynamic.dtype != x.dtype or states.shape[-1] != heads * head_dim:
         return None
     if norm == k.NORM_L2_CLIP:
@@ -465,6 +468,77 @@ def _dynamic_key_value(proj, x: torch.Tensor, norm: int):
             return None
         out = k.head_norm(states, heads, norm, conv_weight=static, dynamic_weight=dynamic, eps=eps)
     return out.transpose(1, 2)
+
+
+class _ProjectionGroup(torch.autograd.Function):
+    """``[x @ W.T (+ (x @ A.T) @ B.T * scaling)]`` for frozen weights ``W`` and LoRA ``A``/``B`` (or none) reading one
+    input: the LoRA term accumulated into the frozen projection's output by the GEMM itself, and in the backward every
+    projection's input gradient accumulated into one buffer, where autograd would add each LoRA term and each consumer's
+    gradient as a separate elementwise pass."""
+
+    @staticmethod
+    def forward(ctx, x, parts, *lora_weights):
+        flat = x.reshape(-1, x.shape[-1])
+        outs, lows = [], []
+        for weight, lora_a, lora_b, scaling in parts:
+            out = torch.mm(flat, weight.t())
+            if lora_a is not None:
+                low = torch.mm(flat, lora_a.t())
+                out.addmm_(low, lora_b.t(), alpha=scaling)
+                lows.append(low)
+            outs.append(out.view(*x.shape[:-1], weight.shape[0]))
+        ctx.save_for_backward(flat, *lows)
+        ctx.parts = parts
+        ctx.x_shape = x.shape
+        return tuple(outs)
+
+    @staticmethod
+    def backward(ctx, *grads):
+        flat, *lows = ctx.saved_tensors
+        parts = ctx.parts
+        d_x = None
+        lora_grads = []
+        lows_iter = iter(lows)
+        for (weight, lora_a, lora_b, scaling), grad in zip(parts, grads, strict=True):
+            low = next(lows_iter) if lora_a is not None else None
+            if grad is None:
+                if lora_a is not None:
+                    lora_grads += [None, None]
+                continue
+            g = grad.reshape(-1, grad.shape[-1])
+            if d_x is None:
+                d_x = torch.mm(g, weight)
+            else:
+                d_x.addmm_(g, weight)
+            if lora_a is not None:
+                d_low = torch.mm(g, lora_b).mul_(scaling)
+                d_b = torch.mm(g.t(), low).mul_(scaling)
+                d_a = torch.mm(d_low.t(), flat)
+                d_x.addmm_(d_low, lora_a)
+                lora_grads += [d_a, d_b]
+        if d_x is not None:
+            d_x = d_x.view(ctx.x_shape)
+        return (d_x, None, *lora_grads)
+
+
+def _projection_group(x: torch.Tensor, linears) -> list | None:
+    """``[linear(x) for linear in linears]`` through :class:`_ProjectionGroup` above the fused-path token count, for
+    plain bias-free or plain-LoRA linears with frozen bf16 weights; None otherwise (the modules run as they are)."""
+    if x.dim() != 3 or x.shape[0] * x.shape[1] <= _LARGE_STEP_TOKENS or x.dtype != torch.bfloat16:
+        return None
+    parts = [_linear_parts(linear) for linear in linears]
+    if any(part is None for part in parts):
+        return None
+    lora = []
+    for weight, lora_a, lora_b, _ in parts:
+        if weight.requires_grad or weight.dtype != x.dtype:
+            return None
+        if lora_a is not None:
+            if lora_a.dtype != x.dtype or lora_b.dtype != x.dtype:
+                return None
+            lora += [lora_a, lora_b]
+    parts = tuple((w, a, b, None if s is None else float(s)) for w, a, b, s in parts)
+    return list(_ProjectionGroup.apply(x, parts, *lora))
 
 
 def _attention(attn, q_in, k_in, v_in, attention_mask, position_ids, extra):
@@ -484,9 +558,14 @@ def _attention(attn, q_in, k_in, v_in, attention_mask, position_ids, extra):
         q_lin, rel_lin, sink_logits, gate = merged[:4]
         k_lin, v_lin = (merged[4], merged[5]) if shared else (None, None)
     else:
-        q_lin, rel_lin = attn.q_proj.linear(q_in), rel.linear(q_in)
-        sink_logits, gate = attn.sink_proj(q_in), attn.o_proj.gate_proj(q_in)
-        k_lin = v_lin = None
+        grouped = _projection_group(q_in, linears)
+        if grouped is not None:
+            q_lin, rel_lin, sink_logits, gate = grouped[:4]
+            k_lin, v_lin = (grouped[4], grouped[5]) if shared else (None, None)
+        else:
+            q_lin, rel_lin = attn.q_proj.linear(q_in), rel.linear(q_in)
+            sink_logits, gate = attn.sink_proj(q_in), attn.o_proj.gate_proj(q_in)
+            k_lin = v_lin = None
     if full:
         query = k.head_norm(
             q_lin,
@@ -549,7 +628,7 @@ def _attention(attn, q_in, k_in, v_in, attention_mask, position_ids, extra):
             stash,
         )
         out = out.reshape(batch, length, -1)
-        return attn.o_proj.linear(k.gated_output(out, gate))
+        return _output_projection(attn.o_proj.linear, k.gated_output(out, gate))
     position_bias = (rel_states @ rel.proj).transpose(1, 2)
     sinks = sink_logits.transpose(1, 2).unsqueeze(-1)
     out, _ = inkling2_relative_flex_attention(
@@ -567,7 +646,31 @@ def _attention(attn, q_in, k_in, v_in, attention_mask, position_ids, extra):
         **extra,
     )
     out = out.reshape(batch, length, -1)
-    return attn.o_proj.linear(k.gated_output(out, gate))
+    return _output_projection(attn.o_proj.linear, k.gated_output(out, gate))
+
+
+def _output_projection(linear, x: torch.Tensor) -> torch.Tensor:
+    grouped = _projection_group(x, [linear])
+    return grouped[0] if grouped is not None else linear(x)
+
+
+def _norm_cast(norm, x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """``norm(x).to(dtype)``; above the fused-path token count, for the family's weighted RMS norm with a frozen weight
+    on an fp32 ``[B, S, H]`` input, one kernel each way."""
+    weight = getattr(norm, "weight", None)
+    eps = getattr(norm, "variance_epsilon", None)
+    if (
+        type(norm) is loop_modeling.Inkling2LoopRMSNorm
+        and isinstance(weight, torch.Tensor)
+        and not weight.requires_grad
+        and eps is not None
+        and x.dim() == 3
+        and x.dtype == torch.float32
+        and x.shape[0] * x.shape[1] > _LARGE_STEP_TOKENS
+        and weight.shape == x.shape[-1:]
+    ):
+        return _kernels().rms_norm_cast(x, weight, eps, dtype)
+    return norm(x).to(dtype)
 
 
 def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, position_ids, extra):
@@ -592,15 +695,15 @@ def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, p
             q_h = _message_gate(layer.q_message_gate, q_h, q_msg)
             k_h = _message_gate(layer.k_message_gate, k_h, k_msg)
             v_h = _message_gate(layer.v_message_gate, v_h, v_msg)
-        q_in = layer.q_input_layernorm(q_h).to(dtype)
-        k_in = layer.k_input_layernorm(k_h).to(dtype)
-        v_in = layer.v_input_layernorm(v_h).to(dtype)
+        q_in = _norm_cast(layer.q_input_layernorm, q_h, dtype)
+        k_in = _norm_cast(layer.k_input_layernorm, k_h, dtype)
+        v_in = _norm_cast(layer.v_input_layernorm, v_h, dtype)
     elif has_messages:
-        q_in = layer.input_layernorm(_message_gate(layer.q_message_gate, q_h, q_msg)).to(dtype)
-        k_in = layer.input_layernorm(_message_gate(layer.k_message_gate, k_h, k_msg)).to(dtype)
-        v_in = layer.input_layernorm(_message_gate(layer.v_message_gate, v_h, v_msg)).to(dtype)
+        q_in = _norm_cast(layer.input_layernorm, _message_gate(layer.q_message_gate, q_h, q_msg), dtype)
+        k_in = _norm_cast(layer.input_layernorm, _message_gate(layer.k_message_gate, k_h, k_msg), dtype)
+        v_in = _norm_cast(layer.input_layernorm, _message_gate(layer.v_message_gate, v_h, v_msg), dtype)
     else:
-        q_in = k_in = v_in = layer.input_layernorm(q_h).to(dtype)
+        q_in = k_in = v_in = _norm_cast(layer.input_layernorm, q_h, dtype)
     attn_out = _attention(layer.self_attn, q_in, k_in, v_in, attention_mask, position_ids, extra)
     post_attention = _conv_weight(layer.post_attention_convolution)
     if layer.is_block_boundary:
@@ -613,7 +716,7 @@ def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, p
     mlp_h = k.block_residual(block_states, extra_block, residual, mlp_input.query, mlp_input.norm.eps).select(-2, 0)
     if has_messages:
         mlp_h = _message_gate(layer.mlp_message_gate, mlp_h, mlp_msg)
-    moe_out = layer.mlp(layer.post_attention_layernorm(mlp_h).to(dtype))
+    moe_out = layer.mlp(_norm_cast(layer.post_attention_layernorm, mlp_h, dtype))
     return k.conv_residual_out(moe_out, _conv_weight(layer.post_mlp_convolution), residual)
 
 

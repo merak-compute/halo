@@ -986,6 +986,62 @@ def _dyn_conv_bwd_kernel(
     tl.store(dx_ptr + base, dx.to(dx_ptr.dtype.element_ty), mask=rm[:, None])
 
 
+@triton.jit
+def _rms_cast_fwd_kernel(x_ptr, sx, w_ptr, out_ptr, H, eps, BLOCK_H: tl.constexpr):
+    t = tl.program_id(0).to(tl.int64)
+    hh = tl.arange(0, BLOCK_H)
+    hm = hh < H
+    x = tl.load(x_ptr + t * sx + hh, mask=hm, other=0.0).to(tl.float32)
+    w = tl.load(w_ptr + hh, mask=hm, other=0.0).to(tl.float32)
+    r = tl.rsqrt(tl.sum(x * x, axis=0) / H + eps)
+    tl.store(out_ptr + t * H + hh, (w * (x * r)).to(out_ptr.dtype.element_ty), mask=hm)
+
+
+@triton.jit
+def _rms_cast_bwd_kernel(x_ptr, sx, w_ptr, d_ptr, dx_ptr, H, eps, BLOCK_H: tl.constexpr):
+    t = tl.program_id(0).to(tl.int64)
+    hh = tl.arange(0, BLOCK_H)
+    hm = hh < H
+    x = tl.load(x_ptr + t * sx + hh, mask=hm, other=0.0).to(tl.float32)
+    w = tl.load(w_ptr + hh, mask=hm, other=0.0).to(tl.float32)
+    dy = tl.load(d_ptr + t * H + hh, mask=hm, other=0.0).to(tl.float32) * w
+    r = tl.rsqrt(tl.sum(x * x, axis=0) / H + eps)
+    dx = r * dy - x * (r * r * r * tl.sum(dy * x, axis=0) / H)
+    tl.store(dx_ptr + t * H + hh, dx.to(dx_ptr.dtype.element_ty), mask=hm)
+
+
+class _RmsNormCast(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, weight, eps, out_dtype):
+        H = x.shape[-1]
+        tokens = x.numel() // H
+        x2, sx = _token_rows(x, tokens)
+        out = torch.empty((*x.shape[:-1], H), device=x.device, dtype=out_dtype)
+        if tokens:
+            _rms_cast_fwd_kernel[(tokens,)](x2, sx, weight, out, H, eps, BLOCK_H=triton.next_power_of_2(H), num_warps=4)
+        ctx.save_for_backward(x2, weight)
+        ctx.meta = (sx, H, tokens, eps, x.shape, x.dtype)
+        return out
+
+    @staticmethod
+    def backward(ctx, dout):
+        x2, weight = ctx.saved_tensors
+        sx, H, tokens, eps, shape, dtype = ctx.meta
+        dout = dout.contiguous()
+        dx = torch.empty(shape, device=dout.device, dtype=dtype)
+        if tokens:
+            _rms_cast_bwd_kernel[(tokens,)](
+                x2, sx, weight, dout, dx, H, eps, BLOCK_H=triton.next_power_of_2(H), num_warps=4
+            )
+        return dx, None, None, None
+
+
+def rms_norm_cast(x: torch.Tensor, weight: torch.Tensor, eps: float, out_dtype: torch.dtype) -> torch.Tensor:
+    """``(weight * (x.float() * rsqrt(mean(x.float() ** 2) + eps))).to(out_dtype)`` (the weighted RMS norm then the
+    cast, one pass each way); ``weight`` frozen."""
+    return _RmsNormCast.apply(x, weight, float(eps), out_dtype)
+
+
 def _head_block_rows(hd: int) -> int:
     return max(1, 2048 // hd)
 

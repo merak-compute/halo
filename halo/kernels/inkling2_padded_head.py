@@ -16,6 +16,9 @@ import triton
 _PAD = 64
 _PADDED_ATTR = "_halo_padded_head"
 CHUNK_ROWS = 2048
+# Above this many rows the input gradient GEMM runs over the padded vocabulary too (a different accumulation order
+# than Liger's GEMM over the vocabulary itself, which runs at and below it); every size takes it.
+PADDED_GRADIENT_MIN_ROWS = 0
 
 
 def padded_weight(weight: torch.Tensor) -> torch.Tensor:
@@ -44,6 +47,7 @@ class _PaddedHeadCrossEntropy(torch.autograd.Function):
         # compute-bound for one 0.8 GB transient.
         chunk = min(rows, CHUNK_ROWS)
         needs_grad = hidden.requires_grad
+        padded_gradient = rows > PADDED_GRADIENT_MIN_ROWS
         grad_input = torch.zeros_like(hidden) if needs_grad else None
         loss_1d = torch.zeros(rows, dtype=torch.float32, device=hidden.device)
         accuracy_1d = torch.zeros(rows, dtype=torch.float32, device=hidden.device)
@@ -87,8 +91,13 @@ class _PaddedHeadCrossEntropy(torch.autograd.Function):
                 num_warps=32,
             )
             if needs_grad:
-                # Over the vocabulary itself, as Liger's GEMM: the row stride keeps the operand aligned.
-                torch.mm(view, weight, out=grad_input[start:end])
+                if padded_gradient:
+                    # The padding columns hold zero logits against zero weight rows: the same sum, on an aligned
+                    # operand (the [rows, V] view runs cuBLAS's 2-aligned fallback at under half the rate).
+                    torch.mm(logits, weight_padded, out=grad_input[start:end])
+                else:
+                    # Over the vocabulary itself, as Liger's GEMM, whose accumulation order short runs keep.
+                    torch.mm(view, weight, out=grad_input[start:end])
         del storage
         ctx.save_for_backward(grad_input)
         return loss_1d.sum(), accuracy_1d.sum() / max(n_non_ignore, 1)
