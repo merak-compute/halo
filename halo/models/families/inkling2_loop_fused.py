@@ -18,7 +18,7 @@ import torch
 import torch.nn.functional as F
 import transformers.models.inkling2_loop.modeling_inkling2_loop as loop_modeling
 
-from halo.env import inkling2_checkpoint_plan_enabled, inkling2_fused_enabled
+from halo.env import inkling2_checkpoint_plan_enabled, inkling2_fused_enabled, inkling2_fused_head_enabled
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, inkling2_relative_flex_attention
 from halo.models.gradient_checkpointing import patch_layer_forward
 
@@ -428,16 +428,22 @@ def _layer_forward(upstream, params: tuple[str, ...]):
 
 class _CheckpointPlan:
     """How many of a training forward's last decoder-layer calls run without the reentrant checkpoint, so their
-    backward reuses the forward's activations instead of recomputing them. The first step at a token count runs every
-    call checkpointed but its last, and measures what that one call keeps (against its checkpointed neighbour) and the
-    step's peak; later steps at that count keep as many trailing calls as the device then holds. A count whose
-    measurement did not finish stays fully checkpointed."""
+    backward reuses the forward's activations instead of recomputing them, per (batch, length).
+
+    The first step at a shape keeps its last call alone and measures what it keeps (against its checkpointed
+    neighbour) and the step's peak, which give a first, conservative plan (that call is a full-attention one, which
+    keeps the most of the plain layers). The second step runs that plan and measures what each kept call keeps and the
+    step's peak; from the third on, the plan extends backwards over as many calls as the device holds, each costed as
+    the largest measured call of its kind (full or sliding attention, with or without messages). A shape whose
+    measurement did not finish keeps its last plan, or none."""
 
     # Left free of the allocator's peak: other allocations, the allocator's own slack and the optimizer's first step.
     _MARGIN_BYTES = 6 << 30
     _MARGIN_FRACTION = 0.03
-    # Per kept call, over the measured one (a full-attention call keeps a little more than a sliding one).
-    _PER_CALL_FACTOR = 1.15
+    # Over the measured call in the first plan, which costs every kept call as that one.
+    _FIRST_FACTOR = 1.15
+    # Over the largest measured call of a kind, for calls of that kind the second step did not keep.
+    _EXTEND_FACTOR = 1.05
 
     def __init__(self):
         self.calls = 0
@@ -446,6 +452,9 @@ class _CheckpointPlan:
         self.tokens = None
         # Keyed by (batch, length): 2048x8 and 16384x1 hold as many tokens and not the same activations.
         self.plans: dict[tuple[int, int], int] = {}
+        self.final: set[tuple[int, int]] = set()
+        self.details: dict[tuple[int, int], tuple] = {}
+        self.kinds: list[tuple[bool, bool]] = []
         self.measure: dict | None = None
 
     def begin(self, layer, hidden: torch.Tensor) -> None:
@@ -454,45 +463,82 @@ class _CheckpointPlan:
         self.total = config.num_hidden_layers + loop * (config.loop_num_passes - 1)
         self.calls = 0
         self.tokens = (hidden.shape[0], hidden.shape[1])
+        self.measure = None
         if not inkling2_checkpoint_plan_enabled():
-            self.keep, self.measure = 0, None
+            self.keep = 0
             return
         planned = self.plans.get(self.tokens)
-        if planned is not None:
-            self.keep, self.measure = planned, None
+        if self.tokens in self.final:
+            self.keep = planned
             return
-        self.keep = 1
-        self.measure = {"tokens": self.tokens, "deltas": {}}
+        self.keep = 1 if planned is None else planned
+        self.measure = {"tokens": self.tokens, "deltas": {}, "phase": 1 if planned is None else 2}
         if hidden.requires_grad:
             measure = self.measure
             hidden.register_hook(lambda grad: self._finish(measure))
 
-    def keeps(self) -> bool:
+    def keeps(self, kind: tuple[bool, bool]) -> bool:
         index = self.calls
         self.calls += 1
+        if len(self.kinds) < self.total:
+            self.kinds.append(kind)
+        return index >= self.total - self.keep
+
+    def measuring(self, index: int) -> bool:
+        if self.measure is None:
+            return False
+        if self.measure["phase"] == 1:
+            return index >= self.total - 2
         return index >= self.total - self.keep
 
     def record(self, index: int, delta: int) -> None:
-        if self.measure is not None and index >= self.total - 2:
+        if self.measure is not None:
             self.measure["deltas"][index] = delta
 
-    def _finish(self, measure: dict) -> None:
-        deltas = measure["deltas"]
-        kept, checked = deltas.get(self.total - 1), deltas.get(self.total - 2)
-        if kept is None or checked is None or measure["tokens"] in self.plans:
-            return
-        extra = max(kept - checked, 1) * self._PER_CALL_FACTOR
-        peak = torch.cuda.max_memory_allocated()
+    def _budget(self) -> int:
         free, total = torch.cuda.mem_get_info()
         outside = max(0, total - free - torch.cuda.memory_reserved())
-        budget = total - outside - self._MARGIN_BYTES - int(self._MARGIN_FRACTION * total)
-        keep = int(max(0, budget - peak) // extra)
-        keep = min(self.total, max(keep, 0))
-        self.plans[measure["tokens"]] = keep
+        return total - outside - self._MARGIN_BYTES - int(self._MARGIN_FRACTION * total)
+
+    def _finish(self, measure: dict) -> None:
+        tokens, deltas = measure["tokens"], measure["deltas"]
+        if tokens in self.final:
+            return
+        peak, budget = torch.cuda.max_memory_allocated(), self._budget()
+        if measure["phase"] == 1:
+            kept, checked = deltas.get(self.total - 1), deltas.get(self.total - 2)
+            if kept is None or checked is None:
+                return
+            extra = max(kept - checked, 1) * self._FIRST_FACTOR
+            keep = min(self.total, int(max(0, budget - peak) // extra))
+            self.plans[tokens] = keep
+            self.details[tokens] = ("first", keep, kept, checked, peak, budget)
+            if keep == 0 or keep == self.total:
+                self.final.add(tokens)
+        else:
+            first = self.total - self.keep
+            if len(self.kinds) < self.total or any(index not in deltas for index in range(first, self.total)):
+                return
+            largest: dict[tuple[bool, bool], int] = {}
+            for index in range(first, self.total):
+                kind = self.kinds[index]
+                largest[kind] = max(largest.get(kind, 0), deltas[index])
+            fallback = max(largest.values(), default=1)
+            room, keep = budget - peak, self.keep
+            for index in range(first - 1, -1, -1):
+                cost = largest.get(self.kinds[index], fallback) * self._EXTEND_FACTOR
+                if cost > room:
+                    break
+                room -= cost
+                keep += 1
+            if room < 0:
+                keep = max(0, keep - 1)
+            self.plans[tokens] = keep
+            self.final.add(tokens)
+            self.details[tokens] = ("final", keep, fallback, peak, budget)
         logger.info(
-            f"Inkling-2-Mini checkpoint plan at batch x length {measure['tokens']}: {keep} of {self.total} decoder "
-            f"calls keep their activations ({extra / 2**30:.2f} GiB each, peak {peak / 2**30:.1f} GiB checkpointed, budget "
-            f"{budget / 2**30:.1f} GiB)"
+            f"Inkling-2-Mini checkpoint plan at batch x length {tokens}: {self.plans[tokens]} of {self.total} decoder "
+            f"calls keep their activations (peak {peak / 2**30:.1f} GiB measured, budget {budget / 2**30:.1f} GiB)"
         )
 
 
@@ -511,8 +557,9 @@ def _planned_forward(inner):
         if self.self_attn.layer_idx == 0 and isinstance(hidden, torch.Tensor):
             _PLAN.begin(self, hidden)
         index = _PLAN.calls
-        keep = _PLAN.keeps()
-        measuring = _PLAN.measure is not None and index >= _PLAN.total - 2
+        messages = args[2] if len(args) > 2 else kwargs.get("messages")
+        keep = _PLAN.keeps((not self.self_attn.is_sliding, isinstance(messages, torch.Tensor)))
+        measuring = _PLAN.measuring(index)
         before = torch.cuda.memory_allocated() if measuring else 0
         if keep:
             out = inner(self, *args, **kwargs)
@@ -586,6 +633,77 @@ def _install_glu(ep_cls) -> None:
     ep_cls._glu_combine_packed = _glu_combine_packed
 
 
+def _head_covers(model, labels, logits_to_keep, pixel_values, kwargs) -> bool:
+    head = getattr(model, "lm_head", None)
+    return (
+        inkling2_fused_head_enabled()
+        and model.training
+        and torch.is_grad_enabled()
+        and labels is not None
+        and pixel_values is None
+        and kwargs.get("mm_encoder_outputs") is None
+        and not kwargs.get("output_router_logits")
+        and isinstance(logits_to_keep, int)
+        and logits_to_keep == 0
+        and type(head) is torch.nn.Linear
+        and head.bias is None
+        and not head.weight.requires_grad
+        and head.weight.is_cuda
+        and getattr(model.config.get_text_config(), "final_logit_softcapping", None) is not None
+    )
+
+
+def _head_forward(upstream):
+    """``Inkling2LoopForConditionalGeneration.forward`` for a training step with labels: the softcapped cross-entropy
+    through Liger's fused linear cross-entropy (row chunks of the head GEMM, the softcap and the loss gradient in one
+    kernel), so neither the ``[B, S, V]`` logits nor their fp32 copies exist; the token accuracy comes with it. Every
+    other call runs the model's own head."""
+
+    @functools.wraps(upstream)
+    def forward(self, input_ids=None, pixel_values=None, *args, **kwargs):
+        labels = kwargs.get("labels")
+        logits_to_keep = kwargs.get("logits_to_keep", 0)
+        if args or not _head_covers(self, labels, logits_to_keep, pixel_values, kwargs):
+            return upstream(self, input_ids, pixel_values, *args, **kwargs)
+        from liger_kernel.transformers.model.loss_utils import (  # noqa: PLC0415
+            LigerForCausalLMLoss,
+            unpack_cross_entropy_result,
+        )
+        from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast  # noqa: PLC0415
+
+        kwargs = dict(kwargs)
+        labels = kwargs.pop("labels")
+        kwargs.pop("logits_to_keep", None)
+        shift_labels = kwargs.pop("shift_labels", None)
+        num_items_in_batch = kwargs.pop("num_items_in_batch", None)
+        outputs = self.model(input_ids=input_ids, pixel_values=pixel_values, **kwargs)
+        text = self.config.get_text_config()
+        result = LigerForCausalLMLoss(
+            hidden_states=outputs.last_hidden_state,
+            lm_head_weight=self.lm_head.weight,
+            labels=labels,
+            shift_labels=shift_labels,
+            hidden_size=self.lm_head.weight.shape[-1],
+            num_items_in_batch=num_items_in_batch,
+            final_logit_softcapping=text.final_logit_softcapping,
+            return_token_accuracy=True,
+        )
+        loss, _, token_accuracy, *_ = unpack_cross_entropy_result(result)
+        return LigerMoeCausalLMOutputWithPast(
+            loss=loss,
+            aux_loss=None,
+            token_accuracy=token_accuracy,
+            logits=None,
+            cache=getattr(outputs, "cache", None),
+            hidden_states=outputs.hidden_states,
+            attentions=outputs.attentions,
+            router_logits=getattr(outputs, "router_logits", None),
+        )
+
+    setattr(forward, _MARK, True)
+    return forward
+
+
 def install_inkling2_loop_fused() -> None:
     """Wrap Inkling-2-Mini's decoder layers, residual reads and expert combine; idempotent, and re-wraps a class whose
     forward another patch replaced since."""
@@ -611,3 +729,6 @@ def install_inkling2_loop_fused() -> None:
     from halo.distributed.expert_parallel.families.inkling2 import EPInkling2LoopMoELayer  # noqa: PLC0415
 
     _install_glu(EPInkling2LoopMoELayer)
+    head_cls = loop_modeling.Inkling2LoopForConditionalGeneration
+    if not getattr(head_cls.forward, _MARK, False):
+        head_cls.forward = _head_forward(head_cls.forward)

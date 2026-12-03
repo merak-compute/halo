@@ -129,6 +129,13 @@ def inkling2_fused_enabled() -> bool:
     return env_flag("HALO_INKLING2_FUSED", True)
 
 
+def inkling2_fused_head_enabled() -> bool:
+    """Whether Inkling-2-Mini's training forward scores its softcapped head through Liger's fused linear
+    cross-entropy instead of materializing the fp32 ``[B, S, V]`` logits (``halo/models/families/inkling2_loop_fused.py``).
+    """
+    return env_flag("HALO_INKLING2_FUSED_HEAD", True)
+
+
 def inkling2_checkpoint_plan_enabled() -> bool:
     """Whether Inkling-2-Mini's checkpointed decoder calls keep their activations, the last calls first, where a
     measured first step shows the device holds them (``halo/models/families/inkling2_loop_fused.py``)."""

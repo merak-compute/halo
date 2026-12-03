@@ -349,6 +349,11 @@ def _block_rows(blocks: torch.Tensor, tokens: int) -> tuple[torch.Tensor, int, i
     return blocks, stride, blocks.stride(-2)
 
 
+# (BLOCK_H, num_warps) of the block-residual kernels.
+BR_FWD_CONFIG = (256, 4)
+BR_BWD_CONFIG = (128, 4)
+
+
 def _pow2(n: int, floor: int = 2) -> int:
     return max(floor, triton.next_power_of_2(max(n, 1)))
 
@@ -392,8 +397,8 @@ class _BlockResidual(torch.autograd.Function):
                 HAS_EXT=extra is not None,
                 K=k,
                 KP=_pow2(k),
-                BLOCK_H=256,
-                num_warps=4,
+                BLOCK_H=BR_FWD_CONFIG[0],
+                num_warps=BR_FWD_CONFIG[1],
             )
         ctx.save_for_backward(blk, ext, par, q)
         ctx.meta = (n, k, H, tokens, eps, stride_bt, stride_bn, stride_e, stride_p, extra is not None)
@@ -432,8 +437,8 @@ class _BlockResidual(torch.autograd.Function):
                 HAS_EXT=has_ext,
                 K=k,
                 KP=_pow2(k),
-                BLOCK_H=128,
-                num_warps=4,
+                BLOCK_H=BR_BWD_CONFIG[0],
+                num_warps=BR_BWD_CONFIG[1],
             )
         if dblk is None:
             dblk = torch.zeros(blocks_shape, device=device, dtype=blocks_dtype)
