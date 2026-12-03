@@ -123,68 +123,64 @@ def weight_sync_gather_ahead() -> int:
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
 
 
-def inkling2_fused_kernels_enabled() -> bool:
-    """Whether Inkling 2's and Inkling-2-Mini's elementwise chains (the softcapped SwiGLU, the block and message
-    residuals, the message gates, the short convolutions) run their fused kernels on CUDA instead of the eager ops."""
-    return env_flag("HALO_INKLING2_FUSED_KERNELS", True)
+def inkling2_fused_enabled() -> bool:
+    """Whether Inkling-2-Mini's decoder layers run their per-token elementwise chains as the fused kernels of
+    ``halo/kernels/inkling2_loop_fused.py`` (``halo/models/families/inkling2_loop_fused.py``)."""
+    return env_flag("HALO_INKLING2_FUSED", True)
 
 
-def _env_power_of_two(name: str, default: int, low: int, high: int) -> int:
-    value = env_positive_int(name, default)
-    if value < low or value > high or value & (value - 1):
-        logger.warning(f"Ignoring {name}={value!r} (expected a power of two from {low} to {high}); using {default}.")
-        return default
-    return value
+def inkling2_fused_head_enabled() -> bool:
+    """Whether Inkling-2-Mini's training forward scores its softcapped head through Liger's fused linear
+    cross-entropy instead of materializing the fp32 ``[B, S, V]`` logits (``halo/models/families/inkling2_loop_fused.py``).
+    """
+    return env_flag("HALO_INKLING2_FUSED_HEAD", True)
 
 
-def inkling2_row_block() -> int:
-    """Columns per tile of the per-token reductions in Inkling 2's fused residual and gate kernels. It sets the order
-    the row sums are folded in, so two values differ by fp32 rounding only."""
-    return _env_power_of_two("HALO_INKLING2_ROW_BLOCK", 512, 64, 4096)
+def inkling2_band_attention_enabled() -> bool:
+    """Whether Inkling-2-Mini's fused layers run their attention on the banded Triton kernel with the relative logits
+    read in place, plus FA3 for a full layer's bias-free far part (``halo/kernels/inkling2_band_attention.py``),
+    where no padding or packed document is in the batch; FlexAttention otherwise."""
+    return env_flag("HALO_INKLING2_BAND_ATTENTION", True)
 
 
-def lean_step_head_block() -> int:
-    """Vocabulary columns per tile of the lean step's row cross-entropy kernel; as above, a rounding-order knob."""
-    return _env_power_of_two("HALO_LEAN_STEP_HEAD_BLOCK", 16384, 2048, 32768)
+def inkling2_attention_stash_enabled() -> bool:
+    """Whether a checkpointed Inkling-2-Mini call's recompute reuses the banded attention output (and log-normalizer)
+    its first pass computed, held in the call's recompute scope, instead of running the attention kernels again."""
+    return env_flag("HALO_INKLING2_ATTENTION_STASH", True)
 
 
-def lean_step_enabled() -> bool:
-    """Whether a one-GPU SFT run takes the lean step (``halo/trainers/lean_sft_step.py``) where it applies."""
-    return env_flag("HALO_LEAN_STEP", True)
+def inkling2_moe_tail_enabled() -> bool:
+    """Whether Inkling-2-Mini's grouped experts over frozen banks run SwiGLU, down projection and weighted combine as one
+    autograd node holding only the [gate | up] projection, inside checkpointed calls whose recompute then reuses the
+    first pass's output (``halo/kernels/inkling2_loop_fused.py``). Off: measured no faster on H200 at 16384x1 (2.114 vs
+    2.100 s with the attention stash alone)."""
+    return env_flag("HALO_INKLING2_MOE_TAIL", False)
 
 
-def lean_step_graphs_enabled() -> bool:
-    """Whether the lean step replays CUDA graphs for the batch shapes whose every decoder-layer call keeps its
-    activations (short rows, where the step is bound by kernel launches)."""
-    return env_flag("HALO_LEAN_STEP_GRAPHS", True)
+def inkling2_merged_projections_enabled() -> bool:
+    """Whether Inkling-2-Mini's fused attention runs the projections that read one input (q, relative, sink and output
+    gate, and k and v where they share it) as one GEMM over the stacked frozen weights plus one over the stacked LoRA A
+    (``halo/models/families/inkling2_loop_fused.py``). Off: measured no faster on H200 (4096x1 0.494 vs 0.486 s)."""
+    return env_flag("HALO_INKLING2_MERGED_PROJECTIONS", False)
 
 
-def lean_step_stash_enabled() -> bool:
-    """Whether a decoder-layer call the lean step leaves checkpointed hands its recompute the outputs of its
-    attention and of its MoE block (``halo/models/recompute_stash.py``), which the recompute then does not run."""
-    return env_flag("HALO_LEAN_STEP_STASH", True)
+def inkling2_padded_head_enabled() -> bool:
+    """Whether Inkling-2-Mini's fused head runs its GEMMs on a 64-aligned zero-padded copy of the frozen head weight in
+    2,048-row chunks, with Liger's cross-entropy kernel on the unpadded columns (``halo/kernels/inkling2_padded_head.py``).
+    """
+    return env_flag("HALO_INKLING2_PADDED_HEAD", True)
 
 
-def lean_step_fused_lora_enabled() -> bool:
-    """Whether a run on the lean step computes its plain LoRA linears as one node each
-    (``halo/models/lora_fused_forward.py``) instead of through PEFT's forward."""
-    return env_flag("HALO_LEAN_STEP_FUSED_LORA", True)
+def inkling2_cuda_graphs_enabled() -> bool:
+    """Whether Inkling-2-Mini's embedding and decoder run as captured CUDA graphs (forward and backward) at a short,
+    unpadded shape whose decoder calls all keep their activations (``halo/models/families/inkling2_loop_fused.py``)."""
+    return env_flag("HALO_INKLING2_CUDA_GRAPHS", True)
 
 
-def lean_step_fused_head_enabled() -> bool:
-    """Whether the lean step's head runs the one-kernel row cross-entropy once it has matched the eager chain."""
-    return env_flag("HALO_LEAN_STEP_FUSED_HEAD", True)
-
-
-def lean_step_budget_fraction() -> float:
-    """The share of the device the lean step's checkpointing plan may fill (net of the memory outside the
-    allocator), from which it sizes how many decoder-layer calls keep their activations."""
-    return min(env_positive_float("HALO_LEAN_STEP_BUDGET_FRACTION", 0.9), 0.98)
-
-
-def lean_step_strict() -> bool:
-    """Raise where the lean step would otherwise fall back to the stock step (a refusal, an out-of-memory step)."""
-    return env_flag("HALO_LEAN_STEP_STRICT", False)
+def inkling2_checkpoint_plan_enabled() -> bool:
+    """Whether Inkling-2-Mini's checkpointed decoder calls keep their activations, the last calls first, where a
+    measured first step shows the device holds them (``halo/models/families/inkling2_loop_fused.py``)."""
+    return env_flag("HALO_INKLING2_CHECKPOINT_PLAN", True)
 
 
 def watchdog_bounded_seconds() -> float:

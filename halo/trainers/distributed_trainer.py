@@ -21,7 +21,6 @@ from halo.distributed.parallelism_rules import (
     reject_custom_parallelism_under_accelerate,
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
-from halo.kernels.inkling2_warm_up import join_inkling2_kernel_warm_up
 from halo.model_loading.liger.dispatch import (
     sanitize_liger_config,
     trl_reapplication_config,
@@ -617,7 +616,6 @@ class DistributedTrainerMixin(
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Arm FSDP2's per-window toggles and complete its post-backward after the inherited step. COLLECTIVE once a
         step's last backward is done, which frees the DeepEP buffers its grows retired."""
-        join_inkling2_kernel_warm_up()
         self._accumulate_unmasked_output_tokens(self._extract_output_token_count(inputs))
         self._accumulate_attention_flops(inputs)
         if self._pp_runner is not None:
@@ -629,9 +627,7 @@ class DistributedTrainerMixin(
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
         try:
-            loss = self._lean_training_step(model, inputs, num_items_in_batch)
-            if loss is None:
-                loss = super().training_step(model, inputs, num_items_in_batch)
+            loss = super().training_step(model, inputs, num_items_in_batch)
         except torch.OutOfMemoryError as e:
             # The peers die on launch failures in whatever kernel is on-stream (DeepEP combine, cuBLAS; Xid 43),
             # which read like a compute bug, so the rank that ran out of memory says so, whichever rank it is.
@@ -645,11 +641,6 @@ class DistributedTrainerMixin(
         if self.accelerator.sync_gradients:
             free_retired_ep_buffers()
         return loss
-
-    def _lean_training_step(self, model, inputs, num_items_in_batch) -> torch.Tensor | None:
-        """A trainer's own forward and backward of this micro-batch, returning what the inherited step returns (the
-        detached loss, gradients in place), or ``None`` to take the inherited step."""
-        return None
 
     def _warn_once_on_thin_memory_margin(self):
         """After the first optimizer step, where weights, grads, optimizer state and a backward's activations first

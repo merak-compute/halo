@@ -1,0 +1,455 @@
+"""Inkling 2's text attention as a banded Triton kernel with the relative logits read in place, plus FlashAttention-3
+for the bias-free far part of a full-attention layer.
+
+Every query attends to the keys at distances ``0 .. extent - 1`` with ``position_bias[b, q, h, q - kv]`` added to its
+scaled score (the band), and, on a full-attention layer, to the keys at distances ``>= extent`` with no bias (the far
+part, a causal FA3 call on the shifted rows). The sink logit joins the softmax as one more key whose value is zero, so
+the output is the sink-free attention scaled by ``sigmoid(lse - sink)``, as ``inkling2_relative_flex`` computes it.
+
+The band's bias tile is an affine load (each row's distances are consecutive), and its gradient is written once per
+element by the dQ kernel, with no atomics: the FlexAttention kernel gathers the bias per score and scatters its
+gradient atomically, which made a 16k-token layer 4-6x slower than its matmuls. The backward runs every part against
+the merged output and log-normalizer (the ring-attention identity), so the parts' gradients are the merged softmax's.
+
+Covers one document per row with no padding; the caller keeps FlexAttention for anything else."""
+
+from __future__ import annotations
+
+import math
+
+import torch
+import triton
+import triton.language as tl
+
+_LOG2E = 1.4426950408889634
+_LN2 = 0.6931471805599453
+
+
+@triton.jit(do_not_specialize=["S"])
+def _band_fwd_kernel(
+    Q,
+    K,
+    V,
+    Bias,
+    Sink,
+    Out,
+    Lse,
+    sqb,
+    sqs,
+    sqh,
+    skb,
+    sks,
+    skh,
+    svb,
+    svs,
+    svh,
+    S,
+    scale,
+    H: tl.constexpr,
+    GROUP: tl.constexpr,
+    E: tl.constexpr,
+    W: tl.constexpr,
+    D: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    MERGE_SINK: tl.constexpr,
+):
+    pid_m = tl.program_id(0)
+    pid_bh = tl.program_id(1)
+    b = pid_bh // H
+    h = pid_bh - b * H
+    kvh = h // GROUP
+    q0 = pid_m * BM
+    offs_m = q0 + tl.arange(0, BM)
+    offs_d = tl.arange(0, D)
+    rn = tl.arange(0, BN)
+    m_ok = offs_m < S
+    b64 = b.to(tl.int64)
+    m64 = offs_m.to(tl.int64)
+    q = tl.load(Q + b64 * sqb + m64[:, None] * sqs + h * sqh + offs_d[None, :], mask=m_ok[:, None], other=0.0)
+    qk_scale = scale * 1.4426950408889634
+    m_i = tl.full([BM], -1.0e30, tl.float32)
+    l_i = tl.zeros([BM], tl.float32)
+    acc = tl.zeros([BM, D], tl.float32)
+    bias_rows = Bias + ((b64 * S + m64) * H + h) * E
+    lo = tl.maximum(q0 - W + 1, 0)
+    lo = (lo // BN) * BN
+    hi = tl.minimum(q0 + BM, S)
+    for start_n in range(lo, hi, BN):
+        # Keys in reverse within the tile, so each row's distances (and bias reads) ascend.
+        kv = start_n + (BN - 1) - rn
+        kv_ok = (kv < S) & (kv >= 0)
+        kv64 = kv.to(tl.int64)
+        k = tl.load(K + b64 * skb + kv64[None, :] * sks + kvh * skh + offs_d[:, None], mask=kv_ok[None, :], other=0.0)
+        qk = tl.dot(q, k)
+        dist = offs_m[:, None] - kv[None, :]
+        valid = (dist >= 0) & (dist < W) & kv_ok[None, :] & m_ok[:, None]
+        bias = tl.load(bias_rows[:, None] + dist, mask=valid, other=0.0).to(tl.float32)
+        s = tl.where(valid, qk * qk_scale + bias * 1.4426950408889634, float("-inf"))
+        m_new = tl.maximum(m_i, tl.max(s, 1))
+        p = tl.exp2(s - m_new[:, None])
+        alpha = tl.exp2(m_i - m_new)
+        l_i = l_i * alpha + tl.sum(p, 1)
+        acc = acc * alpha[:, None]
+        v = tl.load(V + b64 * svb + kv64[:, None] * svs + kvh * svh + offs_d[None, :], mask=kv_ok[:, None], other=0.0)
+        acc = tl.dot(p.to(v.dtype), v, acc)
+        m_i = m_new
+    l_safe = tl.where(l_i > 0, l_i, 1.0)
+    out = acc / l_safe[:, None]
+    lse = (m_i + tl.log2(l_safe)) * 0.6931471805599453
+    if MERGE_SINK:
+        # The sink as a zero-value key: the band output, rounded as the kernel's own output would be, scaled by
+        # sigmoid(lse - sink) and rounded again; the stored log-normalizer counts the sink.
+        sink = tl.load(Sink + (b64 * S + m64) * H + h, mask=m_ok, other=0.0).to(tl.float32)
+        top = tl.maximum(lse, sink)
+        merged = top + tl.log(tl.exp(lse - top) + tl.exp(sink - top))
+        out = out.to(Out.dtype.element_ty).to(tl.float32) * tl.exp(lse - merged)[:, None]
+        lse = merged
+    tl.store(
+        Out + ((b64 * S + m64[:, None]) * H + h) * D + offs_d[None, :], out.to(Out.dtype.element_ty), mask=m_ok[:, None]
+    )
+    tl.store(Lse + (b64 * H + h) * S + offs_m, lse, mask=m_ok)
+
+
+@triton.jit(do_not_specialize=["S"])
+def _band_bwd_dkdv_kernel(
+    Q,
+    K,
+    V,
+    Bias,
+    DO,
+    Lse,
+    Dl,
+    DK,
+    DV,
+    sqb,
+    sqs,
+    sqh,
+    skb,
+    sks,
+    skh,
+    svb,
+    svs,
+    svh,
+    S,
+    scale,
+    H: tl.constexpr,
+    GROUP: tl.constexpr,
+    E: tl.constexpr,
+    W: tl.constexpr,
+    D: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+    pid_bk = tl.program_id(1)
+    KVH: tl.constexpr = H // GROUP
+    b = pid_bk // KVH
+    kvh = pid_bk - b * KVH
+    k0 = pid_n * BN
+    offs_n = k0 + tl.arange(0, BN)
+    offs_d = tl.arange(0, D)
+    rm = tl.arange(0, BM)
+    n_ok = offs_n < S
+    b64 = b.to(tl.int64)
+    n64 = offs_n.to(tl.int64)
+    k = tl.load(K + b64 * skb + n64[:, None] * sks + kvh * skh + offs_d[None, :], mask=n_ok[:, None], other=0.0)
+    v = tl.load(V + b64 * svb + n64[:, None] * svs + kvh * svh + offs_d[None, :], mask=n_ok[:, None], other=0.0)
+    dk = tl.zeros([BN, D], tl.float32)
+    dv = tl.zeros([BN, D], tl.float32)
+    qk_scale = scale * 1.4426950408889634
+    lo = (k0 // BM) * BM
+    hi = tl.minimum(k0 + BN - 1 + W, S)
+    for g in range(GROUP):
+        h = kvh * GROUP + g
+        for start_m in range(lo, hi, BM):
+            offs_m = start_m + rm
+            m_ok = offs_m < S
+            m64 = offs_m.to(tl.int64)
+            q = tl.load(Q + b64 * sqb + m64[:, None] * sqs + h * sqh + offs_d[None, :], mask=m_ok[:, None], other=0.0)
+            do = tl.load(DO + ((b64 * S + m64[:, None]) * H + h) * D + offs_d[None, :], mask=m_ok[:, None], other=0.0)
+            lse = tl.load(Lse + (b64 * H + h) * S + offs_m, mask=m_ok, other=0.0) * 1.4426950408889634
+            di = tl.load(Dl + (b64 * H + h) * S + offs_m, mask=m_ok, other=0.0)
+            qkT = tl.dot(k, tl.trans(q))
+            dist = offs_m[None, :] - offs_n[:, None]
+            valid = (dist >= 0) & (dist < W) & n_ok[:, None] & m_ok[None, :]
+            biasT = tl.load(
+                Bias + ((b64 * S + m64[None, :]) * H + h) * E + dist, mask=valid, other=0.0
+            ).to(tl.float32)
+            pT = tl.where(valid, tl.exp2(qkT * qk_scale + biasT * 1.4426950408889634 - lse[None, :]), 0.0)
+            dv = tl.dot(pT.to(do.dtype), do, dv)
+            dpT = tl.dot(v, tl.trans(do))
+            dsT = pT * (dpT - di[None, :])
+            dk = tl.dot(dsT.to(q.dtype), q, dk)
+    dk = dk * scale
+    tl.store(DK + ((b64 * S + n64[:, None]) * KVH + kvh) * D + offs_d[None, :], dk.to(DK.dtype.element_ty), mask=n_ok[:, None])
+    tl.store(DV + ((b64 * S + n64[:, None]) * KVH + kvh) * D + offs_d[None, :], dv.to(DV.dtype.element_ty), mask=n_ok[:, None])
+
+
+@triton.jit(do_not_specialize=["S"])
+def _band_bwd_dq_kernel(
+    Q,
+    K,
+    V,
+    Bias,
+    DO,
+    Lse,
+    Dl,
+    DQ,
+    DBias,
+    sqb,
+    sqs,
+    sqh,
+    skb,
+    sks,
+    skh,
+    svb,
+    svs,
+    svh,
+    S,
+    scale,
+    H: tl.constexpr,
+    GROUP: tl.constexpr,
+    E: tl.constexpr,
+    W: tl.constexpr,
+    D: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+):
+    pid_m = tl.program_id(0)
+    pid_bh = tl.program_id(1)
+    b = pid_bh // H
+    h = pid_bh - b * H
+    kvh = h // GROUP
+    q0 = pid_m * BM
+    offs_m = q0 + tl.arange(0, BM)
+    offs_d = tl.arange(0, D)
+    rn = tl.arange(0, BN)
+    m_ok = offs_m < S
+    b64 = b.to(tl.int64)
+    m64 = offs_m.to(tl.int64)
+    q = tl.load(Q + b64 * sqb + m64[:, None] * sqs + h * sqh + offs_d[None, :], mask=m_ok[:, None], other=0.0)
+    do = tl.load(DO + ((b64 * S + m64[:, None]) * H + h) * D + offs_d[None, :], mask=m_ok[:, None], other=0.0)
+    lse = tl.load(Lse + (b64 * H + h) * S + offs_m, mask=m_ok, other=0.0) * 1.4426950408889634
+    di = tl.load(Dl + (b64 * H + h) * S + offs_m, mask=m_ok, other=0.0)
+    qk_scale = scale * 1.4426950408889634
+    dq = tl.zeros([BM, D], tl.float32)
+    row_offset = ((b64 * S + m64) * H + h) * E
+    lo = tl.maximum(q0 - W + 1, 0)
+    lo = (lo // BN) * BN
+    hi = tl.minimum(q0 + BM, S)
+    for start_n in range(lo, hi, BN):
+        kv = start_n + (BN - 1) - rn
+        kv_ok = (kv < S) & (kv >= 0)
+        kv64 = kv.to(tl.int64)
+        k = tl.load(K + b64 * skb + kv64[:, None] * sks + kvh * skh + offs_d[None, :], mask=kv_ok[:, None], other=0.0)
+        v = tl.load(V + b64 * svb + kv64[:, None] * svs + kvh * svh + offs_d[None, :], mask=kv_ok[:, None], other=0.0)
+        qk = tl.dot(q, tl.trans(k))
+        dist = offs_m[:, None] - kv[None, :]
+        valid = (dist >= 0) & (dist < W) & kv_ok[None, :] & m_ok[:, None]
+        bias_ptrs = row_offset[:, None] + dist
+        bias = tl.load(Bias + bias_ptrs, mask=valid, other=0.0).to(tl.float32)
+        p = tl.where(valid, tl.exp2(qk * qk_scale + bias * 1.4426950408889634 - lse[:, None]), 0.0)
+        dp = tl.dot(do, tl.trans(v))
+        ds = p * (dp - di[:, None])
+        tl.store(DBias + bias_ptrs, ds.to(DBias.dtype.element_ty), mask=valid)
+        dq = tl.dot(ds.to(k.dtype), k, dq)
+    dq = dq * scale
+    tl.store(DQ + ((b64 * S + m64[:, None]) * H + h) * D + offs_d[None, :], dq.to(DQ.dtype.element_ty), mask=m_ok[:, None])
+
+
+# Measured at 16k tokens on H200 (tools/bandbench.py).
+FWD_CONFIG = (64, 128, 4, 3)  # BM, BN, num_warps, num_stages
+DKDV_CONFIG = (32, 64, 4, 2)  # BM (queries), BN (keys), num_warps, num_stages
+DQ_CONFIG = (64, 32, 4, 2)
+
+
+def _strides(t: torch.Tensor) -> tuple[int, int, int]:
+    return t.stride(0), t.stride(1), t.stride(2)
+
+
+def _band_forward(q, k, v, bias, scale, window, sinks=None):
+    """The band's ``(out [B, S, H, D], lse [B, H, S])``; with ``sinks`` (``[B, S, H]``, contiguous), merged with the
+    sink: the final output and the log-normalizer over the band and the sink."""
+    batch, length, heads, dim = q.shape
+    group = heads // k.shape[2]
+    out = torch.empty((batch, length, heads, dim), device=q.device, dtype=q.dtype)
+    lse = torch.empty((batch, heads, length), device=q.device, dtype=torch.float32)
+    bm, bn, warps, stages = FWD_CONFIG
+    _band_fwd_kernel[(triton.cdiv(length, bm), batch * heads)](
+        q, k, v, bias, sinks if sinks is not None else bias, out, lse, *_strides(q), *_strides(k), *_strides(v),
+        length, scale, H=heads, GROUP=group, E=bias.shape[-1], W=window, D=dim, BM=bm, BN=bn,
+        MERGE_SINK=sinks is not None, num_warps=warps, num_stages=stages,
+    )
+    return out, lse
+
+
+@triton.jit(do_not_specialize=["S"])
+def _band_delta_kernel(DO, O, Lse, Sink, Delta, DSink, S, H: tl.constexpr, D: tl.constexpr, BR: tl.constexpr):
+    """Per (b, s, h): delta = dO . O into ``[B, H, S]`` and the sink's gradient -exp(sink - lse) * delta into
+    ``[B, S, H]``."""
+    rows = tl.program_id(0) * BR + tl.arange(0, BR)
+    total = S * H
+    ok = rows < total
+    offs_d = tl.arange(0, D)
+    r64 = rows.to(tl.int64)
+    b = tl.program_id(1).to(tl.int64)
+    base = (b * total + r64)[:, None] * D + offs_d[None, :]
+    do = tl.load(DO + base, mask=ok[:, None], other=0.0).to(tl.float32)
+    o = tl.load(O + base, mask=ok[:, None], other=0.0).to(tl.float32)
+    delta = tl.sum(do * o, axis=1)
+    s = rows // H
+    h = rows - s * H
+    lse_off = (b * H + h) * S + s
+    tl.store(Delta + lse_off, delta, mask=ok)
+    lse = tl.load(Lse + lse_off, mask=ok, other=0.0)
+    sink = tl.load(Sink + b * total + r64, mask=ok, other=0.0).to(tl.float32)
+    tl.store(DSink + b * total + r64, (-tl.exp(sink - lse) * delta).to(DSink.dtype.element_ty), mask=ok)
+
+
+def _delta_and_sink_grad(d_out, out, lse, sinks):
+    batch, length, heads, dim = out.shape
+    delta = torch.empty((batch, heads, length), device=out.device, dtype=torch.float32)
+    d_sink = torch.empty((batch, length, heads), device=out.device, dtype=sinks.dtype)
+    rows = 64
+    _band_delta_kernel[(triton.cdiv(length * heads, rows), batch)](
+        d_out, out, lse, sinks, delta, d_sink, length, H=heads, D=dim, BR=rows, num_warps=4
+    )
+    return delta, d_sink
+
+
+def _band_backward(q, k, v, bias, d_out, lse, delta, scale, window):
+    batch, length, heads, dim = q.shape
+    kv_heads = k.shape[2]
+    group = heads // kv_heads
+    dq = torch.empty((batch, length, heads, dim), device=q.device, dtype=q.dtype)
+    dk = torch.empty((batch, length, kv_heads, dim), device=q.device, dtype=k.dtype)
+    dv = torch.empty((batch, length, kv_heads, dim), device=q.device, dtype=v.dtype)
+    # The dQ kernel writes every distance a query reaches; only the first ``window - 1`` queries reach fewer than all.
+    dbias = torch.empty_like(bias)
+    dbias[:, : min(length, window)].zero_()
+    bm, bn, warps, stages = DKDV_CONFIG
+    _band_bwd_dkdv_kernel[(triton.cdiv(length, bn), batch * kv_heads)](
+        q, k, v, bias, d_out, lse, delta, dk, dv, *_strides(q), *_strides(k), *_strides(v), length, scale,
+        H=heads, GROUP=group, E=bias.shape[-1], W=window, D=dim, BM=bm, BN=bn, num_warps=warps, num_stages=stages,
+    )
+    bm, bn, warps, stages = DQ_CONFIG
+    _band_bwd_dq_kernel[(triton.cdiv(length, bm), batch * heads)](
+        q, k, v, bias, d_out, lse, delta, dq, dbias, *_strides(q), *_strides(k), *_strides(v), length, scale,
+        H=heads, GROUP=group, E=bias.shape[-1], W=window, D=dim, BM=bm, BN=bn, num_warps=warps, num_stages=stages,
+    )
+    return dq, dk, dv, dbias
+
+
+def _far_forward(q, k, v, scale, extent):
+    from flash_attn_interface import _flash_attn_forward  # noqa: PLC0415
+
+    out, lse, *_ = _flash_attn_forward(
+        q[:, extent:], k[:, :-extent], v[:, :-extent], softmax_scale=scale, causal=True
+    )
+    return out, lse
+
+
+def _far_backward(q, k, v, d_out, out, lse, scale, extent):
+    from flash_attn_interface import _flash_attn_backward  # noqa: PLC0415
+
+    qf, kf, vf = q[:, extent:].contiguous(), k[:, :-extent].contiguous(), v[:, :-extent].contiguous()
+    dq, dk, dv = torch.empty_like(qf), torch.empty_like(kf), torch.empty_like(vf)
+    _flash_attn_backward(
+        d_out[:, extent:].contiguous(),
+        qf,
+        kf,
+        vf,
+        out[:, extent:].contiguous(),
+        lse[:, :, extent:].contiguous(),
+        dq=dq,
+        dk=dk,
+        dv=dv,
+        softmax_scale=scale,
+        is_causal=True,
+    )
+    return dq, dk, dv
+
+
+class _BandAttention(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, q, k, v, rel_states, proj, sinks, scale, window, far, stash):
+        """``q`` ``[B, S, H, D]``, ``k``/``v`` ``[B, S, KV, D]``, the relative logits ``rel_states @ proj``
+        (``[B, S, H, R] @ [R, E]``), ``sinks`` ``[B, S, H]``. The ``[B, S, H, E]`` logits are rebuilt in the backward
+        rather than held. ``stash`` (a dict) carries a checkpointed call's output from its first pass to its recompute,
+        which then runs no attention kernel: the first pass fills it, the recompute takes it."""
+        extent = proj.shape[-1]
+        length = q.shape[1]
+        sinks = sinks.contiguous()
+        use_far = far and length > extent
+        recorded = stash.pop("band", None) if stash is not None else None
+        if recorded is not None:
+            out, lse = recorded
+            ctx.save_for_backward(q, k, v, rel_states, proj, sinks, out, lse)
+            ctx.meta = (scale, window, use_far)
+            return out
+        bias = rel_states @ proj
+        if not use_far:
+            out, lse = _band_forward(q, k, v, bias, scale, window, sinks)
+        else:
+            out_band, lse_band = _band_forward(q, k, v, bias, scale, window)
+            out_far, lse_far = _far_forward(q, k, v, scale, extent)
+            lse = torch.logaddexp(lse_band, sinks.float().permute(0, 2, 1))
+            lse_rows = lse[:, :, extent:]
+            lse_rows.copy_(torch.logaddexp(lse_rows, lse_far))
+            merged = out_band.float() * torch.exp(lse_band - lse).transpose(1, 2).unsqueeze(-1)
+            far_weight = torch.exp(lse_far - lse[:, :, extent:]).transpose(1, 2).unsqueeze(-1)
+            merged[:, extent:] += out_far.float() * far_weight
+            out = merged.to(q.dtype)
+        del bias
+        if stash is not None and not torch.is_grad_enabled():
+            stash["band"] = (out, lse)
+        ctx.save_for_backward(q, k, v, rel_states, proj, sinks, out, lse)
+        ctx.meta = (scale, window, use_far)
+        return out
+
+    @staticmethod
+    def backward(ctx, d_out):
+        q, k, v, rel_states, proj, sinks, out, lse = ctx.saved_tensors
+        scale, window, use_far = ctx.meta
+        d_out = d_out.contiguous()
+        bias = rel_states @ proj
+        delta, d_sink = _delta_and_sink_grad(d_out, out, lse, sinks)
+        dq, dk, dv, dbias = _band_backward(q, k, v, bias, d_out, lse, delta, scale, window)
+        del bias
+        if use_far:
+            extent = proj.shape[-1]
+            dq_far, dk_far, dv_far = _far_backward(q, k, v, d_out, out, lse, scale, extent)
+            dq[:, extent:] += dq_far
+            dk[:, :-extent] += dk_far
+            dv[:, :-extent] += dv_far
+        d_rel = dbias @ proj.t() if ctx.needs_input_grad[3] else None
+        d_proj = None
+        if ctx.needs_input_grad[4]:
+            d_proj = rel_states.reshape(-1, rel_states.shape[-1]).t() @ dbias.reshape(-1, dbias.shape[-1])
+        return dq, dk, dv, d_rel, d_proj, d_sink, None, None, None, None
+
+
+def band_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    rel_states: torch.Tensor,
+    proj: torch.Tensor,
+    sinks: torch.Tensor,
+    scale: float,
+    window: int,
+    full: bool,
+    stash: dict | None = None,
+) -> torch.Tensor:
+    """``[B, S, H, D]``: the band (distances below ``window``, which is the bias extent) with the relative logits
+    ``rel_states @ proj`` (``[B, S, H, R] @ [R, E]``), the far part (``full``) without, and the sink, in one softmax.
+    ``q`` ``[B, S, H, D]``, ``k``/``v`` ``[B, S, KV, D]``, ``sinks`` ``[B, S, H]``. ``stash``: a checkpointed call's
+    slot, filled by its no-grad first pass and taken by its recompute."""
+    if proj.shape[-1] != window:
+        raise ValueError(f"the band covers the bias extent: window {window}, extent {proj.shape[-1]}")
+    return _BandAttention.apply(q, k, v, rel_states, proj, sinks, float(scale), int(window), bool(full), stash)
+
+
+def head_dim_supported(dim: int) -> bool:
+    return dim in (64, 128) and math.log2(dim).is_integer()
