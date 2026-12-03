@@ -111,9 +111,47 @@ def _relu_squared_job(config, device: torch.device):
     return relu2
 
 
+def _lean_ffn_job(config, device: torch.device):
+    """The routed experts' fused backward kernel, on rows of the experts' intermediate width."""
+
+    def lean_ffn() -> None:
+        from halo.env import nemotron_lean_ffn_enabled  # noqa: PLC0415
+        from halo.kernels import lean_expert_ffn  # noqa: PLC0415
+
+        if not nemotron_lean_ffn_enabled():
+            return
+        torch.cuda.set_device(device)
+        width = getattr(config, "moe_intermediate_size", None) or 1024
+        rows, bf16 = 16, torch.bfloat16
+        u = torch.zeros(rows, width, device=device, dtype=bf16)
+        lean_expert_ffn._routed_bwd_kernel[(rows,)](
+            u,
+            torch.zeros_like(u),
+            torch.zeros(rows, device=device, dtype=bf16),
+            torch.empty_like(u),
+            torch.empty_like(u),
+            torch.empty(rows, device=device, dtype=torch.float32),
+            width,
+            1.0,
+            BLOCK=lean_expert_ffn._BLOCK_M,
+        )
+        torch.cuda.synchronize(device)
+
+    return lean_ffn
+
+
+def _jobs(config, device: torch.device) -> list:
+    return [
+        _scan_job(config, device),
+        _norm_job(config, device),
+        _relu_squared_job(config, device),
+        _lean_ffn_job(config, device),
+    ]
+
+
 def _warm(config, device: torch.device) -> None:
     started = time.perf_counter()
-    jobs = [_scan_job(config, device), _norm_job(config, device), _relu_squared_job(config, device)]
+    jobs = _jobs(config, device)
 
     def guarded(job) -> None:
         try:
@@ -194,7 +232,7 @@ def _main(argv: list[str]) -> int:
     device = torch.device("cuda", int(spec["device"]))
     torch.cuda.set_device(device)
     failed = 0
-    for job in (_scan_job(config, device), _norm_job(config, device), _relu_squared_job(config, device)):
+    for job in _jobs(config, device):
         try:
             job()
         except Exception:  # noqa: BLE001 — the trainer compiles what this could not

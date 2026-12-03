@@ -228,10 +228,19 @@ class DeepEPDispatcher:
             self._live = True
 
     def combine(
-        self, x: torch.Tensor, topk_weights: torch.Tensor, handle: object, *, owner: nn.Module
+        self,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        handle: object,
+        *,
+        owner: nn.Module,
+        replay_value: bool = True,
     ) -> torch.Tensor:
         """Combine expert outputs back to their tokens' positions; the identity in no-op mode. Replayed under
-        ``owner`` in a recompute like :meth:`dispatch`, since the combine writes the same shared buffer."""
+        ``owner`` in a recompute like :meth:`dispatch`, since the combine writes the same shared buffer. With
+        ``replay_value`` off the recompute gets an uninitialised tensor of the combined shape instead of the cached
+        result, for an owner whose recompute saves no value computed from it: the result is then not held from the
+        first pass to the recompute."""
         if self._noop:
             return x
         scope = active_recompute_scope()
@@ -239,9 +248,12 @@ class DeepEPDispatcher:
             return DeepEPCombineFunction.apply(x, topk_weights, handle, self)
         slot = scope.slot(owner, "combine")
         if scope.is_recompute:
-            return ReplayCombineFunction.apply(x, topk_weights, handle, self, slot["combined"])
+            cached = slot["combined"]
+            if not isinstance(cached, torch.Tensor):
+                cached = x.new_empty(cached)
+            return ReplayCombineFunction.apply(x, topk_weights, handle, self, cached)
         combined = DeepEPCombineFunction.apply(x, topk_weights, handle, self)
-        slot["combined"] = combined.detach()
+        slot["combined"] = combined.detach() if replay_value else tuple(combined.shape)
         return combined
 
     def destroy(self, *, free_buffer: bool = True) -> None:

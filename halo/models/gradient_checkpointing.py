@@ -271,22 +271,22 @@ def _call_with_gradient_carrying_input(self, *args, **kwargs):
 class KeepPlan:
     """Which checkpointed layers of a Nemotron-H stack keep their activations at a step's token count, instead of
     recomputing their forward in the backward. Decided from the token count alone, so every rank decides alike and
-    the collectives a recompute or a backward issues stay paired; the MoE layers first, as their recompute replays
-    the routed GEMMs and the shared expert for the least memory kept.
+    the collectives a recompute or a backward issues stay paired. The attention layers go first, then the MoE layers,
+    then the Mamba layers: the order of recompute time saved per byte kept.
 
-    The memory model is the 8x H100 EP8 full fine-tune of Lightning, measured with the whole stack checkpointed: about
-    36 GiB allocated up to 4,096 tokens a rank, then about 1.1 MiB more a token (46.8 GiB at 16,384, 55.9 at 3 x
-    8,192). A kept layer holds about 59 KB a token (MoE) or 92 KB (Mamba, attention), measured at 4,096 tokens a
-    rank, taken here with a margin."""
+    The memory model is the 8x H100 EP8 full fine-tune of Lightning with the lean expert FFN, measured as peak
+    allocated GiB: with the whole stack checkpointed 44.3 at 16,384 tokens a rank and 52.3 at 3 x 8,192, so about
+    29 GiB of weights, optimizer state and gathered parameters under 0.98 MiB a token of checkpoints and replay
+    caches; with every layer kept 46.2 at 4,096 tokens, so 3.3 MiB a token for the 52 layers together. At 16,384
+    tokens a kept attention layer held 24 KB a token and saved 4.9 ms, a kept MoE layer 50 KB and 3.3 ms; the Mamba
+    layers hold the rest, about 85 KB each. The shares below carry a margin. Reserved memory ran 8.5 to 12.5 GiB
+    over allocated (69.2 GiB at 7 x 4,096 with 56.7 allocated), which is what bounds the budget."""
 
-    BASE_GIB = 36.0
-    BASE_FLAT_TOKENS = 4096
-    BASE_BYTES_PER_TOKEN = 1.25 * 2**20
-    KEEP_BYTES_PER_TOKEN = {"moe": 66e3}
-    OTHER_BYTES_PER_TOKEN = 102e3
-    # Past this a step checkpoints every layer: at 16,384 tokens six MoE layers kept saved 2.2% of the step (1.59 to
-    # 1.555 s) and raised the memory in use from 62.6 to 75.7 GB of the 80, too near the edge for what it saves.
-    MAX_TOKENS = 8192
+    PERSISTENT_GIB = 29.0
+    CHECKPOINTED_BYTES_PER_TOKEN = 1.02 * 2**20
+    KEEP_BYTES_PER_TOKEN = {"full_attention": 28e3, "moe": 52e3}
+    OTHER_BYTES_PER_TOKEN = 95e3
+    ORDER = ("full_attention", "moe")
 
     def __init__(self, counts: dict[object, int], budget_gib: float):
         self.counts = counts
@@ -297,14 +297,14 @@ class KeepPlan:
         plan = self._cache.get(tokens)
         if plan is None:
             plan = self._cache[tokens] = self._plan(tokens)
+            logger.info(f"Keep plan at {tokens} tokens a rank: {plan} of {self.counts}")
         return plan
 
     def _plan(self, tokens: int) -> dict[object, int]:
-        base = self.BASE_GIB + max(0, tokens - self.BASE_FLAT_TOKENS) * self.BASE_BYTES_PER_TOKEN / 2**30
-        budget = self.budget_gib - base if tokens <= self.MAX_TOKENS else 0.0
+        budget = self.budget_gib - self.PERSISTENT_GIB - tokens * self.CHECKPOINTED_BYTES_PER_TOKEN / 2**30
         plan: dict[object, int] = {}
-        kinds = sorted(self.counts, key=lambda kind: kind != "moe")
-        for kind in kinds:
+        rank = {kind: position for position, kind in enumerate(self.ORDER)}
+        for kind in sorted(self.counts, key=lambda kind: rank.get(kind, len(rank))):
             cost = tokens * self.KEEP_BYTES_PER_TOKEN.get(kind, self.OTHER_BYTES_PER_TOKEN) / 2**30
             keep = 0 if budget <= 0 else min(self.counts[kind], int(budget // cost))
             plan[kind] = keep

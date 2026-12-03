@@ -160,13 +160,20 @@ def fused_relu_squared_enabled() -> bool:
     return env_flag("HALO_FUSED_RELU2", True)
 
 
+def nemotron_lean_ffn_enabled() -> bool:
+    """Whether Nemotron-H's EP layers run their routed experts and shared expert as one autograd node each
+    (``halo/kernels/lean_expert_ffn.py``), which saves only its input rows and the up projection's output and lets a
+    checkpoint recompute stop there; off, the eager chain of gather, GEMMs, ``relu²`` and unpermute."""
+    return env_flag("HALO_NEMOTRON_LEAN_FFN", True)
+
+
 def gc_keep_budget_gib(device_gib: float) -> float:
     """The allocated GiB a rank's step may reach when checkpointed Nemotron-H layers keep their activations instead
-    of recomputing them (``halo/models/gradient_checkpointing.py``, ``KeepPlan``): 73% of the device by default, about
-    58 GiB on an 80 GB H100. ``0`` checkpoints every layer, as the run's config asks."""
+    of recomputing them (``halo/models/gradient_checkpointing.py``, ``KeepPlan``): 75.5% of the device by default,
+    about 60 GiB on an 80 GB H100. ``0`` checkpoints every layer, as the run's config asks."""
     value = env_float("HALO_GC_KEEP_BUDGET_GIB", None)
     if value is None:
-        return 0.73 * device_gib
+        return 0.755 * device_gib
     return max(0.0, value)
 
 

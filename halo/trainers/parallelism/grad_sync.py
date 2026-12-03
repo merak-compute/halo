@@ -180,8 +180,13 @@ class GradientSyncMixin:
             # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
             # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
             # grads train with.
-            for grad in (param.grad for param in expert_params if param.grad is not None):
-                grad.div_(expert_divisor)
+            # A layer whose backward already made this divide (the lean expert FFN) names its parameters.
+            prescaled = {
+                id(param) for layer in self._ep_layers() for param in layer.prescaled_expert_params(expert_divisor)
+            }
+            for param in expert_params:
+                if param.grad is not None and id(param) not in prescaled:
+                    param.grad.div_(expert_divisor)
             if ep_cfg.sweeps_router_grads:
                 # The router hook's SUM over the DP scope and divide, in a few collectives for every layer's tensors.
                 averaged = agree_grad_presence(self._ep_dp_averaged_params(), ep_cfg.dp_scope_group)

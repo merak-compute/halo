@@ -346,7 +346,9 @@ class EPMoELayerBase(
             )
 
         with self._perf("ep.combine"):
-            combined = self.dispatcher.combine(output, recv_topk_weights, handle, owner=self)
+            combined = self.dispatcher.combine(
+                output, recv_topk_weights, handle, owner=self, replay_value=self._replays_combined_value()
+            )
 
         if self.expert_tp_size > 1:
             # The partners' partial outputs summed in token space: exact because the combine is linear, and the
@@ -354,6 +356,16 @@ class EPMoELayerBase(
             combined = SumAcrossGroup.apply(combined.clone(), self.expert_tp_group)
 
         return combined
+
+    def prescaled_expert_params(self, divisor: int) -> list[nn.Parameter]:
+        """This rank's expert parameters whose gradients the layer's own backward already divided by ``divisor``, the
+        post-backward sweep's data-parallel divide, which then leaves them alone; none by default."""
+        return []
+
+    def _replays_combined_value(self) -> bool:
+        """Whether a checkpoint recompute of this layer is handed the first pass's combined output. A family whose
+        recompute saves nothing computed from it returns False, and the output is not held between the passes."""
+        return True
 
     def _rank_uniform_dispatch_input(self, flat: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         """``flat`` as a grad-requiring leaf when the experts train but no dispatch operand needs grad, so every rank
