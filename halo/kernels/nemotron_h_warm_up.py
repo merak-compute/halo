@@ -107,7 +107,7 @@ def _relu_squared_job(config, device: torch.device):
 
 
 def _lean_ffn_job(config, device: torch.device):
-    """The routed experts' fused backward kernel, on rows of the experts' intermediate width."""
+    """The routed experts' fused backward kernel and the wire-width gather, at the model's widths."""
 
     def lean_ffn() -> None:
         from halo.env import ep_wire_output_enabled, nemotron_lean_ffn_enabled  # noqa: PLC0415
@@ -142,8 +142,7 @@ def _lean_ffn_job(config, device: torch.device):
 
 
 def _routing_job(config, device: torch.device):
-    """The fused routing kernels, forward and backward, at the router's width and top-k with one selection bias (the
-    adopted native correction bias), as the EP layers launch them."""
+    """The fused routing kernels, forward and backward, at the router's width and top-k with one selection bias."""
 
     def routing() -> None:
         from halo.env import nemotron_fused_routing_enabled  # noqa: PLC0415

@@ -20,7 +20,12 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from halo.env import mamba_fused_dt_prep_enabled, mamba_ssd_backward_precision, mamba_ssd_precision
+from halo.env import (
+    mamba_fused_dt_prep_enabled,
+    mamba_fused_state_pass_enabled,
+    mamba_ssd_backward_precision,
+    mamba_ssd_precision,
+)
 from halo.models.attention.tensor_memo import TensorMemo
 
 CHUNK = 64
@@ -37,6 +42,13 @@ _X_STAGES = None
 _FWD_STAGES = None
 _FWD_WARPS = 4
 _PASS_WARPS = 4
+# The fused state kernels (``_chunk_state_pass_fwd``, ``_dstate_pass_bwd``): one program per head and block of state
+# dims walks the chunks in order, so the chunks' own states never round-trip through memory.
+_FUSED_STATE_FWD = mamba_fused_state_pass_enabled()
+_FUSED_STATE_BWD = _FUSED_STATE_FWD
+_STATE_BLOCK_N = 32
+_STATE_WARPS = 4
+_STATE_STAGES = 2
 
 
 def _stages(value) -> dict:
@@ -165,6 +177,83 @@ def _state_pass_fwd(ST, DECAY, nc, H: tl.constexpr, PN: tl.constexpr, BLOCK: tl.
         run = run * d2 + l2
         tl.store(ST + ((b * nc + c0 + 3) * H + h) * PN + offs, run, mask=(offs < PN) & (c0 + 3 < nc))
         run = run * d3 + l3
+
+
+@triton.jit
+def _chunk_state_pass_fwd(
+    X, Bm, DT, ACS, SEG, DECAY, ST, T, Tp, nc,
+    s_xb, s_xt, s_xh, s_xp, s_bb, s_bt, s_bg, s_bn,
+    H: tl.constexpr, G: tl.constexpr, P: tl.constexpr, N: tl.constexpr, Q: tl.constexpr, BN: tl.constexpr,
+    PREC: tl.constexpr,
+):  # fmt: skip
+    """:func:`_chunk_state_fwd` and :func:`_state_pass_fwd` in one pass over the chunks per head and block of state
+    dims: each chunk's entering state is stored, then its own state (the same product) is formed in registers and
+    carried, ``run * decay + local`` as the pass adds it. The chunks' own states never reach memory."""
+    bh = tl.program_id(0)
+    nb = tl.program_id(1)
+    b = bh // H
+    h = bh % H
+    g = h // (H // G)
+    p = tl.arange(0, P)
+    n = nb * BN + tl.arange(0, BN)
+    q = tl.arange(0, Q)
+    run = tl.zeros((P, BN), dtype=tl.float32)
+    for c in range(0, nc):
+        tl.store(ST + ((b * nc + c) * H + h) * P * N + p[:, None] * N + n[None, :], run)
+        t = c * Q + q
+        valid = t < T
+        last = tl.minimum(c * Q + Q - 1, T - 1)
+        seg = tl.load(SEG + b * T + t, mask=valid, other=-2)
+        seg_last = tl.load(SEG + b * T + last)
+        a = tl.load(ACS + (b * Tp + t) * H + h)
+        a_last = tl.load(ACS + (b * Tp + c * Q + Q - 1) * H + h)
+        dt = tl.load(DT + (b * T + t) * H + h, mask=valid, other=0.0)
+        w = tl.where(valid & (seg == seg_last), tl.exp(tl.minimum(a_last - a, 0.0)) * dt, 0.0)
+        x = tl.load(X + b * s_xb + t[:, None] * s_xt + h * s_xh + p[None, :] * s_xp, mask=valid[:, None], other=0.0)
+        bm = tl.load(Bm + b * s_bb + t[:, None] * s_bt + g * s_bg + n[None, :] * s_bn, mask=valid[:, None], other=0.0)
+        local = _dot(tl.trans(x.to(tl.float32) * w[:, None]), bm.to(tl.float32), PREC, False, True)
+        d = tl.load(DECAY + (b * nc + c) * H + h)
+        run = run * d + local
+
+
+@triton.jit
+def _dstate_pass_bwd(
+    DY, Cm, ACS, SEG, ST, DECAY, DST, DDEC, T, Tp, nc,
+    s_cb, s_ct, s_cg, s_cn,
+    H: tl.constexpr, G: tl.constexpr, P: tl.constexpr, N: tl.constexpr, Q: tl.constexpr, BN: tl.constexpr,
+    PREC: tl.constexpr,
+):  # fmt: skip
+    """:func:`_dstate_local_bwd` and :func:`_state_pass_bwd` in one pass, last chunk first, per head and block of
+    state dims: each chunk's slot takes the gradient of the state leaving it, ``DDEC`` [b, chunks, H, N // BN] this
+    block's share of the decay's gradient, and the carry adds the chunk's own term (the same product) in registers."""
+    bh = tl.program_id(0)
+    nb = tl.program_id(1)
+    nblk = tl.num_programs(1)
+    b = bh // H
+    h = bh % H
+    g = h // (H // G)
+    p = tl.arange(0, P)
+    n = nb * BN + tl.arange(0, BN)
+    q = tl.arange(0, Q)
+    carry = tl.zeros((P, BN), dtype=tl.float32)
+    for i in range(0, nc):
+        c = nc - 1 - i
+        t = c * Q + q
+        valid = t < T
+        seg = tl.load(SEG + b * T + t, mask=valid, other=-2)
+        seg_prev = tl.load(SEG + b * T + tl.maximum(c * Q - 1, 0))
+        seg_prev = tl.where(c > 0, seg_prev, -3)
+        a = tl.load(ACS + (b * Tp + t) * H + h)
+        scale = tl.where(seg == seg_prev, tl.exp(a), 0.0)
+        dy = tl.load(DY + ((b * T + t[:, None]) * H + h) * P + p[None, :], mask=valid[:, None], other=0.0)
+        cm = tl.load(Cm + b * s_cb + t[:, None] * s_ct + g * s_cg + n[None, :] * s_cn, mask=valid[:, None], other=0.0)
+        local = _dot(tl.trans(dy * scale[:, None]), cm.to(tl.float32), PREC, False, True)
+        slot = ((b * nc + c) * H + h) * P * N + p[:, None] * N + n[None, :]
+        state = tl.load(ST + slot)
+        d = tl.load(DECAY + (b * nc + c) * H + h)
+        tl.store(DST + slot, carry)
+        tl.store(DDEC + ((b * nc + c) * H + h) * nblk + nb, tl.sum(tl.sum(carry * state, axis=1), axis=0))
+        carry = local + d * carry
 
 
 @triton.jit
@@ -498,14 +587,22 @@ def _scan_forward(x, dt, acs, decay, B, C, D, seg):
         C, B, cb, length, chunks, *C.stride(), *B.stride(),
         G=groups, N=state, Q=CHUNK, BN=min(state, 64), PREC=prec, num_warps=4,
     )  # fmt: skip
-    _chunk_state_fwd[(chunks, batch * heads)](
-        x, B, dt, acs, seg, states, length, padded, chunks, *x.stride(), *B.stride(),
-        H=heads, G=groups, P=head_dim, N=state, Q=CHUNK, PREC=prec, num_warps=_FWD_WARPS, **_stages(_FWD_STAGES),
-    )  # fmt: skip
-    pn = head_dim * state
-    _state_pass_fwd[(batch * heads, pn // _PN_BLOCK)](
-        states, decay, chunks, H=heads, PN=pn, BLOCK=_PN_BLOCK, num_warps=_PASS_WARPS
-    )
+    if _FUSED_STATE_FWD:
+        block_n = min(state, _STATE_BLOCK_N)
+        _chunk_state_pass_fwd[(batch * heads, state // block_n)](
+            x, B, dt, acs, seg, decay, states, length, padded, chunks, *x.stride(), *B.stride(),
+            H=heads, G=groups, P=head_dim, N=state, Q=CHUNK, BN=block_n, PREC=prec, num_warps=_STATE_WARPS,
+            **_stages(_STATE_STAGES),
+        )  # fmt: skip
+    else:
+        _chunk_state_fwd[(chunks, batch * heads)](
+            x, B, dt, acs, seg, states, length, padded, chunks, *x.stride(), *B.stride(),
+            H=heads, G=groups, P=head_dim, N=state, Q=CHUNK, PREC=prec, num_warps=_FWD_WARPS, **_stages(_FWD_STAGES),
+        )  # fmt: skip
+        pn = head_dim * state
+        _state_pass_fwd[(batch * heads, pn // _PN_BLOCK)](
+            states, decay, chunks, H=heads, PN=pn, BLOCK=_PN_BLOCK, num_warps=_PASS_WARPS
+        )
     _chunk_scan_fwd[(chunks, batch * heads)](
         x, C, cb, dt, acs, seg, states, D, y, length, padded, chunks, *x.stride(), *C.stride(),
         H=heads, G=groups, P=head_dim, N=state, Q=CHUNK, PREC=prec, num_warps=_FWD_WARPS, **_stages(_FWD_STAGES),
@@ -522,16 +619,25 @@ def _scan_backward(dy, x, dt, acs, decay, B, C, D, seg, cb, states):
     prec = _backward_precision()
     dy = dy.contiguous().float()
     dstates = torch.empty_like(states)
-    _dstate_local_bwd[(chunks, batch * heads)](
-        dy, C, acs, seg, dstates, length, padded, chunks, *C.stride(),
-        H=heads, G=groups, P=head_dim, N=state, Q=CHUNK, PREC=prec, num_warps=_FWD_WARPS, **_stages(_FWD_STAGES),
-    )  # fmt: skip
-    pn = head_dim * state
-    blocks = pn // _PN_BLOCK
-    ddecay = torch.empty(batch, chunks, heads, blocks, device=x.device, dtype=torch.float32)
-    _state_pass_bwd[(batch * heads, blocks)](
-        dstates, states, decay, ddecay, chunks, H=heads, PN=pn, BLOCK=_PN_BLOCK, num_warps=_PASS_WARPS
-    )
+    if _FUSED_STATE_BWD:
+        block_n = min(state, _STATE_BLOCK_N)
+        ddecay = torch.empty(batch, chunks, heads, state // block_n, device=x.device, dtype=torch.float32)
+        _dstate_pass_bwd[(batch * heads, state // block_n)](
+            dy, C, acs, seg, states, decay, dstates, ddecay, length, padded, chunks, *C.stride(),
+            H=heads, G=groups, P=head_dim, N=state, Q=CHUNK, BN=block_n, PREC=prec, num_warps=_STATE_WARPS,
+            **_stages(_STATE_STAGES),
+        )  # fmt: skip
+    else:
+        _dstate_local_bwd[(chunks, batch * heads)](
+            dy, C, acs, seg, dstates, length, padded, chunks, *C.stride(),
+            H=heads, G=groups, P=head_dim, N=state, Q=CHUNK, PREC=prec, num_warps=_FWD_WARPS, **_stages(_FWD_STAGES),
+        )  # fmt: skip
+        pn = head_dim * state
+        blocks = pn // _PN_BLOCK
+        ddecay = torch.empty(batch, chunks, heads, blocks, device=x.device, dtype=torch.float32)
+        _state_pass_bwd[(batch * heads, blocks)](
+            dstates, states, decay, ddecay, chunks, H=heads, PN=pn, BLOCK=_PN_BLOCK, num_warps=_PASS_WARPS
+        )
     dx = torch.empty(x.shape, device=x.device, dtype=x.dtype)
     ddt = torch.empty_like(dt)
     dacs = torch.empty_like(acs)

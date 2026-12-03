@@ -274,6 +274,16 @@ def mamba_ssd_precision() -> str:
     return value if value in ("split", "ieee", "tf32x3", "tf32") else "split"
 
 
+def mamba_fused_state_pass_enabled() -> bool:
+    """Whether the Triton scan forms each chunk's own state inside the pass that carries the states over the chunks,
+    forward and backward (``halo/kernels/mamba2_ssd.py``, ``_chunk_state_pass_fwd`` / ``_dstate_pass_bwd``), instead of
+    writing the chunks' own states to memory and reading them back in a second kernel. One H100, one layer, forward /
+    forward+backward: 16,384 tokens 1.58 / 5.33 -> 1.26 / 4.89 ms, 3 x 8,192 2.19 / 7.58 -> 1.70 / 6.85, the same
+    output and gradients within 1e-5 (the decay's gradient summed in another order); 8x H100 at 16,384 tokens a step
+    took ~1.105 s against ~1.13."""
+    return env_flag("HALO_MAMBA_FUSED_STATE_PASS", True)
+
+
 def mamba_ssd_backward_precision() -> str:
     """The products' precision in the scan's backward kernels (``HALO_MAMBA_SSD_BWD_PRECISION``), the same choices;
     ``tf32`` by default: one tensor-core pass per product where ``split`` takes two or three. The gradients those
