@@ -31,6 +31,7 @@ from halo.env import (
     lean_step_budget_fraction,
     lean_step_enabled,
     lean_step_fused_head_enabled,
+    lean_step_fused_lora_enabled,
     lean_step_graphs_enabled,
     lean_step_stash_enabled,
     lean_step_strict,
@@ -41,6 +42,7 @@ from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.gradient_checkpointing_plan import plan_layers
 from halo.models.introspection.module_tree import hidden_state_backbone
 from halo.models.introspection.unwrapping import base_transformers_model
+from halo.models.lora_fused_forward import install_fused_lora_forward
 from halo.models.recompute_stash import CallStash
 from halo.runtime.ranks import get_global_world_size, is_global_main_process
 
@@ -333,6 +335,8 @@ class LeanSFTStep:
         self._graphs_enabled = lean_step_graphs_enabled()
         self._stash_enabled = lean_step_stash_enabled()
         self._last_calls = 0
+        if lean_step_fused_lora_enabled():
+            install_fused_lora_forward()
         LeanSFTStep._live.add(self)
 
     @classmethod

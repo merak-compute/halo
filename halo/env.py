@@ -165,6 +165,12 @@ def lean_step_stash_enabled() -> bool:
     return env_flag("HALO_LEAN_STEP_STASH", True)
 
 
+def lean_step_fused_lora_enabled() -> bool:
+    """Whether a run on the lean step computes its plain LoRA linears as one node each
+    (``halo/models/lora_fused_forward.py``) instead of through PEFT's forward."""
+    return env_flag("HALO_LEAN_STEP_FUSED_LORA", True)
+
+
 def lean_step_fused_head_enabled() -> bool:
     """Whether the lean step's head runs the one-kernel row cross-entropy once it has matched the eager chain."""
     return env_flag("HALO_LEAN_STEP_FUSED_HEAD", True)
