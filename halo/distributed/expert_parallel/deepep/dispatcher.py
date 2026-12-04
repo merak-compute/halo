@@ -19,6 +19,7 @@ from halo.distributed.expert_parallel.deepep.backends import (
     free_all_ep_buffers,
 )
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
+from halo.env import env_flag
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
 from halo.runtime.collectives import barrier
 from halo.runtime.ranks import is_global_main_process
@@ -31,8 +32,10 @@ _live_dispatchers: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 
 
 def _deterministic_dispatch() -> bool:
-    """HF's ``Trainer.__init__`` turns torch's deterministic mode on for ``full_determinism``."""
-    return torch.are_deterministic_algorithms_enabled()
+    """HF's ``Trainer.__init__`` turns torch's deterministic mode on for ``full_determinism``;
+    ``HALO_DEEPEP_DETERMINISTIC=1`` asks for DeepEP's prefix-sum token placement alone (a fixed receive order, so the
+    experts' weight-gradient sums run in the same row order whatever the arrival timing)."""
+    return torch.are_deterministic_algorithms_enabled() or env_flag("HALO_DEEPEP_DETERMINISTIC", True)
 
 
 def _release_uninitialized_memory_fill() -> None:

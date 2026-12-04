@@ -15,17 +15,22 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-_BLOCK = 4096
+# Columns a row program takes per iteration, per-lane accumulators included (8x H200, 5,734 rows of 262,144: 6.6 ms
+# against 7.0 at 1,024/8 warps and 10.4 for the block-reducing kernel this replaced).
+_BLOCK = 512
+_NUM_WARPS = 4
 
 
 @triton.jit
 def _round(x, DT: tl.constexpr):
-    """``x`` rounded to ``DT`` and back. bf16 rounds on the bits (nearest, ties to even): the compiler folds a
-    ``to(bf16).to(fp32)`` pair away, which would skip the eager ops' roundings. Finite inputs only."""
+    """``x`` rounded to ``DT`` and back. bf16 rounds with the hardware conversion (nearest, ties to even) behind inline
+    assembly: the compiler folds a ``to(bf16).to(fp32)`` pair away, which would skip the eager ops' roundings, and
+    emulating it on the bits costs five integer ops a rounding in a compute-bound kernel."""
     if DT == tl.bfloat16:
-        bits = x.to(tl.uint32, bitcast=True)
-        bits = (bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000
-        return bits.to(tl.float32, bitcast=True)
+        half = tl.inline_asm_elementwise(
+            "cvt.rn.bf16.f32 $0, $1;", "=h,f", [x], dtype=tl.bfloat16, is_pure=True, pack=1
+        )
+        return half.to(tl.float32)
     return x.to(DT).to(tl.float32)
 
 
@@ -52,45 +57,58 @@ def _softcap_ce_kernel(
     grad_scale,
     BLOCK: tl.constexpr,
 ):
+    """One supervised row. The first pass keeps, per lane, a running max, the exp-sum and the exp-weighted sum of the
+    softcapped logits under it (one ``exp`` per element: the smaller of the new value and the running max is scaled by
+    the other) and the lane's first arg-max, combined across lanes once at the end; it overwrites each logit with its
+    ``tanh`` output ``t`` (exact in the half dtype), from which the second pass rebuilds ``z`` without another
+    ``tanh`` and writes the gradient."""
     row = tl.program_id(0).to(tl.int64)
     ptr = LOGITS + row * stride
     DT: tl.constexpr = LOGITS.dtype.element_ty
     target = tl.load(TARGET + row).to(tl.int64)
     cols = tl.arange(0, BLOCK)
-
-    m = tl.full([], float("-inf"), tl.float32)
-    total = tl.zeros([], tl.float32)
-    weighted = tl.zeros([], tl.float32)
-    best = tl.full([], float("-inf"), tl.float32)
-    best_idx = tl.zeros([], tl.int64)
-    for start in range(0, n_cols, BLOCK):
-        c = start + cols
-        inside = c < n_cols
-        x = tl.load(ptr + c, mask=inside, other=0.0).to(tl.float32)
-        _, z = _softcapped(x, inv_cap, cap, DT)
-        z = tl.where(inside, z, float("-inf"))
-        block_max = tl.max(z, 0)
-        block_arg = tl.argmax(z, 0)
-        better = block_max > best
-        best_idx = tl.where(better, start + block_arg.to(tl.int64), best_idx)
-        best = tl.where(better, block_max, best)
-        m_new = tl.maximum(m, block_max)
-        rescale = tl.exp(m - m_new)
-        e = tl.exp(z - m_new)
-        total = total * rescale + tl.sum(e, 0)
-        weighted = weighted * rescale + tl.sum(tl.where(inside, e * z, 0.0), 0)
-        m = m_new
-    lse = m + tl.log(total)
+    # Before the first pass overwrites it.
     _, z_target = _softcapped(tl.load(ptr + target).to(tl.float32), inv_cap, cap, DT)
-    tl.store(LOSS + row, lse - z_target)
-    tl.store(ENTROPY + row, lse - weighted / total)
-    tl.store(PRED + row, best_idx)
 
+    # Finite: the first real value always takes over (softcapped logits are within +-cap).
+    m = tl.full([BLOCK], -3.0e38, tl.float32)
+    total = tl.zeros([BLOCK], tl.float32)
+    weighted = tl.zeros([BLOCK], tl.float32)
+    best = tl.full([BLOCK], float("-inf"), tl.float32)
+    best_idx = tl.zeros([BLOCK], tl.int32)
     for start in range(0, n_cols, BLOCK):
         c = start + cols
         inside = c < n_cols
         x = tl.load(ptr + c, mask=inside, other=0.0).to(tl.float32)
         t, z = _softcapped(x, inv_cap, cap, DT)
+        tl.store(ptr + c, t.to(DT), mask=inside)
+        d = z - m
+        e = tl.exp(-tl.abs(d))
+        up = d > 0
+        total = tl.where(inside, tl.where(up, total * e + 1.0, total + e), total)
+        weighted = tl.where(inside, tl.where(up, weighted * e + z, weighted + e * z), weighted)
+        m = tl.where(inside & up, z, m)
+        # Strictly greater: a lane keeps its first column of a tie.
+        better = inside & (z > best)
+        best_idx = tl.where(better, c, best_idx)
+        best = tl.where(better, z, best)
+    top = tl.max(m, 0)
+    rescale = tl.exp(m - top)
+    total_all = tl.sum(total * rescale, 0)
+    lse = top + tl.log(total_all)
+    tl.store(LOSS + row, lse - z_target)
+    tl.store(ENTROPY + row, lse - tl.sum(weighted * rescale, 0) / total_all)
+    best_all = tl.max(best, 0)
+    # The first column holding the row's max, as torch's argmax returns.
+    tl.store(PRED + row, tl.min(tl.where(best == best_all, best_idx, 2147483647), 0).to(tl.int64))
+
+    # Every thread's ``t`` stores visible to the whole program before they are read back.
+    tl.debug_barrier()
+    for start in range(0, n_cols, BLOCK):
+        c = start + cols
+        inside = c < n_cols
+        t = tl.load(ptr + c, mask=inside, other=0.0).to(tl.float32)
+        z = _round(t * cap, DT)
         p = tl.exp(z - lse)
         g = (p - tl.where(c == target, 1.0, 0.0)) * grad_scale
         g = _round(g, DT)  # the fp32 logits' cast back
@@ -140,7 +158,7 @@ class _SoftcapHeadLoss(torch.autograd.Function):
             1.0 / float(cap),
             1.0 / count,
             BLOCK=_BLOCK,
-            num_warps=8,
+            num_warps=_NUM_WARPS,
         )
         ctx.save_for_backward(selected, weight, rows, logits)
         ctx.num_rows = hidden.shape[0]

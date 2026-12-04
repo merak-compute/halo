@@ -7,6 +7,8 @@ import torch
 import torch.nn.functional as F
 from torch.autograd import Function
 
+from halo.env import env_flag
+
 # torch's grouped GEMM reads every operand's trailing stride as a multiple of this; a rank or width below it is refused
 # with a stride error at the first matmul, not at construction.
 GROUPED_MM_STRIDE_ALIGNMENT_BYTES = 16
@@ -38,6 +40,30 @@ class _DeferredWeightGrads:
         self.held = 0
         self.eligible: frozenset[int] | set[int] = frozenset()
         self.pending: list[tuple] = []
+        # Weight gradients already computed on the side stream: (weight, grad), added to ``.grad`` at the flush.
+        self.computed: list[tuple] = []
+        self._streams: dict[int, torch.cuda.Stream] = {}
+
+    def side_stream(self, device: torch.device) -> torch.cuda.Stream:
+        index = device.index if device.index is not None else torch.cuda.current_device()
+        stream = self._streams.get(index)
+        if stream is None:
+            stream = self._streams[index] = torch.cuda.Stream(device=index)
+        return stream
+
+    def launch_beside(self, mat_a: torch.Tensor, weight: torch.Tensor, grad_output: torch.Tensor, offs) -> None:
+        """The weight's gradient now, on a side stream: it runs beside the backward's next DeepEP calls, which leave
+        most SMs idle, instead of after the backward. The same GEMM on the same operands, so the same bits."""
+        main = torch.cuda.current_stream(mat_a.device)
+        side = self.side_stream(mat_a.device)
+        side.wait_stream(main)
+        with torch.cuda.stream(side):
+            _, grad = grouped_mm_grads(mat_a, weight, grad_output, offs, False, True)
+        # The operands' blocks stay out of the main stream's reuse until the side stream has read them.
+        for tensor in (mat_a, grad_output, offs):
+            if isinstance(tensor, torch.Tensor):
+                tensor.record_stream(side)
+        self.computed.append((weight, grad))
 
     def admits(self, mat_a: torch.Tensor, weight: torch.Tensor, grad_output: torch.Tensor) -> bool:
         """One of the scope's parameters, a plain leaf nothing hooks, under a first-order backward, while the budget
@@ -49,6 +75,9 @@ class _DeferredWeightGrads:
             return False
         if weight._backward_hooks or getattr(weight, "_post_accumulate_grad_hooks", None):
             return False
+        if mat_a.is_cuda and defer_overlap_enabled():
+            # Computed at once beside the backward: no operand outlives the side stream's read of it.
+            return True
         size = mat_a.numel() * mat_a.element_size() + grad_output.numel() * grad_output.element_size()
         if self.held + size > self.budget:
             return False
@@ -57,7 +86,18 @@ class _DeferredWeightGrads:
 
     def flush(self) -> None:
         pending, self.pending, self.held = self.pending, [], 0
+        computed, self.computed = self.computed, []
         with torch.no_grad():
+            if computed:
+                main = torch.cuda.current_stream(computed[0][1].device)
+                main.wait_stream(self.side_stream(computed[0][1].device))
+                for weight, grad in computed:
+                    # Made on the side stream, used on the main one from here.
+                    grad.record_stream(main)
+                    if weight.grad is None:
+                        weight.grad = grad
+                    else:
+                        weight.grad.add_(grad)
             for mat_a, weight, grad_output, offs in pending:
                 _, grad = grouped_mm_grads(mat_a, weight, grad_output, offs, False, True)
                 if weight.grad is None:
@@ -66,10 +106,21 @@ class _DeferredWeightGrads:
                     weight.grad.add_(grad)
 
     def discard(self) -> None:
-        self.pending, self.held = [], 0
+        if self.computed:
+            main = torch.cuda.current_stream(self.computed[0][1].device)
+            main.wait_stream(self.side_stream(self.computed[0][1].device))
+        self.pending, self.held, self.computed = [], 0, []
 
 
 _deferred = _DeferredWeightGrads()
+
+
+def defer_overlap_enabled() -> bool:
+    """``HALO_EP_DEFER_OVERLAP=1`` computes each deferred weight gradient on a side stream as its backward node runs,
+    instead of at the scope's exit. Off by default: on Gemma 4 26B-A4B ep8 it was slower (8192x1 0.794 vs 0.776 s,
+    1024x8 0.722 vs 0.702; the GEMMs take the SMs DeepEP's kernels wait for) and the run's step-5 loss jumped
+    (1.371 vs 1.176 at 8192x1, j000222)."""
+    return env_flag("HALO_EP_DEFER_OVERLAP", False)
 
 
 @contextlib.contextmanager
@@ -116,9 +167,13 @@ class _GroupedMMFunction(Function):
         mat_a, mat_b, offs = ctx.saved_tensors
         needs_a, needs_b = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
         if needs_b and _deferred.admits(mat_a, mat_b, grad_output):
-            # The weight's gradient waits for the scope's exit (:func:`deferring_weight_grads`).
+            # The weight's gradient waits for the scope's exit (:func:`deferring_weight_grads`), or with
+            # HALO_EP_DEFER_OVERLAP runs now on a side stream and is added to ``.grad`` there.
             grad_mat_a, _ = grouped_mm_grads(mat_a, mat_b, grad_output, offs, needs_a, False)
-            _deferred.pending.append((mat_a, mat_b, grad_output, offs))
+            if mat_a.is_cuda and defer_overlap_enabled():
+                _deferred.launch_beside(mat_a, mat_b, grad_output, offs)
+            else:
+                _deferred.pending.append((mat_a, mat_b, grad_output, offs))
             return grad_mat_a, None, None
         grad_mat_a, grad_mat_b = grouped_mm_grads(mat_a, mat_b, grad_output, offs, needs_a, needs_b)
         return grad_mat_a, grad_mat_b, None

@@ -13,6 +13,12 @@ from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
 from halo.kernels.fused_glu import resolve_fused_glu_mul
+from halo.kernels.rms_norm_tiled import (
+    rms_norm_tiled,
+    rms_norm_tiled_enabled,
+    rms_norm_tiled_min_elements,
+    rms_norm_tiled_supported,
+)
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -85,6 +91,14 @@ def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return normed if weight is None else weight * normed
     if weight is not None and weight.dtype != hidden_states.dtype:
         return torch.nn.functional.rms_norm(hidden_states.float(), shape, weight.float(), eps).type_as(hidden_states)
+    if (
+        torch.is_grad_enabled()
+        and hidden_states.numel() >= rms_norm_tiled_min_elements()
+        and rms_norm_tiled_enabled()
+        and rms_norm_tiled_supported(hidden_states, weight)
+    ):
+        # The same forward op and bits; a faster backward on large norms (halo/kernels/rms_norm_tiled.py).
+        return rms_norm_tiled(hidden_states, weight, eps)
     return torch.nn.functional.rms_norm(hidden_states, shape, weight, eps)
 
 

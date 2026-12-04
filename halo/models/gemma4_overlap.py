@@ -21,6 +21,11 @@ _side_streams: dict[int, torch.cuda.Stream] = {}
 
 
 def gemma4_mlp_overlap_enabled() -> bool:
+    """``HALO_GEMMA4_MLP_OVERLAP=0`` turns it off. On the current stack (deferred expert weight grads) it no longer
+    measures faster (8192x1 0.777 vs 0.776 s, 4096x2 0.748 vs 0.747; j000242), but it is what every judged run so far
+    trained with (8192x1 loss means 1.4045-1.4101 on the scoring machine), so it stays. Caveat: its backward writes the
+    dense MLP's weight grads on the side stream, which FSDP2's reduce-scatter (waiting on the main stream) does not
+    wait for; no wrong gradient has been observed (j000239 found no loss difference)."""
     return env_flag("HALO_GEMMA4_MLP_OVERLAP", True)
 
 

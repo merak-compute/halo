@@ -25,11 +25,10 @@ _TILE_ELEMENTS = 1024
 
 @triton.jit
 def _rnd(x):
-    """``x`` rounded to bf16 (nearest, ties to even) and back, on the bits: a ``to(bf16).to(fp32)`` pair may be folded
-    away by the compiler. Finite inputs only (the RoPE operands are)."""
-    bits = x.to(tl.uint32, bitcast=True)
-    bits = (bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000
-    return bits.to(tl.float32, bitcast=True)
+    """``x`` rounded to bf16 (nearest, ties to even) and back, by the hardware conversion behind inline assembly: a
+    ``to(bf16).to(fp32)`` pair may be folded away by the compiler, and rounding on the bits costs five integer ops."""
+    half = tl.inline_asm_elementwise("cvt.rn.bf16.f32 $0, $1;", "=h,f", [x], dtype=tl.bfloat16, is_pure=True, pack=1)
+    return half.to(tl.float32)
 
 
 @triton.jit(do_not_specialize=["positions", "heads", "seq", "cos_batch_stride", "half", "backward"])
