@@ -32,10 +32,12 @@ def _row_tile(Offs, t, E: tl.constexpr, BM: tl.constexpr):
 
 # K and N are runtime values (Mini's gate/up and down shapes share one binary per kernel).
 @triton.jit
-def _gmm_kernel(X, W, Offs, Y, N, K, E: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
-                CHUNK: tl.constexpr):
+def _gmm_kernel(X, W, Offs, Y, Idx, N, K, E: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+                CHUNK: tl.constexpr, GATHER: tl.constexpr):
     """``Y[rows of e] = X[rows of e] @ W[e]``: ``X`` ``[rows, K]``, ``W`` ``[E, K, N]``, ``Y`` ``[rows, N]``; a
-    program takes up to ``CHUNK`` row tiles of one expert in turn (the later ones read the weight tile from L2)."""
+    program takes up to ``CHUNK`` row tiles of one expert in turn (the later ones read the weight tile from L2).
+    ``GATHER``: row ``r`` of the product is row ``Idx[r]`` of ``X`` (the routed rows read where they are, with no
+    permuted copy)."""
     e, m_first, end = _row_tile(Offs, tl.program_id(1), E, BM * CHUNK)
     if e < E:
         w_base = W + e.to(tl.int64) * K * N
@@ -44,10 +46,14 @@ def _gmm_kernel(X, W, Offs, Y, N, K, E: tl.constexpr, BM: tl.constexpr, BN: tl.c
             rows = m0 + tl.arange(0, BM)
             ok = rows < end
             r64 = rows.to(tl.int64)
+            if GATHER:
+                src = tl.load(Idx + r64, mask=ok, other=0).to(tl.int64)
+            else:
+                src = r64
             acc = tl.zeros([BM, BN], tl.float32)
             for k0 in range(0, K, BK):
                 k = k0 + tl.arange(0, BK)
-                x = tl.load(X + r64[:, None] * K + k[None, :], mask=ok[:, None], other=0.0)
+                x = tl.load(X + src[:, None] * K + k[None, :], mask=ok[:, None], other=0.0)
                 w = tl.load(w_base + k[:, None] * N + cols[None, :])
                 acc = tl.dot(x, w, acc)
             tl.store(Y + r64[:, None] * N + cols[None, :], acc.to(Y.dtype.element_ty), mask=ok[:, None])
@@ -85,6 +91,8 @@ BWD_CONFIG = (128, 128, 64, 8, 3, 1)
 # same bits; at 2,048 tokens 0.566 -> 0.580, so not there).
 BWD_CONFIG_WIDE = (128, 256, 64, 8, 4, 1)
 BWD_WIDE_MAX_ROWS = 8192
+# The same rows where 256 does not divide K (down at 1,024 tokens: 0.223 -> 0.201 ms, same bits).
+BWD_CONFIG_SMALL = (64, 128, 64, 4, 3, 1)
 # Routed rows up to which the forward runs here (4,096 tokens at top-8), torch's grouped GEMM above; the transposed
 # product up to rows x output width of 2,048 tokens of gate/up (4,096 of down: 0.402 vs 0.459 ms, j000048).
 FWD_MAX_ROWS = 32768
@@ -104,16 +112,19 @@ def covers(x: torch.Tensor, weight: torch.Tensor) -> bool:
     return n % FWD_CONFIG[1] == 0 and k % FWD_CONFIG[2] == 0 and k % BWD_CONFIG[1] == 0 and n % BWD_CONFIG[2] == 0
 
 
-def gmm(x: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor, config=None) -> torch.Tensor:
-    """``F.grouped_mm(x, weight, offs=offs)`` for ``x`` ``[rows, K]``, ``weight`` ``[E, K, N]``, int32 ``offs``."""
+def gmm(x: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor, config=None, index=None) -> torch.Tensor:
+    """``F.grouped_mm(x, weight, offs=offs)`` for ``x`` ``[rows, K]``, ``weight`` ``[E, K, N]``, int32 ``offs``; with
+    ``index`` (int64 ``[rows]``), ``F.grouped_mm(x[index], weight, offs=offs)`` without the gathered copy."""
     bm, bn, bk, warps, stages, chunk = config or FWD_CONFIG
     experts, k, n = weight.shape
     x = x.contiguous()
-    y = torch.empty((x.shape[0], n), device=x.device, dtype=x.dtype)
-    if x.shape[0]:
+    rows = x.shape[0] if index is None else index.shape[0]
+    y = torch.empty((rows, n), device=x.device, dtype=x.dtype)
+    if rows:
         # Column tiles fastest: the programs running together read whole rows of one expert's weight.
-        grid = (n // bn, triton.cdiv(x.shape[0], bm * chunk) + experts)
-        _gmm_kernel[grid](x, weight, offs, y, n, k, E=experts, BM=bm, BN=bn, BK=bk, CHUNK=chunk, num_warps=warps,
+        grid = (n // bn, triton.cdiv(rows, bm * chunk) + experts)
+        _gmm_kernel[grid](x, weight, offs, y, index.contiguous() if index is not None else offs, n, k, E=experts,
+                          BM=bm, BN=bn, BK=bk, CHUNK=chunk, GATHER=index is not None, num_warps=warps,
                           num_stages=stages)
     return y
 
@@ -137,18 +148,34 @@ def _enabled() -> bool:
     return inkling2_fused_enabled() and inkling2_expert_gemm_enabled()
 
 
-def forward_mm(x: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
-    """``F.grouped_mm(x, weight, offs=offs)``, here where it is faster."""
+def forward_mm(x: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor, source=None) -> torch.Tensor:
+    """``F.grouped_mm(x, weight, offs=offs)``, here where it is faster. ``source`` (``(rows, index)``): ``x`` is the
+    unwritten ``rows[index]`` of a deferred gather (halo.kernels.moe_permute), read in place by the kernel here and
+    written first for torch's."""
     if x.shape[0] <= FWD_MAX_ROWS and _enabled() and covers(x, weight):
+        if source is not None and source[0].dim() == 2 and source[0].dtype == x.dtype:
+            return gmm(source[0], weight, offs, index=source[1])
+        if source is not None:
+            _write_gather(x, source)
         return gmm(x, weight, offs)
+    if source is not None:
+        _write_gather(x, source)
     return torch.nn.functional.grouped_mm(x, weight, offs=offs)
+
+
+def _write_gather(x: torch.Tensor, source) -> None:
+    from halo.kernels.moe_permute import gather_rows  # noqa: PLC0415
+
+    gather_rows(source[0], source[1], out=x)
 
 
 def backward_mm(grad: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
     """``F.grouped_mm(grad, weight.transpose(-2, -1), offs=offs)``, here where it is faster."""
     if grad.shape[0] * weight.shape[1] <= BWD_MAX_WORK and _enabled() and covers(grad, weight):
-        wide = grad.shape[0] <= BWD_WIDE_MAX_ROWS and weight.shape[1] % BWD_CONFIG_WIDE[1] == 0
-        return gmm_t(grad, weight, offs, BWD_CONFIG_WIDE if wide else None)
+        config = None
+        if grad.shape[0] <= BWD_WIDE_MAX_ROWS:
+            config = BWD_CONFIG_WIDE if weight.shape[1] % BWD_CONFIG_WIDE[1] == 0 else BWD_CONFIG_SMALL
+        return gmm_t(grad, weight, offs, config)
     return torch.nn.functional.grouped_mm(grad.contiguous(), weight.transpose(-2, -1), offs=offs)
 
 
@@ -156,15 +183,16 @@ class _FrozenGroupedMM(torch.autograd.Function):
     """``x @ weight[expert]`` with a frozen ``weight``: no weight gradient, nothing but ``offs`` held."""
 
     @staticmethod
-    def forward(ctx, x, weight, offs):
+    def forward(ctx, x, weight, offs, source):
         ctx.save_for_backward(weight, offs)
-        return forward_mm(x, weight, offs)
+        return forward_mm(x, weight, offs, source)
 
     @staticmethod
     def backward(ctx, grad):
         weight, offs = ctx.saved_tensors
-        return backward_mm(grad, weight, offs), None, None
+        return backward_mm(grad, weight, offs), None, None, None
 
 
-def frozen_grouped_mm(x: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
-    return _FrozenGroupedMM.apply(x, weight, offs.to(torch.int32))
+def frozen_grouped_mm(x: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor, source=None) -> torch.Tensor:
+    """``source``: see :func:`forward_mm`."""
+    return _FrozenGroupedMM.apply(x, weight, offs.to(torch.int32), source)

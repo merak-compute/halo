@@ -163,6 +163,18 @@ def inkling2_expert_gemm_enabled() -> bool:
     return env_flag("HALO_INKLING2_EXPERT_GEMM", True)
 
 
+def inkling2_sparse_router_enabled() -> bool:
+    """Whether the backward of Inkling-2-Mini's router logits adds each token's top-k weight rows, in the order the
+    dense fp32 GEMM over all experts meets them (the logits' gradient is zero at the others): the same bits."""
+    return env_flag("HALO_INKLING2_SPARSE_ROUTER", True)
+
+
+def inkling2_moe_gather_enabled() -> bool:
+    """Whether that grouped GEMM reads the routed rows of its [gate | up] product in place, through the sort's
+    index, instead of from a permuted copy of the tokens (the same product; one pass over the routed rows less)."""
+    return env_flag("HALO_INKLING2_MOE_GATHER", True)
+
+
 def inkling2_lean_kept_calls_enabled() -> bool:
     """Whether, on a step above 4096 tokens (where the checkpoint plan cannot keep every decoder call), the calls that
     keep their activations hold less and rebuild it, bit for bit, in the backward: the message-gate logits and the fp32

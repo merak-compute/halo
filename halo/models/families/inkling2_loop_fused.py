@@ -12,6 +12,7 @@ from __future__ import annotations
 import functools
 import gc
 import logging
+import sys
 import threading
 import time
 
@@ -27,9 +28,11 @@ from halo.env import (
     inkling2_fused_enabled,
     inkling2_fused_head_enabled,
     inkling2_lean_kept_calls_enabled,
+    inkling2_moe_gather_enabled,
     inkling2_moe_tail_enabled,
     inkling2_expert_gemm_enabled,
     inkling2_padded_head_enabled,
+    inkling2_sparse_router_enabled,
 )
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, inkling2_relative_flex_attention
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
@@ -112,6 +115,12 @@ def _warm_jobs(text, device: torch.device) -> list:
     def swiglu():
         gu = z(tokens, 2 * width)
         run(k.softcapped_swiglu_packed(gu, text.mlp_gate_softcap, text.mlp_up_softcap), [gu])
+        # The router's backward over the selected experts.
+        experts = getattr(text, "num_experts", None) or 128
+        flat = z(tokens, hidden)
+        logits = k.router_logits(flat, z(experts, hidden, dtype=fp32, grad=False))
+        logits.grad_fn.indices = torch.zeros((tokens, text.num_experts_per_tok), device=device, dtype=torch.int64)
+        run(logits, [flat])
 
     def residuals():
         combos = [(0, True, 1, fp32)]
@@ -145,10 +154,12 @@ def _warm_jobs(text, device: torch.device) -> list:
             scale = z(heads, dim, grad=False)
             run(k.head_norm(x, heads, k.NORM_L2_CLIP, scale=scale, threshold=1.0), [x])
             run(k.head_norm(x, heads, k.NORM_L2_CLIP, scale=scale, position_scale=position_scale, threshold=1.0), [x])
+            run(k.head_norm(x, heads, k.NORM_L2_CLIP, scale=scale, threshold=1.0, from_out=True), [x])
         weight = z(kv_heads * head_dim, sconv_k, grad=False)
         x = z(1, tokens, kv_heads * head_dim)
-        run(k.head_norm(x, kv_heads, k.NORM_L2_CLIP, conv_weight=weight, threshold=1.0), [x])
-        run(k.head_norm(x, kv_heads, k.NORM_RMS, conv_weight=weight, eps=1e-6), [x])
+        for from_out in (False, True):
+            run(k.head_norm(x, kv_heads, k.NORM_L2_CLIP, conv_weight=weight, threshold=1.0, from_out=from_out), [x])
+            run(k.head_norm(x, kv_heads, k.NORM_RMS, conv_weight=weight, eps=1e-6, from_out=from_out), [x])
         static = z(sconv_k, kv_heads * head_dim, grad=False)
         dynamic = z(1, tokens, kv_heads * sconv_k)
         for norm, kwargs in ((k.NORM_L2_CLIP, {"threshold": 1.0}), (k.NORM_RMS, {"eps": 1e-6})):
@@ -167,7 +178,9 @@ def _warm_jobs(text, device: torch.device) -> list:
         # The one-node gate the layers run (its fused backward kernel).
         down, stacked = z(64, 2 * hidden, grad=False), z(2 * hidden, 64, grad=False)
         weight = z(hidden, grad=False)
-        run(k.message_gate_norm(hidden_states, messages.select(-2, 1), down, stacked, weight, 1e-6, 1e-6, bf16), [])
+        for relaxed in (False, True):
+            gate_args = (hidden_states, messages.select(-2, 1), down, stacked, weight, 1e-6, 1e-6, bf16)
+            run(k.message_gate_norm(*gate_args, relaxed=relaxed), [])
 
     def band():
         if not inkling2_band_attention_enabled():
@@ -203,6 +216,9 @@ def _warm_jobs(text, device: torch.device) -> list:
             gate_up, down, offs, weights, sorted_token_idx, inv_map, text.mlp_gate_softcap, text.mlp_up_softcap
         )
         run(out, [gate_up, weights])
+        from halo.kernels.moe_permute import gather_rows  # noqa: PLC0415
+
+        gather_rows(torch.zeros(rows_per_token, hidden, device=device, dtype=bf16), sorted_token_idx)
 
     def expert_gemm():
         if not inkling2_expert_gemm_enabled():
@@ -214,9 +230,11 @@ def _warm_jobs(text, device: torch.device) -> list:
         weight = torch.zeros((experts, 128, 256), device=device, dtype=bf16)
         offs = torch.arange(1, experts + 1, device=device, dtype=torch.int32)
         eg.gmm(torch.zeros((experts, 128), device=device, dtype=bf16), weight, offs)
+        eg.gmm(torch.zeros((experts, 128), device=device, dtype=bf16), weight, offs, index=torch.arange(experts, device=device))
         eg.gmm_t(torch.zeros((experts, 256), device=device, dtype=bf16), weight, offs)
         wide = torch.zeros((experts, 256, 256), device=device, dtype=bf16)
         eg.gmm_t(torch.zeros((experts, 256), device=device, dtype=bf16), wide, offs, eg.BWD_CONFIG_WIDE)
+        eg.gmm_t(torch.zeros((experts, 256), device=device, dtype=bf16), weight, offs, eg.BWD_CONFIG_SMALL)
 
     def head():
         if not inkling2_fused_head_enabled():
@@ -237,7 +255,7 @@ def _warm_jobs(text, device: torch.device) -> list:
             sink.register().buffer = torch.zeros(1, tokens, n, hidden, device=device, dtype=bf16)
         partial = z(1, tokens, hidden, dtype=partial_dtype)
         query = z(queries, hidden, grad=False)
-        out = k.block_residual(z(1, tokens, n, hidden), ext, partial, query, 1e-6, link, queries > 1, sink)
+        out = k.block_residual(z(1, tokens, n, hidden), ext, partial, query, 1e-6, link, queries > 1, sink, True)
         rows = out if queries > 1 else (out,)
         rows[0].grad_fn.apply(*[torch.zeros_like(row) for row in rows])
 
@@ -792,6 +810,7 @@ def _gate_norm(
             lean,
             h_lazy[0].register(h_lazy[1]) if lean and h_lazy is not None else None,
             m_lazy[0].register(m_lazy[1]) if lean and m_lazy is not None else None,
+            hidden.numel() // hidden.shape[-1] > _EXACT_MAX_TOKENS,
         )
     return _norm_cast(norm, _message_gate(gate, hidden, message), dtype)
 
@@ -838,7 +857,7 @@ def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, p
         q_msg, k_msg, v_msg, mlp_msg = rows if rows is not None else messages.unbind(-2)
         source = getattr(messages, _MESSAGE_SOURCE_ATTR, None) if lean else None
         if source is not None:
-            message_lazy = k.LazyResidual(*source)
+            message_lazy = k.LazyResidual(*source, relaxed=relaxed)
 
     def row(lazy, index: int):
         return None if lazy is None else (lazy, index)
@@ -849,12 +868,12 @@ def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, p
         attention_input = layer.attention_input
         mixed_args = (block_states, None, hidden_states, attention_input.query, attention_input.norm.eps)
         if lazy_reads:
-            mixed_lazy = k.LazyResidual(*mixed_args)
+            mixed_lazy = k.LazyResidual(*mixed_args, relaxed=relaxed)
         # Above the exact steps, autograd's own passes go into this node's backward kernel: the hidden state's
         # other gradient (from the convolution after the attention, which adds it back) and the block states' sum.
         if relaxed and not layer.is_block_boundary:
             hidden_link = []
-        links = {"link": hidden_link, "sink": _block_sink(block_states, relaxed)}
+        links = {"link": hidden_link, "sink": _block_sink(block_states, relaxed), "relaxed": relaxed}
         if full and relaxed and attention_input.query.numel() == 3 * hidden_states.shape[-1]:
             q_h, k_h, v_h = k.block_residual(*mixed_args, split=True, **links)
         elif full:
@@ -897,9 +916,10 @@ def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, p
     # The residual has two readers, this block residual (as its partial state) and the layer's last node: the latter
     # leaves its gradient in ``link`` and the former's backward kernel adds it, instead of a cast and an add by autograd.
     link = [] if relaxed else None
-    mlp_h = _only_row(k.block_residual(*mlp_args, link=link, sink=_block_sink(block_states, relaxed)))
+    mlp_sink = _block_sink(block_states, relaxed)
+    mlp_h = _only_row(k.block_residual(*mlp_args, link=link, sink=mlp_sink, relaxed=relaxed))
     if lazy_reads:
-        mlp_lazy = k.LazyResidual(*mlp_args)
+        mlp_lazy = k.LazyResidual(*mlp_args, relaxed=relaxed)
     if has_messages:
         moe_in = _gate_norm(
             layer.mlp_message_gate,
@@ -1108,8 +1128,12 @@ class _CheckpointPlan:
             self.plans[tokens] = keep
             self.final.add(tokens)
             if keep == self.total:
-                # What the estimate leaves, until the next step measures it (the third step already spends it).
-                self.spare[tokens] = int(max(room, 0))
+                # What the estimate leaves, until the next step measures it (the third step already spends it). This
+                # step measured with the band attention's idle logits buffer in its peak; the steps after it lend
+                # that buffer at the peak (see _planned_forward), so its bytes are room too.
+                band = sys.modules.get("halo.kernels.inkling2_band_attention")
+                idle = band.idle_logits_bytes() if band is not None and tokens[0] * tokens[1] > _GRAPH_MAX_TOKENS else 0
+                self.spare[tokens] = int(max(room, 0)) + idle
             self.peaks[tokens] = (self.keep, peak, fallback)
             self.details[tokens] = ("final", keep, fallback, peak, budget)
         logger.info(
@@ -1167,7 +1191,7 @@ class _CheckpointPlan:
             width = count * hidden.shape[-1]
             plain = sum(1 for _, messages in self.kinds if not messages)
             reads = sum(16 if full else 8 for full, messages in self.kinds if messages)
-            logits = self.total * count * attn.num_heads * (attn.relative_position_bias.proj.shape[-1] + 128) * 2
+            logits = self.total * count * attn.num_heads * (attn.relative_position_bias.proj.shape[-1] + 256) * 2
             self.costs[self.tokens] = (plain * width * 2, reads * width, logits)
         return self._extras(self.tokens)
 
@@ -1227,10 +1251,20 @@ def _planned_forward(inner):
                 and _PLAN.tokens not in _PLAN.full
             )
             previous, _LEAN[0] = _LEAN[0], lean
+            # The forward's last calls run at the step's memory peak: the band attention's pooled logits buffer is
+            # not left idle through their MLPs (see trim_pooled_logits for the head and the backward). Not on a step
+            # that measures what a call holds: the buffer freed inside a call would count against its activations
+            # (at 16,384 tokens a kept call measured 0.73 GB instead of 1.75 and the first plan kept every call).
+            lend = index >= _PLAN.total - 2 and _PLAN.measure is None
+            band = sys.modules.get("halo.kernels.inkling2_band_attention") if lend else None
+            if band is not None:
+                band.LEND[0] = _PLAN.tokens[0] * _PLAN.tokens[1] > _GRAPH_MAX_TOKENS
             try:
                 out = inner(self, *args, **kwargs)
             finally:
                 _LEAN[0] = previous
+                if band is not None:
+                    band.LEND[0] = False
         else:
             args, kwargs = _real_messages(args, kwargs)
             out = self._gradient_checkpointing_func(functools.partial(inner, self, **kwargs), *args)
@@ -1276,16 +1310,18 @@ def _message_residual_forward(upstream):
         query = self.query[loop_layer_idx]
         args = (block_states, None, partial_block_states, query, self.norm.eps)
         count = partial_block_states.numel() // partial_block_states.shape[-1]
-        if torch.is_grad_enabled() and query.dim() == 2 and 1 < query.shape[0] <= 4 and count > _EXACT_MAX_TOKENS:
+        # The same tiles with and without a graph: the CUDA-graph capture holds its replay to a no-grad forward.
+        relaxed = count > _EXACT_MAX_TOKENS
+        if torch.is_grad_enabled() and query.dim() == 2 and 1 < query.shape[0] <= 4 and relaxed:
             # The rows as tensors of their own for the fused layer (the only reader of the messages); ``out`` is the
             # same buffer as ``[.., K, H]`` and carries no graph: _real_messages restacks the rows for any other path.
-            rows = _kernels().block_residual(*args, split=True, sink=_block_sink(block_states, True))
+            rows = _kernels().block_residual(*args, split=True, sink=_block_sink(block_states, True), relaxed=True)
             first = rows[0]
             out = torch.empty(0, device=first.device, dtype=first.dtype)
             out = out.set_(first.untyped_storage(), first.storage_offset(), (len(rows), *first.shape)).movedim(0, -2)
             setattr(out, _MESSAGE_ROWS_ATTR, rows)
         else:
-            out = _kernels().block_residual(*args)
+            out = _kernels().block_residual(*args, relaxed=relaxed)
         # What a lean decoder call rebuilds these messages from in its backward, instead of holding them.
         setattr(out, _MESSAGE_SOURCE_ATTR, args)
         return out
@@ -1321,6 +1357,28 @@ def _tail_covers(layer, tokens: torch.Tensor, output_dtype, recv_counts) -> bool
     )
 
 
+def _gathers_in_gemm(layer, tokens: torch.Tensor, experts: torch.Tensor, output_dtype, recv_counts) -> bool:
+    """Whether the grouped experts' one reader of the sorted rows is Halo's Triton [gate | up] GEMM (the conditions
+    of ``_expert_base_proj``'s hook, known before the sort), which then gathers them itself: one process, the fused
+    [gate | up] layout, no expert LoRA (its dropout reads the rows too) or low-precision path, a frozen bf16 bank."""
+    if not (inkling2_fused_enabled() and inkling2_expert_gemm_enabled() and inkling2_moe_gather_enabled()):
+        return False
+    if recv_counts is not None or getattr(layer, "ep_size", 1) > 1 or not getattr(layer, "_use_grouped_mm", False):
+        return False
+    if getattr(layer, "_lowp", None) is not None or not getattr(layer, "_stores_fused_glu", False):
+        return False
+    if getattr(layer, "_expert_adapters_enabled", False) and getattr(layer, "_expert_lora_attrs", None):
+        return False
+    weight = getattr(layer, "gate_up_proj", None)
+    if not isinstance(weight, torch.Tensor) or weight.requires_grad or tokens.dim() != 2:
+        return False
+    if not (weight.dtype == output_dtype == tokens.dtype) or experts.numel() > _EXPERT_GEMM_MAX_ROWS:
+        return False
+    from halo.kernels import inkling2_expert_gemm as expert_gemm  # noqa: PLC0415
+
+    return experts.numel() <= expert_gemm.FWD_MAX_ROWS and expert_gemm.covers(tokens, weight)
+
+
 def _install_moe_tail(ep_cls) -> None:
     if getattr(ep_cls._compute_experts_grouped, _MARK, False):
         return
@@ -1328,6 +1386,19 @@ def _install_moe_tail(ep_cls) -> None:
 
     @functools.wraps(upstream)
     def _compute_experts_grouped(self, tokens, experts, weights, output_dtype, *, recv_counts):
+        if not _gathers_in_gemm(self, tokens, experts, output_dtype, recv_counts):
+            return _grouped(self, tokens, experts, weights, output_dtype, recv_counts)
+        from halo.kernels import moe_permute  # noqa: PLC0415
+
+        # The sort's gather leaves its output unwritten: the [gate | up] GEMM reads the routed rows in place.
+        moe_permute.DEFER_GATHER[0] = True
+        try:
+            return _grouped(self, tokens, experts, weights, output_dtype, recv_counts)
+        finally:
+            moe_permute.DEFER_GATHER[0] = False
+            moe_permute.materialize_gather(None)
+
+    def _grouped(self, tokens, experts, weights, output_dtype, recv_counts):
         # Only in a call that keeps its activations, on a step large enough to be short of memory for them: the tail
         # holds the [gate | up] projection alone (not the down projection's output too), so more calls fit. A
         # checkpointed call runs the separate nodes (measured no faster with the tail there).
@@ -1386,16 +1457,67 @@ def _install_expert_gemm(ep_cls) -> None:
 
     @functools.wraps(upstream)
     def _expert_base_proj(self, x, weight_attr, offs, out_dtype):
+        from halo.kernels import moe_permute  # noqa: PLC0415
+
         weight = getattr(self, weight_attr, None)
+        # The routed rows of a deferred gather (see _gathers_in_gemm): read in place by the kernel.
+        source = moe_permute.deferred_gather(x)
         if _expert_gemm_covers(self, x, weight, offs, out_dtype):
             from halo.kernels import inkling2_expert_gemm as expert_gemm  # noqa: PLC0415
 
             if expert_gemm.covers(x, weight):
-                return expert_gemm.frozen_grouped_mm(x, weight, offs)
+                out = expert_gemm.frozen_grouped_mm(x, weight, offs, source)
+                if source is not None:
+                    moe_permute.materialize_gather(None)
+                return out
+        if source is not None:
+            moe_permute.materialize_gather(x)
         return upstream(self, x, weight_attr, offs, out_dtype)
 
     setattr(_expert_base_proj, _MARK, True)
     ep_cls._expert_base_proj = _expert_base_proj
+
+
+def _install_router(ep_cls) -> None:
+    if getattr(ep_cls._route_hidden_states, _MARK, False):
+        return
+    upstream = ep_cls._route_hidden_states
+
+    @functools.wraps(upstream)
+    def _route_hidden_states(self, flat, **kwargs):
+        # ``route_tokens_to_experts(_router_logits(flat))`` with the logits from a node whose backward adds the
+        # selected experts' weight rows: the routing weights are gathered at the top-k indices and nothing else reads
+        # these logits, so their gradient is zero at every other expert.
+        gate = getattr(self, "gate", None)
+        weight = getattr(gate, "weight", None)
+        if not (
+            inkling2_fused_enabled()
+            and inkling2_sparse_router_enabled()
+            and torch.is_grad_enabled()
+            and flat.requires_grad
+            and flat.is_cuda
+            and flat.dim() == 2
+            and isinstance(weight, torch.Tensor)
+            and weight.dim() == 2
+            and not weight.requires_grad
+            and getattr(gate, "bias", None) is None
+            and type(self)._router_logits is _ROUTER_LOGITS[0]
+        ):
+            return upstream(self, flat, **kwargs)
+        logits = _kernels().router_logits(flat, weight)
+        indices, weights = self.route_tokens_to_experts(logits)
+        if logits.grad_fn is not None and indices.dim() == 2:
+            logits.grad_fn.indices = indices
+        return indices, weights
+
+    setattr(_route_hidden_states, _MARK, True)
+    _ROUTER_LOGITS[0] = ep_cls._router_logits
+    ep_cls._route_hidden_states = _route_hidden_states
+
+
+# The ``_router_logits`` the node above stands for (``F.linear(flat.float(), gate.weight.float())``): a subclass that
+# overrides it keeps its own.
+_ROUTER_LOGITS: list = [None]
 
 
 def _install_glu(ep_cls) -> None:
@@ -1455,6 +1577,7 @@ class _TextStack(torch.nn.Module):
 
 
 _GRAPHED: dict = {}
+_GRAPH_BUFFERS: dict = {}
 _GRAPHS_OFF: list[str] = []
 # A captured shape's activations stay in its graph pool for the run; past this many tokens a step is device-bound.
 _GRAPH_MAX_TOKENS = 4096
@@ -1475,7 +1598,11 @@ def _release_graphs() -> None:
     """Drop the captured graphs and return their pool. A graphed module's forward closure refers back to the module,
     so only the cycle collector frees it, and with it the pool's activations."""
     if _GRAPHED:
+        from halo.kernels.inkling2_band_attention import drop_pooled_logits  # noqa: PLC0415
+
         _GRAPHED.clear()
+        _GRAPH_BUFFERS.clear()
+        drop_pooled_logits()
         gc.collect()
         torch.cuda.empty_cache()
         # The step's peak began with the pool held: the next shape's checkpoint plan measures from here.
@@ -1526,7 +1653,11 @@ def _graphed_stack(model, input_ids, kwargs):
         _release_graphs()
         return None
     logger.info(f"Inkling-2-Mini decoder captured as CUDA graphs at batch x length {key}")
+    from halo.kernels.inkling2_band_attention import pooled_logits  # noqa: PLC0415
+
     _GRAPHED[key] = graphed
+    # The graphs replay over the band attention's pooled logits buffers: held for as long as the graphs are.
+    _GRAPH_BUFFERS[key] = pooled_logits()
     return graphed
 
 
@@ -1605,6 +1736,11 @@ def _head_forward(upstream):
         else:
             outputs = self.model(input_ids=input_ids, pixel_values=pixel_values, **kwargs)
             hidden = outputs.last_hidden_state
+            if hidden.shape[0] * hidden.shape[1] > _GRAPH_MAX_TOKENS:
+                from halo.kernels.inkling2_band_attention import trim_pooled_logits  # noqa: PLC0415
+
+                # The band attention's idle logits buffer would sit in the step's peak (the head, the first backward).
+                trim_pooled_logits(lend=not _PLAN._extras(_PLAN.tokens)[2])
         text = self.config.get_text_config()
         if padded_head:
             from halo.kernels.inkling2_padded_head import padded_head_cross_entropy  # noqa: PLC0415
@@ -1666,6 +1802,7 @@ def install_inkling2_loop_fused() -> None:
     from halo.distributed.expert_parallel.families.inkling2 import EPInkling2LoopMoELayer  # noqa: PLC0415
 
     _install_glu(EPInkling2LoopMoELayer)
+    _install_router(EPInkling2LoopMoELayer)
     _install_moe_tail(EPInkling2LoopMoELayer)
     _install_expert_gemm(EPInkling2LoopMoELayer)
     head_cls = loop_modeling.Inkling2LoopForConditionalGeneration

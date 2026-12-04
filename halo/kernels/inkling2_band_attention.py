@@ -59,6 +59,7 @@ def _band_fwd_kernel(
     MERGE_SINK: tl.constexpr,
     SHEARED: tl.constexpr,
     WR: tl.constexpr,
+    MASKED: tl.constexpr,
 ):
     pid_m = tl.program_id(0)
     pid_bh = tl.program_id(1)
@@ -98,7 +99,12 @@ def _band_fwd_kernel(
             bias = tl.load(bias_rows[:, None] + (col0 + rn)[None, :]).to(tl.float32)
         else:
             bias = tl.load(bias_rows[:, None] + dist, mask=valid, other=0.0).to(tl.float32)
-        s = tl.where(valid, qk * qk_scale + bias * 1.4426950408889634, float("-inf"))
+        if SHEARED and not MASKED:
+            # No score mask: outside the band a tile reads the -inf of the gaps between the logits' rows (keys past
+            # the end are zeros at negative distances; a query past the end is not stored).
+            s = qk * qk_scale + bias * 1.4426950408889634
+        else:
+            s = tl.where(valid, qk * qk_scale + bias * 1.4426950408889634, float("-inf"))
         m_new = tl.maximum(m_i, tl.max(s, 1))
         p = tl.exp2(s - m_new[:, None])
         alpha = tl.exp2(m_i - m_new)
@@ -157,10 +163,12 @@ def _band_bwd_dkdv_kernel(
     BN: tl.constexpr,
     SHEARED: tl.constexpr,
     WR: tl.constexpr,
+    MASKED: tl.constexpr,
 ):
     """With ``SHEARED``, also writes each score gradient ``dS`` (the relative logits' gradient) to ``DS`` in the sheared
     layout, which the dQ pass then reads instead of recomputing the scores; out-of-band entries are zeros that land in
-    the gaps between rows."""
+    the gaps between rows. Without ``MASKED`` (whole query tiles only) the probabilities outside the band are zero
+    through the -inf logits of those gaps, with no mask."""
     pid_n = tl.program_id(0)
     pid_bk = tl.program_id(1)
     KVH: tl.constexpr = H // GROUP
@@ -206,7 +214,10 @@ def _band_bwd_dkdv_kernel(
                 biasT = tl.load(
                     Bias + ((b64 * S + m64[None, :]) * H + h) * E + dist, mask=valid, other=0.0
                 ).to(tl.float32)
-            pT = tl.where(valid, tl.exp2(qkT * qk_scale + biasT * 1.4426950408889634 - lse[None, :]), 0.0)
+            if SHEARED and not MASKED:
+                pT = tl.exp2(qkT * qk_scale + biasT * 1.4426950408889634 - lse[None, :])
+            else:
+                pT = tl.where(valid, tl.exp2(qkT * qk_scale + biasT * 1.4426950408889634 - lse[None, :]), 0.0)
             dv = tl.dot(pT.to(do.dtype), do, dv)
             dpT = tl.dot(v, tl.trans(do))
             dsT = pT * (dpT - di[None, :])
@@ -222,10 +233,11 @@ def _band_bwd_dkdv_kernel(
 def _band_dq_from_ds_kernel(
     K, DS, DQ, skb, sks, skh, S, SB, scale,
     H: tl.constexpr, GROUP: tl.constexpr, W: tl.constexpr, D: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
-    WR: tl.constexpr,
+    WR: tl.constexpr, MASKED: tl.constexpr,
 ):
     """``dQ = scale * dS @ K`` over the band, ``dS`` read from the sheared score gradient the dK/dV pass wrote (entries
-    outside the band, never written or zero, are masked)."""
+    outside the band, never written or zero, are masked; without ``MASKED`` every entry read was written, the ones
+    outside the band as zeros: see :func:`_band_backward`)."""
     pid_m = tl.program_id(0)
     pid_bh = tl.program_id(1)
     b = pid_bh // H
@@ -250,10 +262,11 @@ def _band_dq_from_ds_kernel(
         k = tl.load(K + b64 * skb + kv64[:, None] * sks + kvh * skh + offs_d[None, :], mask=kv_ok[:, None], other=0.0)
         col0 = tl.multiple_of(_SHEAR_OFFSET + 1 - BN - start_n, 8)
         ds = tl.load(rows[:, None] + (col0 + rn)[None, :])
-        dist = offs_m[:, None] - kv[None, :]
-        valid = (dist >= 0) & (dist < W) & kv_ok[None, :] & m_ok[:, None]
-        ds = tl.where(valid, ds, 0.0).to(k.dtype)
-        dq = tl.dot(ds, k, dq)
+        if MASKED:
+            dist = offs_m[:, None] - kv[None, :]
+            valid = (dist >= 0) & (dist < W) & kv_ok[None, :] & m_ok[:, None]
+            ds = tl.where(valid, ds, 0.0)
+        dq = tl.dot(ds.to(k.dtype), k, dq)
     dq = dq * scale
     tl.store(DQ + ((b64 * S + m64[:, None]) * H + h) * D + offs_d[None, :], dq.to(DQ.dtype.element_ty), mask=m_ok[:, None])
 
@@ -273,13 +286,119 @@ def _strides(t: torch.Tensor) -> tuple[int, int, int]:
 
 
 # The relative logits in the sheared layout: (b, q, h, distance) at ``_SHEAR_OFFSET + b * batch_stride + q * H * row
-# + h * row + distance - q`` of the storage (``row`` = E + 8, so rows never overlap). A tile of consecutive queries and
-# keys then reads rows ``H * row`` apart, each a contiguous, 16-byte aligned run (in the plain [B, S, H, E] layout the
-# rows of a tile start one element apart, so no load vectorizes): with padding around the storage, the band kernels
-# read whole tiles unmasked and drop what lies outside the band with the score mask they apply anyway.
+# + h * row + distance - q`` of the storage (``row`` = E + _SHEAR_GAP, so rows never overlap). A tile of consecutive
+# queries and keys then reads rows ``H * row`` apart, each a contiguous, 16-byte aligned run (in the plain [B, S, H, E]
+# layout the rows of a tile start one element apart, so no load vectorizes): with padding around the storage, the band
+# kernels read whole tiles unmasked; what lies outside the band is in the gaps.
 _SHEAR_PAD = 256  # >= BM + BN of any tile config
+_SHEAR_GAP = 256  # between rows; >= 2 * BM of the forward tile
+# The band kernels without their per-score masks: what a tile reads outside the band is the -inf of the gaps between
+# the logits' rows (forward), a zero probability from it (dK/dV), a zero the dK/dV pass stored (dQ). Same bits; per
+# call at 16,384 tokens forward 0.937 -> 0.741 ms, backward 2.146 -> 1.984 ms. The gaps are filled once per buffer:
+# the buffers are reused (writing the gaps in the builder cost 0.21 ms a build, more than the masks).
+MASK_FREE = True
+_LOGITS_POOL: dict = {"key": None, "free": [], "lent": 0}
+_LENT_BACKWARDS = 2
+# Set by the caller around the attention calls that run near its memory peak (the last decoder calls of a forward):
+# a call that found the pool empty frees its buffer instead of pooling it.
+LEND = [False]
+
+
+def pooled_logits() -> list:
+    """The free logits buffers and the projection tables. A CUDA graph captured over them reads and writes their
+    addresses on every replay, so whoever keeps the graph keeps this list with it."""
+    return list(_LOGITS_POOL["free"]) + [entry[2] for entry in _PROJ_TABLES.values()]
+
+
+def drop_pooled_logits() -> None:
+    _LOGITS_POOL["key"], _LOGITS_POOL["free"] = None, []
+
+
+def idle_logits_bytes(most: int = 2) -> int:
+    """The bytes of a pool that :func:`trim_pooled_logits` and ``LEND`` free at the caller's peak (at most ``most``
+    buffers: calls that do not hold their logits), else 0."""
+    free = _LOGITS_POOL["free"]
+    return sum(bias.data._base.numel() * bias.data.element_size() for bias in free) if len(free) <= most else 0
+
+
+def trim_pooled_logits(lend: bool, most: int = 2) -> None:
+    """Free a pool of at most ``most`` buffers (the steps whose calls do not hold their logits: one buffer, ~1 GiB at
+    16,384 tokens), for the caller's memory peak between two runs of attention calls: refilling one buffer's gaps
+    costs ~0.3 ms where the buffer, idle at the step's peak, cost the checkpoint plan its room. ``lend``: the first
+    backwards after it run at that peak too and do not keep their buffers either."""
+    if len(_LOGITS_POOL["free"]) <= most:
+        _LOGITS_POOL["free"] = []
+    _LOGITS_POOL["lent"] = _LENT_BACKWARDS if lend else 0
+
+
 SHEAR_BUILD_CONFIG = (16, 1024, 8)  # queries per program, column block, num_warps (tools/buildbench.py)
 REL_GRAD_CONFIG = (32, 64, 2)  # the same for the relative logits' gradient (tools/relgradbench.py)
+# The same two over whole query groups (no row mask) with the projection read from its shifted table: unmasked,
+# aligned loads and stores. Builder 0.434 -> 0.391 ms and gradient 0.384 -> 0.286 ms a call at 16,384 tokens, same
+# bits (a mask that varies along a row makes Triton load and store it element by element).
+SHEAR_BUILD_FAST_CONFIG = (16, 1024, 4)
+_TABLE_PAD = 64  # columns before distance ``aligned`` in the table: >= the gradient's column block, and 16
+_PROJ_TABLES: dict = {}
+
+
+def _shifted_proj(proj: torch.Tensor) -> torch.Tensor:
+    """``[8, R, E + 2 * _TABLE_PAD]``: for each residue of a query modulo 8, the (frozen) projection from distance
+    ``aligned - _TABLE_PAD`` on with zeros outside ``[0, E)``, so the column blocks a kernel reads for that residue
+    start on 16-byte boundaries. Built once per projection tensor (kept with it, by identity and version)."""
+    hit = _PROJ_TABLES.get(id(proj))
+    if hit is not None and hit[0] is proj and hit[1] == proj._version:
+        return hit[2]
+    rank, extent = proj.shape
+    aligned = (torch.arange(8, device=proj.device) + 8 - _SHEAR_OFFSET.value) % 8
+    idx = aligned[:, None] - _TABLE_PAD + torch.arange(extent + 2 * _TABLE_PAD, device=proj.device)[None, :]
+    inside = (idx >= 0) & (idx < extent)
+    table = proj.detach()[:, idx.clamp(0, extent - 1)].permute(1, 0, 2)
+    table = torch.where(inside[:, None, :], table, torch.zeros((), device=proj.device, dtype=proj.dtype)).contiguous()
+    if len(_PROJ_TABLES) >= 256:
+        _PROJ_TABLES.clear()
+    _PROJ_TABLES[id(proj)] = (proj, proj._version, table)
+    return table
+
+
+@triton.jit
+def _sheared_bias_fast_block(
+    rel, rr, Table, Out, start, e_first, col, H: tl.constexpr, E: tl.constexpr, EP: tl.constexpr, WR: tl.constexpr,
+    BQ: tl.constexpr, BE: tl.constexpr,
+):
+    cols = tl.arange(0, BE)
+    offs_e = e_first + cols
+    logits = tl.dot(rel, tl.load(Table + rr[:, None] * EP + (col + cols)[None, :]))
+    rows = (8 * (H * WR - 1)) * tl.arange(0, BQ).to(tl.int64)
+    # Outside the row's E distances lies a gap, which holds -inf.
+    values = tl.where(((offs_e >= 0) & (offs_e < E))[None, :], logits, float("-inf"))
+    tl.store(Out + tl.multiple_of(start + e_first, 8) + rows[:, None] + cols[None, :], values.to(Out.dtype.element_ty))
+
+
+@triton.jit(do_not_specialize=["S", "SB"])
+def _sheared_bias_fast_kernel(
+    Rel, Table, Out, S, SB, H: tl.constexpr, E: tl.constexpr, EP: tl.constexpr, R: tl.constexpr, WR: tl.constexpr,
+    BQ: tl.constexpr, BE: tl.constexpr, PAD: tl.constexpr,
+):
+    """_sheared_bias_kernel for ``S`` a multiple of ``8 * BQ``, the projection from :func:`_shifted_proj`."""
+    pid_q = tl.program_id(0)
+    pid_bh = tl.program_id(1)
+    pid_e = tl.program_id(2)
+    b = pid_bh // H
+    h = pid_bh - b * H
+    residue = pid_q % 8
+    q_first = (pid_q // 8) * (8 * BQ) + residue
+    q64 = (q_first + 8 * tl.arange(0, BQ)).to(tl.int64)
+    rr = tl.arange(0, R)
+    rel = tl.load(Rel + ((b.to(tl.int64) * S + q64[:, None]) * H + h) * R + rr[None, :])
+    start = b.to(tl.int64) * SB + h * WR + q_first.to(tl.int64) * (H * WR - 1) + _SHEAR_OFFSET
+    aligned = (residue + 8 - _SHEAR_OFFSET) % 8
+    table = Table + residue * (R * EP)
+    if pid_e * BE < E:
+        _sheared_bias_fast_block(
+            rel, rr, table, Out, start, aligned + pid_e * BE, PAD + pid_e * BE, H, E, EP, WR, BQ, BE
+        )
+    else:
+        _sheared_bias_fast_block(rel, rr, table, Out, start, aligned - 16, PAD - 16, H, E, EP, WR, BQ, 16)
 
 
 @triton.jit
@@ -334,8 +453,9 @@ class _ShearedBias:
     def __init__(self, shape: tuple, device: torch.device, dtype: torch.dtype):
         batch, length, heads, extent = shape
         self.extent = extent
-        # Rows E + 128 apart: the dQ kernel's out-of-band (zero) gradient stores land in the gaps.
-        self.row = extent + 128
+        # Rows E + 256 apart: a forward tile (128 queries) reaches 127 distances past either end of a row, which must
+        # not meet another row's logits; the dK/dV kernel's out-of-band (zero) gradient stores land in the gaps too.
+        self.row = extent + _SHEAR_GAP
         self.batch_stride = length * heads * self.row
         self.dtype = dtype
         self.shape = tuple(shape)
@@ -343,13 +463,47 @@ class _ShearedBias:
         total = _SHEAR_PAD + batch * self.batch_stride + 128 * heads * self.row + _SHEAR_PAD
         storage = torch.empty(total, device=device, dtype=dtype)
         self.data = storage[_SHEAR_PAD:]
+        self.pool = None
+
+    @classmethod
+    def pooled(cls, shape: tuple, device: torch.device, dtype: torch.dtype) -> "_ShearedBias":
+        """A logits buffer of this shape whose gaps and padding hold -inf: a released one, or a new one filled once
+        (the builder writes only the rows' ``E`` distances, so the gaps stay as they are for the buffer's life)."""
+        key = (tuple(shape), device, dtype)
+        if _LOGITS_POOL["key"] != key:
+            # Another shape: its buffers go (a captured graph that reads them holds them itself, see pooled_logits).
+            _LOGITS_POOL["key"], _LOGITS_POOL["free"] = key, []
+        if _LOGITS_POOL["free"]:
+            return _LOGITS_POOL["free"].pop()
+        self = cls(shape, device, dtype)
+        self.data._base.fill_(float("-inf"))
+        self.pool = key
+        return self
+
+    def release(self, backward: bool = False) -> None:
+        if self.pool is not None and _LOGITS_POOL["key"] == self.pool:
+            if not _LOGITS_POOL["free"]:
+                # The pool's one buffer at a time the step's memory peaks: freed, not kept idle.
+                if backward and _LOGITS_POOL["lent"] > 0:
+                    _LOGITS_POOL["lent"] -= 1
+                    return
+                if LEND[0]:
+                    return
+            _LOGITS_POOL["free"].append(self)
 
     @classmethod
     def build(cls, rel_states: torch.Tensor, proj: torch.Tensor) -> "_ShearedBias":
         batch, length, heads, rank = rel_states.shape
         extent = proj.shape[-1]
-        self = cls((batch, length, heads, extent), rel_states.device, rel_states.dtype)
+        self = cls.pooled((batch, length, heads, extent), rel_states.device, rel_states.dtype)
         rel = rel_states.contiguous()
+        bq, be, warps = SHEAR_BUILD_FAST_CONFIG
+        if length % (8 * bq) == 0 and extent % be == 0 and proj.dtype == rel.dtype:
+            _sheared_bias_fast_kernel[(length // bq, batch * heads, extent // be + 1)](
+                rel, _shifted_proj(proj), self.data, length, self.batch_stride, H=heads, E=extent,
+                EP=extent + 2 * _TABLE_PAD, R=rank, WR=self.row, BQ=bq, BE=be, PAD=_TABLE_PAD, num_warps=warps,
+            )
+            return self
         bq, be, warps = SHEAR_BUILD_CONFIG
         groups = triton.cdiv(length, 8 * bq) * 8
         _sheared_bias_kernel[(groups, batch * heads, triton.cdiv(extent, be) + 1)](
@@ -389,11 +543,50 @@ def _sheared_rel_grad_kernel(
     tl.store(out, acc.to(DRel.dtype.element_ty), mask=q_ok[:, None])
 
 
+@triton.jit(do_not_specialize=["S", "SB"])
+def _sheared_rel_grad_fast_kernel(
+    DBias, Table, DRel, S, SB, H: tl.constexpr, E: tl.constexpr, EP: tl.constexpr, R: tl.constexpr, WR: tl.constexpr,
+    BQ: tl.constexpr, BE: tl.constexpr, PAD: tl.constexpr,
+):
+    """_sheared_rel_grad_kernel for ``S`` a multiple of ``8 * BQ``: the same tiles and sums, the gradient loaded
+    whole (what the mask dropped, garbage included, selected away) and the projection from :func:`_shifted_proj`."""
+    pid_q = tl.program_id(0)
+    pid_bh = tl.program_id(1)
+    b = pid_bh // H
+    h = pid_bh - b * H
+    residue = pid_q % 8
+    q_first = (pid_q // 8) * (8 * BQ) + residue
+    offs_q = q_first + 8 * tl.arange(0, BQ)
+    rr = tl.arange(0, R)
+    first = b.to(tl.int64) * SB + h * WR + q_first.to(tl.int64) * (H * WR - 1) + _SHEAR_OFFSET
+    rows = ((8 * (H * WR - 1)) * tl.arange(0, BQ).to(tl.int64))[:, None]
+    aligned = (residue + 8 - _SHEAR_OFFSET) % 8
+    table = Table + residue * (R * EP)
+    cols = tl.arange(0, BE)
+    acc = tl.zeros([BQ, R], tl.float32)
+    for i in range(0, E + BE, BE):
+        e0 = aligned - BE + i
+        offs_e = e0 + cols
+        ok = (offs_e[None, :] >= 0) & (offs_e[None, :] < E) & (offs_e[None, :] <= offs_q[:, None])
+        d = tl.load(DBias + tl.multiple_of(first + e0, 8) + rows + cols[None, :])
+        d = tl.where(ok, d, 0.0)
+        proj_t = tl.load(table + rr[None, :] * EP + (PAD - BE + i + cols)[:, None])
+        acc = tl.dot(d, proj_t, acc)
+    out = DRel + ((b.to(tl.int64) * S + offs_q.to(tl.int64)[:, None]) * H + h) * R + rr[None, :]
+    tl.store(out, acc.to(DRel.dtype.element_ty))
+
+
 def _sheared_rel_grad(dbias: "_ShearedBias", proj: torch.Tensor) -> torch.Tensor:
     batch, length, heads, extent = dbias.shape
     rank = proj.shape[0]
     d_rel = torch.empty((batch, length, heads, rank), device=proj.device, dtype=dbias.dtype)
     bq, be, warps = REL_GRAD_CONFIG
+    if length % (8 * bq) == 0 and extent % be == 0 and be <= _TABLE_PAD and proj.dtype == dbias.dtype:
+        _sheared_rel_grad_fast_kernel[(length // bq, batch * heads)](
+            dbias.data, _shifted_proj(proj), d_rel, length, dbias.batch_stride, H=heads, E=extent,
+            EP=extent + 2 * _TABLE_PAD, R=rank, WR=dbias.row, BQ=bq, BE=be, PAD=_TABLE_PAD, num_warps=warps,
+        )
+        return d_rel
     _sheared_rel_grad_kernel[(triton.cdiv(length, 8 * bq) * 8, batch * heads)](
         dbias.data, proj.contiguous(), d_rel, length, dbias.batch_stride, H=heads, E=extent, R=rank, WR=dbias.row,
         BQ=bq, BE=be, num_warps=warps,
@@ -425,10 +618,12 @@ def _band_forward(q, k, v, bias, scale, window, sinks=None):
     lse = torch.empty((batch, heads, length), device=q.device, dtype=torch.float32)
     data, batch_stride, row, sheared = _bias_args(bias)
     bm, bn, warps, stages = FWD_CONFIG_LARGE
+    # A tile reaches bm - 1 distances before a row and (key blocks dividing the tile and the window) as many past it.
+    masked = not (MASK_FREE and 2 * bm <= _SHEAR_GAP and bm % bn == 0 and window % bn == 0)
     _band_fwd_kernel[(triton.cdiv(length, bm), batch * heads)](
         q, k, v, data, sinks if sinks is not None else q, out, lse, *_strides(q), *_strides(k), *_strides(v),
         length, batch_stride, scale, H=heads, GROUP=group, E=bias.shape[-1], W=window, D=dim, BM=bm, BN=bn,
-        MERGE_SINK=sinks is not None, SHEARED=sheared, WR=row, num_warps=warps, num_stages=stages,
+        MERGE_SINK=sinks is not None, SHEARED=sheared, WR=row, MASKED=masked, num_warps=warps, num_stages=stages,
     )
     return out, lse
 
@@ -483,16 +678,24 @@ def _band_backward(q, k, v, bias, d_out, lse, delta, scale, window):
     if batch * length <= DKDV_SMALL_TOKENS:
         # Few key blocks: half-width ones fill the device (same query tiles, so each key's sums are unchanged).
         bn = bn // 2
+    # Mask-free when every query tile is whole (a query past the end would count in a key's sums) and, for the dQ
+    # pass, when the dK/dV tiles wrote every score gradient its tiles read: with 64-query tiles in both and keys in
+    # blocks of 64 (dQ) and 32, 64 or 128 (dK/dV), a pair of a dQ tile is a pair of the key's block (queries from
+    # the block's first 64-multiple to the tile that holds the band's end for its last key).
+    dq_bm, dq_bn, dq_warps, dq_stages = DQ_FROM_DS_CONFIG
+    # A key block reaches bn - 1 distances before a row and (query tiles dividing it and the window) as many past.
+    reach = 2 * (bn - 1) if bn % bm == 0 and window % bm == 0 else 2 * (bm + bn)
+    masked = not (MASK_FREE and length % bm == 0 and reach < _SHEAR_GAP)
+    dq_masked = masked or not (bm == dq_bm == dq_bn == 64 and bn in (32, 64, 128) and length % 64 == 0)
     _band_bwd_dkdv_kernel[(triton.cdiv(length, bn), batch * kv_heads)](
         q, k, v, data, d_out, lse, delta, dk, dv, dbias_data, *_strides(q), *_strides(k),
         *_strides(v), length, batch_stride, scale, H=heads, GROUP=group, E=extent, W=window, D=dim, BM=bm, BN=bn,
-        SHEARED=sheared, WR=row, num_warps=warps, num_stages=stages,
+        SHEARED=sheared, WR=row, MASKED=masked, num_warps=warps, num_stages=stages,
     )
     # dQ from the score gradient the dK/dV pass stored: one GEMM per tile, no recomputed scores.
-    bm, bn, warps, stages = DQ_FROM_DS_CONFIG
-    _band_dq_from_ds_kernel[(triton.cdiv(length, bm), batch * heads)](
+    _band_dq_from_ds_kernel[(triton.cdiv(length, dq_bm), batch * heads)](
         k, dbias_data, dq, *_strides(k), length, batch_stride, scale, H=heads, GROUP=group, W=window, D=dim,
-        BM=bm, BN=bn, WR=row, num_warps=warps, num_stages=stages,
+        BM=dq_bm, BN=dq_bn, WR=row, MASKED=dq_masked, num_warps=dq_warps, num_stages=dq_stages,
     )
     return dq, dk, dv, dbias
 
@@ -590,6 +793,8 @@ class _BandAttention(torch.autograd.Function):
                 out, lse, out_far.contiguous(), lse_far.contiguous(), sinks, length, E=extent, H=heads, D=dim, BR=64,
                 num_warps=4,
             )
+        if not hold:
+            bias.release()
         del bias
         if stash is not None and not torch.is_grad_enabled():
             stash["band"] = (out, lse)
@@ -607,6 +812,7 @@ class _BandAttention(torch.autograd.Function):
             bias = _relative_logits(rel_states, proj)
         delta, d_sink = _delta_and_sink_grad(d_out, out, lse, sinks)
         dq, dk, dv, dbias = _band_backward(q, k, v, bias, d_out, lse, delta, scale, window)
+        bias.release(backward=True)
         del bias
         if use_far:
             extent = proj.shape[-1]
