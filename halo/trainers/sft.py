@@ -90,7 +90,7 @@ def _record_loss_metrics(
         targets = labels[:, 1:] if cp_shard is None else cp_local_targets(labels, *cp_shard)
         tokens = (targets != LABEL_IGNORE_INDEX).sum()
         metrics.fraction("mean_token_accuracy", outputs.token_accuracy * tokens, tokens)
-        # A fused head that scored the entropy beside the loss (halo.models.gemma4_head) hands its mean.
+        # A fused head that also folds the trained rows' entropy (Gemma 4's) hands over its mean.
         token_entropy = getattr(outputs, "token_entropy", None)
         if token_entropy is not None:
             metrics.fraction("entropy", token_entropy * tokens, tokens)
@@ -199,6 +199,10 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             )
             inputs["return_token_accuracy"] = True
             inputs["use_token_scaling"] = self.args.loss_type == "dft"
+        elif self.model.training and not self.LOSS_READS_LOGITS and self._forward_honors_skip_logits:
+            # A forward that scores the loss, the token accuracy and the entropy without the logits where asked to
+            # (Gemma 4's fused softcap head): nothing in a training step reads them.
+            inputs["skip_logits"] = True
 
     def _pad_to_cp_multiple(self, inputs) -> None:
         """Pad sequence columns in place to a multiple of ``cp_size``, with the tokenizer's pad id (never vocabulary
@@ -260,6 +264,13 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         self._metrics[mode]["num_attended_tokens_seen"] = [self._total_train_tokens]
         for key, value in world.items():
             self._metrics[mode][key].append(value)
+
+    @cached_property
+    def _forward_honors_skip_logits(self) -> bool:
+        """Whether the model's forward is one the toolkit patched to take ``skip_logits`` on its own, without Liger's
+        ``lce_forward`` (read at the first training step, so off the class the run trains)."""
+        forward = getattr(type(self._top_level_model()), "forward", None)
+        return bool(getattr(forward, "honors_skip_logits", False))
 
     @cached_property
     def _forward_accepts_skip_logits(self) -> bool:

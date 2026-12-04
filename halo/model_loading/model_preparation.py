@@ -40,14 +40,12 @@ from halo.models.attention.selection import (
     is_flash_attn_implementation,
     verify_live_sinks_carried,
 )
+from halo.models.families.gemma4 import apply_gemma4_patches
 from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.families.muse_spark import apply_muse_spark_patches
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.families.qwen4_exp.forwards import apply_qwen4_exp_patches, verify_qwen4_exp_patched
 from halo.models.families.zaya import apply_zaya_patches
-from halo.models.gemma4_head import install_gemma4_fused_head
-from halo.models.gemma4_overlap import install_gemma4_mlp_overlap
-from halo.models.gemma4_rope import install_gemma4_exact_rope
 from halo.models.hyper_connections import apply_hyper_connection_patches
 from halo.models.introspection.config_access import drop_toolkit_stamps, model_type_matches, narrow_to_text_config
 from halo.models.introspection.model_classes import auto_map_references, mapped_model_class
@@ -200,6 +198,9 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # Else its residual gates, which transformers keeps in fp32, mix the residual stream in bf16 after the run dtype cast.
     if model_type_matches(model_config, "muse_spark"):
         apply_muse_spark_patches()
+    # Else its rotary embedding runs as some 30 eager launches a decoder layer, forward and backward.
+    if model_type_matches(model_config, "gemma4"):
+        apply_gemma4_patches()
     # Else packed documents cross the Mamba scan, autocast runs its fp32 body in bf16, the trainer clamps a time step
     # no engine clamps, and Radio's layer scale trains a value no engine reads.
     if model_type_matches(model_config, "nemotron_h"):
@@ -220,13 +221,6 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     apply_hyper_connection_patches(model_config)
     # Else transformers' 0-dim max_seqlen tensor runs FA4's head_dim-256 varlen kernels on a variant the warm-up does
     # not compile, and a softcapped batch that unpads reaches its varlen kernels.
-    # Else a training forward projects every position to the 262k vocabulary, softcaps it eagerly and copies it to fp32.
-    if model_type_matches(model_config, "gemma4"):
-        install_gemma4_fused_head()
-        # Else each MoE layer's dense MLP runs before its DeepEP dispatch and combine, which leave most SMs idle.
-        install_gemma4_mlp_overlap()
-        # Else each attention layer's eager RoPE runs five kernels forward and seven backward for each of q and k.
-        install_gemma4_exact_rope()
     if attn_implementation == "flash_attention_4":
         patch_transformers_flash_varlen_int_seqlen()
         if fa4_varlen_refusal(model_config):

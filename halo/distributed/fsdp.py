@@ -24,6 +24,7 @@ from torch.distributed.utils import _apply_to_tensors
 from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
+from halo.env import fsdp_layers_per_unit
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
@@ -43,8 +44,11 @@ logger = logging.getLogger(__name__)
 
 # Decoder layers per FSDP2 shard group under ZeRO-2; a group all-gathers and reduce-scatters once for all of them.
 # ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group and its
-# prefetch, so units would multiply the gathered window ZeRO-3 exists to bound.
-LAYERS_PER_UNIT = 2
+# prefetch, so units would multiply the gathered window ZeRO-3 exists to bound. Every group is two collectives a step
+# that all ranks must reach, and the host blocks in both: on 8x H200 (Gemma 4 26B-A4B, ep8, 30 layers) a step at 1,024
+# tokens took 323 ms at 2 layers a group (17 groups) and 301 ms at 8 (6 groups), for 0.4 GiB more at the peak: the
+# gradient a group holds gathered before its reduce grows with it.
+LAYERS_PER_UNIT = 8
 
 
 class IdentityParamSet:
@@ -219,7 +223,7 @@ def _layer_units(
 
 
 def layers_per_shard_group(reshard_after_forward: bool) -> int:
-    return 1 if reshard_after_forward else LAYERS_PER_UNIT
+    return 1 if reshard_after_forward else fsdp_layers_per_unit(LAYERS_PER_UNIT)
 
 
 def _install_unit_hooks(unit: list[nn.Module]) -> None:

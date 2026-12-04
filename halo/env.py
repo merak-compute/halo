@@ -123,6 +123,18 @@ def weight_sync_gather_ahead() -> int:
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
 
 
+def adamw_bf16_hopper_multi_launch() -> bool:
+    """Whether AdamWBF16 steps many tensors per kernel launch on Hopper (sm_90), as it does on Blackwell; off
+    (``HALO_ADAMW_BF16_HOPPER_MULTI_LAUNCH=0``), one tensor per launch."""
+    return env_flag("HALO_ADAMW_BF16_HOPPER_MULTI_LAUNCH", True)
+
+
+def fsdp_layers_per_unit(default: int) -> int:
+    """Decoder layers per FSDP2 shard group under ZeRO-2 (``halo/distributed/fsdp.py``), ``HALO_FSDP_LAYERS_PER_UNIT``
+    where set: fewer groups are fewer all-gathers and reduce-scatters a step, each a collective every rank must reach."""
+    return env_positive_int("HALO_FSDP_LAYERS_PER_UNIT", default)
+
+
 def watchdog_bounded_seconds() -> float:
     """Longest a rank may block in one rollout call, since every peer waits at the next collective."""
     return nccl_timeout().total_seconds() * WATCHDOG_WARN_FRACTION

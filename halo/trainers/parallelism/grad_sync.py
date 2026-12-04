@@ -180,8 +180,13 @@ class GradientSyncMixin:
             # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
             # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
             # grads train with.
-            for grad in (param.grad for param in expert_params if param.grad is not None):
-                grad.div_(expert_divisor)
+            # A layer whose backward already made this divide (Gemma 4's lean expert FFN) names its parameters.
+            prescaled = {
+                id(param) for layer in self._ep_layers() for param in layer.prescaled_expert_params(expert_divisor)
+            }
+            for param in expert_params:
+                if param.grad is not None and id(param) not in prescaled:
+                    param.grad.div_(expert_divisor)
             return
 
         if replica_group is not None:
@@ -212,7 +217,18 @@ class GradientSyncMixin:
     def _classify_deferred_params(self, ep_cfg) -> tuple[list[nn.Parameter], list[nn.Parameter], list[nn.Parameter]]:
         """``(expert, world, replica)``: expert FFN shards (SUM over replicas, then the DP divide), router / replicated
         EP / plain non-expert params (AVG over the DP scope), and non-expert FSDP shards within the EP group
-        (``is_deferred_dp``: replica-group AVG)."""
+        (``is_deferred_dp``: replica-group AVG). The split of the parameters trainable at the first sweep is kept with
+        the other per-wrap parameter caches (the walk over the model's modules and its ~1,000 parameters took 21 ms of
+        every optimizer step on Gemma 4 26B-A4B); each sweep reads which of them still train."""
+        classes = self._param_id_caches.get("deferred_param_classes")
+        if classes is None:
+            classes = self._param_id_caches["deferred_param_classes"] = self._split_deferred_params(ep_cfg)
+        expert_params, world_params, replica_params = (
+            [param for param in params if param.requires_grad] for params in classes
+        )
+        return expert_params, world_params, replica_params
+
+    def _split_deferred_params(self, ep_cfg) -> tuple[list[nn.Parameter], list[nn.Parameter], list[nn.Parameter]]:
         expert_ids = self._get_sharded_expert_param_ids()
         ep_ids = self._get_ep_param_ids()
         expert_params: list[nn.Parameter] = []
