@@ -169,6 +169,13 @@ def inkling2_sparse_router_enabled() -> bool:
     return env_flag("HALO_INKLING2_SPARSE_ROUTER", True)
 
 
+def inkling2_fast_router_enabled() -> bool:
+    """Whether, above 4096 tokens a step, Inkling-2-Mini's fp32 router logits run on the tensor cores (bf16 input
+    times the fp32 weight split into two bf16 parts, fp32 accumulation) instead of the fp32 GEMM on the input's fp32
+    copy (``halo/kernels/inkling2_loop_fused.py``)."""
+    return env_flag("HALO_INKLING2_FAST_ROUTER", True)
+
+
 def inkling2_moe_gather_enabled() -> bool:
     """Whether that grouped GEMM reads the routed rows of its [gate | up] product in place, through the sort's
     index, instead of from a permuted copy of the tokens (the same product; one pass over the routed rows less)."""

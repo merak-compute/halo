@@ -275,6 +275,86 @@ def _router_bwd_kernel(
 ROUTER_BWD_CONFIG = (16, 256, 4)
 
 
+@triton.jit
+def _router_fwd_kernel(X, W, Y, M, K: tl.constexpr, N: tl.constexpr, PARTS: tl.constexpr, BM: tl.constexpr,
+                       BN: tl.constexpr, BK: tl.constexpr):
+    """``Y[M, N]`` fp32 = ``X[M, K]`` (bf16) times the sum of ``PARTS`` bf16 weights ``[N, K]`` transposed, on the
+    tensor cores with fp32 accumulation: each product of a bf16 input and a bf16 part is exact in fp32."""
+    rows = (tl.program_id(0) * BM + tl.arange(0, BM)).to(tl.int64)
+    ok = rows < M
+    cols = tl.program_id(1) * BN + tl.arange(0, BN)
+    acc = tl.zeros([BM, BN], tl.float32)
+    for k0 in range(0, K, BK):
+        k = k0 + tl.arange(0, BK)
+        x = tl.load(X + rows[:, None] * K + k[None, :], mask=ok[:, None], other=0.0)
+        for p in tl.static_range(PARTS):
+            w = tl.load(W + p * N * K + cols[None, :] * K + k[:, None])
+            acc = tl.dot(x, w, acc)
+    tl.store(Y + rows[:, None] * N + cols[None, :], acc, mask=ok[:, None])
+
+
+# Tokens per step above which the router logits run on the tensor cores (sbx/routerf.py, [16384, 2304] x [128]: the
+# fp32 GEMM and the input's fp32 copy 0.305 ms, this 0.040; logits within ~7e-6 of the largest, no top-8 change on
+# random data). At and below it, the fp32 GEMM: 4096x1's five-step trajectory is as chaotic as 1024x1's, and with these
+# logits its mean loss left the band (0.9113 against the base's 0.9056, j000257).
+ROUTER_FAST_MIN_TOKENS = 4096
+# The fp32 weight as a sum of this many bf16 parts (the residual after two: 2^-17 of each weight).
+ROUTER_PARTS = 2
+_ROUTER_PARTS_CACHE: dict = {}
+
+
+def _router_parts(weight: torch.Tensor) -> torch.Tensor:
+    """``[ROUTER_PARTS, N, K]`` bf16 parts summing to ``weight`` (frozen), cached by identity and version."""
+    hit = _ROUTER_PARTS_CACHE.get(id(weight))
+    if hit is not None and hit[0] is weight and hit[1] == weight._version:
+        return hit[2]
+    with torch.no_grad():
+        parts, rest = [], weight.detach().float()
+        for _ in range(ROUTER_PARTS):
+            part = rest.to(torch.bfloat16)
+            parts.append(part)
+            rest = rest - part.float()
+        stacked = torch.stack(parts).contiguous()
+    if len(_ROUTER_PARTS_CACHE) >= 256:
+        _ROUTER_PARTS_CACHE.clear()
+    _ROUTER_PARTS_CACHE[id(weight)] = (weight, weight._version, stacked)
+    return stacked
+
+
+def _router_fast_covers(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    from halo.env import inkling2_fast_router_enabled  # noqa: PLC0415
+
+    return (
+        inkling2_fast_router_enabled()
+        and x.dim() == 2
+        and x.dtype == torch.bfloat16
+        and x.is_cuda
+        and x.shape[0] > ROUTER_FAST_MIN_TOKENS
+        and weight.dim() == 2
+        and weight.shape[0] % 64 == 0
+        and weight.shape[1] % 64 == 0
+        and weight.shape[1] == x.shape[1]
+    )
+
+
+def router_fast(x: torch.Tensor, weight: torch.Tensor, large: bool | None = None) -> torch.Tensor:
+    """See _router_fwd_kernel; ``large`` (default: above 8,192 rows) picks the tile."""
+    parts = _router_parts(weight)
+    x = x.contiguous()
+    rows, width = x.shape
+    experts = weight.shape[0]
+    if large is None:
+        large = rows > 8192
+    bm, warps, stages = (128, 8, 3) if large else (64, 4, 4)
+    bn = 128 if experts % 128 == 0 else 64
+    y = torch.empty((rows, experts), device=x.device, dtype=torch.float32)
+    _router_fwd_kernel[(triton.cdiv(rows, bm), experts // bn)](
+        x, parts, y, rows, K=width, N=experts, PARTS=parts.shape[0], BM=bm, BN=bn, BK=64, num_warps=warps,
+        num_stages=stages,
+    )
+    return y
+
+
 class _RouterLogits(torch.autograd.Function):
     """``F.linear(x.float(), weight.float())`` (``weight`` ``[E, H]`` frozen). The caller sets ``indices`` (int64
     ``[tokens, k]``) on the node when the logits' gradient can only be non-zero at those experts (a top-k router
@@ -286,6 +366,8 @@ class _RouterLogits(torch.autograd.Function):
         ctx.save_for_backward(weight)
         ctx.indices = None
         ctx.meta = (x.dtype, x.shape)
+        if _router_fast_covers(x, weight):
+            return router_fast(x, weight)
         with torch.amp.autocast("cuda", enabled=False):
             return torch.nn.functional.linear(x.float(), weight.float())
 

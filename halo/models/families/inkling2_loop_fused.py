@@ -32,6 +32,7 @@ from halo.env import (
     inkling2_moe_gather_enabled,
     inkling2_moe_tail_enabled,
     inkling2_expert_gemm_enabled,
+    inkling2_fast_router_enabled,
     inkling2_padded_head_enabled,
     inkling2_sparse_router_enabled,
 )
@@ -122,6 +123,9 @@ def _warm_jobs(text, device: torch.device) -> list:
         logits = k.router_logits(flat, z(experts, hidden, dtype=fp32, grad=False))
         logits.grad_fn.indices = torch.zeros((tokens, text.num_experts_per_tok), device=device, dtype=torch.int64)
         run(logits, [flat])
+        # The tensor-core logits of the steps above the exact ones (both tiles).
+        for large in (False, True):
+            k.router_fast(flat.detach(), z(experts, hidden, dtype=fp32, grad=False), large)
 
     def residuals():
         combos = [(0, True, 1, fp32)]
@@ -1515,11 +1519,15 @@ def _install_router(ep_cls) -> None:
         # these logits, so their gradient is zero at every other expert.
         gate = getattr(self, "gate", None)
         weight = getattr(gate, "weight", None)
+        # Above the exact steps the node's tensor-core logits serve every call, with a graph or not: a checkpointed
+        # call's first pass and its recompute route alike.
+        fast = (
+            inkling2_fast_router_enabled() and flat.dim() == 2 and flat.shape[0] > _kernels().ROUTER_FAST_MIN_TOKENS
+        )
         if not (
             inkling2_fused_enabled()
             and inkling2_sparse_router_enabled()
-            and torch.is_grad_enabled()
-            and flat.requires_grad
+            and (fast or (torch.is_grad_enabled() and flat.requires_grad))
             and flat.is_cuda
             and flat.dim() == 2
             and isinstance(weight, torch.Tensor)
