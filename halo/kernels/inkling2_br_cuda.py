@@ -5,7 +5,7 @@ The Triton kernels make two passes over a token's rows (the norms and dots, then
 second pass comes from DRAM, not L2 (their rate over both passes, ~3.8 TB/s, is the device's). Here one block of 288
 threads takes one token, stages its rows (and in the backward its output gradients) in shared memory as they are,
 reduces the norms and dots, and writes the outputs from shared memory, 16 bytes a thread at a time. Another reduction
-order than the Triton kernels', so only for the steps that need not keep the exact one (``relaxed``, above 4,096
+order than the Triton kernels', so only for the steps that need not keep the exact one (``relaxed``, above 1,024
 tokens).
 
 Plain CUDA (no torch headers), one source per direction and query count, built by six ``nvcc`` processes at once and
@@ -393,11 +393,11 @@ extern "C" int halo_br_bwd_kKK_nNN(const void* blk, long sbt, long sbn, const vo
 
 _QUERIES = (1, 3, 4)
 _BLOCKS = (0, 1, 2, 3, 4)
-# Tokens per step above which the residuals run here (the steps whose block residuals already run relaxed and whose
-# trajectories are not the chaotic short ones).
-MIN_TOKENS = 4096
-# Row length from which they do (shorter rows: the 1024x16 trajectory proved sensitive to other reduction orders).
-MIN_LENGTH = 2048
+# Tokens per step above which the residuals run here: the steps whose block residuals already run relaxed (1024x1
+# keeps the Triton kernels' exact reduction order).
+MIN_TOKENS = 1024
+# Row length from which they do.
+MIN_LENGTH = 1024
 # Longest finish_build waits for the build: past it the Triton kernels serve (a build never holds the run).
 BUILD_TIMEOUT_S = 300
 _STATE: dict = {"proc": None, "path": None, "lib": None, "done": False}

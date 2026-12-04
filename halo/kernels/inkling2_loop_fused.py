@@ -343,7 +343,8 @@ ROUTER_BWD_CONFIG = (16, 256, 4)
 def _router_fwd_kernel(X, W, Y, M, K: tl.constexpr, N: tl.constexpr, PARTS: tl.constexpr, BM: tl.constexpr,
                        BN: tl.constexpr, BK: tl.constexpr):
     """``Y[M, N]`` fp32 = ``X[M, K]`` (bf16) times the sum of ``PARTS`` bf16 weights ``[N, K]`` transposed, on the
-    tensor cores with fp32 accumulation: each product of a bf16 input and a bf16 part is exact in fp32."""
+    tensor cores with fp32 accumulation: each product of a bf16 input and a bf16 part is exact in fp32. (agent-1's
+    kernel, j000260.)"""
     rows = (tl.program_id(0) * BM + tl.arange(0, BM)).to(tl.int64)
     ok = rows < M
     cols = tl.program_id(1) * BN + tl.arange(0, BN)
@@ -357,22 +358,21 @@ def _router_fwd_kernel(X, W, Y, M, K: tl.constexpr, N: tl.constexpr, PARTS: tl.c
     tl.store(Y + rows[:, None] * N + cols[None, :], acc, mask=ok[:, None])
 
 
-# Tokens per step above which the router logits run on the tensor cores (sbx/routerf.py, [16384, 2304] x [128]: the
-# fp32 GEMM and the input's fp32 copy 0.305 ms, this 0.040; logits within ~7e-6 of the largest, no top-8 change on
-# random data). At and below it, the fp32 GEMM: 4096x1's five-step trajectory is as chaotic as 1024x1's, and with these
-# logits its mean loss left the band (0.9113 against the base's 0.9056, j000257).
+# Tokens per step above which the router logits run on the tensor cores (agent-1, j000260: [16384, 2304] x [128]:
+# the fp32 GEMM and the input's fp32 copy 0.305 ms, this 0.040; logits within ~7e-6 of the largest). At and below
+# it, the fp32 GEMM: 4096x1's five-step trajectory is as chaotic as 1024x1's, and with these logits its mean loss
+# left the band (0.9113 against the base's 0.9056).
 ROUTER_FAST_MIN_TOKENS = 4096
 # The fp32 weight as a sum of this many bf16 parts (the residual after two: 2^-17 of each weight).
 ROUTER_PARTS = 2
-_ROUTER_PARTS_ATTR = "_halo_router_parts"
+_ROUTER_PARTS_CACHE: dict = {}
 
 
 def _router_parts(weight: torch.Tensor) -> torch.Tensor:
-    """``[ROUTER_PARTS, N, K]`` bf16 parts summing to ``weight`` (frozen), kept on the weight (so they go with it)
-    by version."""
-    hit = getattr(weight, _ROUTER_PARTS_ATTR, None)
-    if hit is not None and hit[0] == weight._version:
-        return hit[1]
+    """``[ROUTER_PARTS, N, K]`` bf16 parts summing to ``weight`` (frozen), cached by identity and version."""
+    hit = _ROUTER_PARTS_CACHE.get(id(weight))
+    if hit is not None and hit[0] is weight and hit[1] == weight._version:
+        return hit[2]
     with torch.no_grad():
         parts, rest = [], weight.detach().float()
         for _ in range(ROUTER_PARTS):
@@ -380,8 +380,35 @@ def _router_parts(weight: torch.Tensor) -> torch.Tensor:
             parts.append(part)
             rest = rest - part.float()
         stacked = torch.stack(parts).contiguous()
-    setattr(weight, _ROUTER_PARTS_ATTR, (weight._version, stacked))
+    if len(_ROUTER_PARTS_CACHE) >= 256:
+        _ROUTER_PARTS_CACHE.clear()
+    _ROUTER_PARTS_CACHE[id(weight)] = (weight, weight._version, stacked)
     return stacked
+
+
+_FP32_WEIGHTS: dict = {}
+
+
+def _fp32_weight(weight: torch.Tensor) -> torch.Tensor:
+    """``weight.float()`` of a frozen weight, converted once per tensor (cached by identity and version) instead of in
+    every call's forward and backward: the same values, so the same products (two [E, H] copies a decoder call:
+    0.4 ms a step at 1024x1, where a launch costs 4 us whatever it moves)."""
+    if weight.dtype == torch.float32:
+        return weight
+    hit = _FP32_WEIGHTS.get(id(weight))
+    if hit is not None and hit[0] is weight and hit[1] == weight._version:
+        return hit[2]
+    if len(_FP32_WEIGHTS) >= 256:
+        _FP32_WEIGHTS.clear()
+    wide = weight.detach().float()
+    _FP32_WEIGHTS[id(weight)] = (weight, weight._version, wide)
+    return wide
+
+
+def fp32_weights() -> list:
+    """The cached fp32 copies: a CUDA graph captured over them reads their addresses on every replay, so whoever
+    keeps the graph keeps this list with it."""
+    return [entry[2] for entry in _FP32_WEIGHTS.values()]
 
 
 def _router_fast_covers(x: torch.Tensor, weight: torch.Tensor) -> bool:
@@ -430,6 +457,8 @@ class _RouterLogits(torch.autograd.Function):
         ctx.indices = None
         ctx.link = None
         ctx.meta = (x.dtype, x.shape)
+        # The fp32 weight both passes multiply by (None for a weight that may change under the node).
+        wide_weight = ctx.wide_weight = None if weight.requires_grad else _fp32_weight(weight)
         if fast and _router_fast_covers(x, weight):
             return router_fast(x, weight)
         if x.is_cuda and x.dtype == torch.bfloat16 and x.is_contiguous() and x.numel() >= _WIDEN_MIN_ELEMENTS:
@@ -441,11 +470,13 @@ class _RouterLogits(torch.autograd.Function):
         else:
             wide = x.float()
         with torch.amp.autocast("cuda", enabled=False):
-            return torch.nn.functional.linear(wide, weight.float())
+            return torch.nn.functional.linear(wide, weight.float() if wide_weight is None else wide_weight)
 
     @staticmethod
     def backward(ctx, d_logits):
         (weight,) = ctx.saved_tensors
+        if ctx.wide_weight is not None:
+            weight = ctx.wide_weight
         dtype, shape = ctx.meta
         indices, ctx.indices = ctx.indices, None
         # ``link`` (moe_permute.SharedGradient, set by the caller): ``x``'s other gradient, if its node ran first.
@@ -811,9 +842,10 @@ class _BlockResidual(torch.autograd.Function):
         out = torch.empty(shape, device=partial.device, dtype=torch.float32)
         block_h, warps = BR_FWD_CONFIG_LARGE if relaxed else BR_FWD_CONFIG
         done = False
-        # Each token's rows read once (another reduction order; see inkling2_br_cuda). Not for short rows: 1024x16's
-        # trajectory moved by 1-2% with another reduction order in its router (j000337).
-        ctx.cuda = relaxed and tokens > _br_cuda.MIN_TOKENS and partial.dim() >= 2 and lead[-1] >= _br_cuda.MIN_LENGTH
+        # Each token's rows read once (another reduction order; see inkling2_br_cuda): the relaxed steps.
+        ctx.cuda = (
+            relaxed and tokens > _br_cuda.MIN_TOKENS and partial.dim() >= 2 and lead[-1] >= _br_cuda.MIN_LENGTH
+        )
         if ctx.cuda:
             done = _br_cuda.forward(
                 blk, stride_bt, stride_bn, n, ext, stride_e, extra is not None, par, stride_p, q, out,

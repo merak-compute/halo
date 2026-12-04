@@ -184,8 +184,8 @@ def inkling2_table_cross_entropy_enabled() -> bool:
 
 
 def inkling2_br_cuda_enabled() -> bool:
-    """Whether, above 4096 tokens a step, Inkling-2-Mini's block-residual forward runs as a CUDA kernel that reads each
-    token's rows once (compiled at start-up; ``halo/kernels/inkling2_br_cuda.py``)."""
+    """Whether, above 1,024 tokens a step, Inkling-2-Mini's block residuals (forward and backward) run as CUDA kernels
+    that read each token's rows once (compiled at start-up; ``halo/kernels/inkling2_br_cuda.py``)."""
     return env_flag("HALO_INKLING2_BR_CUDA", True)
 
 

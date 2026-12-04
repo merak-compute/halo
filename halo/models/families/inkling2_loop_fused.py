@@ -34,9 +34,9 @@ from halo.env import (
     inkling2_expert_gemm_enabled,
     inkling2_fast_router_enabled,
     inkling2_padded_head_enabled,
+    inkling2_table_cross_entropy_enabled,
     inkling2_router_top_k_enabled,
     inkling2_sparse_router_enabled,
-    inkling2_table_cross_entropy_enabled,
 )
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, inkling2_relative_flex_attention
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
@@ -129,7 +129,7 @@ def _warm_jobs(text, device: torch.device) -> list:
         logits = k.router_logits(flat, z(experts, hidden, dtype=fp32, grad=False))
         logits.grad_fn.indices = torch.zeros((tokens, text.num_experts_per_tok), device=device, dtype=torch.int64)
         run(logits, [flat])
-        # The tensor-core logits of the steps above the exact ones (both tiles).
+        # The tensor-core logits of the steps above 4,096 tokens (both tiles).
         for large in (False, True):
             k.router_fast(flat.detach(), z(experts, hidden, dtype=fp32, grad=False), large)
 
@@ -905,7 +905,7 @@ def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, p
     relaxed = hidden_states.shape[0] * hidden_states.shape[1] > _EXACT_MAX_TOKENS
     message_lazy = mixed_lazy = mlp_lazy = hidden_link = None
     # What the plan's spare room pays for in a lean call (see _CheckpointPlan.extras).
-    norm_out, hold_reads, hold = _PLAN.extras(layer, hidden_states) if lean else (False, False, None)
+    norm_out, hold_reads, hold = _PLAN.extras(layer, hidden_states) if lean else (False, False, _PLAN.holds_logits())
     # Whether this call's residual reads are rebuilt in the backward rather than held.
     lazy_reads = lean and not (has_messages and hold_reads)
     if has_messages:
@@ -1072,6 +1072,11 @@ class _CheckpointPlan:
     _FIRST_FACTOR = 1.15
     # Over the largest measured call of a kind, for calls of that kind the second step did not keep.
     _EXTEND_FACTOR = 1.05
+    # What a call added by the second step is taken to hold, of its measured delta, in the estimate of the room the
+    # final plan leaves (see _finish).
+    _HELD_FACTOR = 0.90
+    # Over a call's relative-logits buffer, for the calls of a ``full`` shape that hold theirs (see _settle_full).
+    _HOLD_LOGITS_FACTOR = 1.25
     # Steps after the final plan that may add calls from the peak the plan really reached: the second step costs a
     # call as its allocation delta while it runs, ~15% over what it holds afterwards (1.83 vs 1.56 GiB at 16384x1).
     _REFINE_STEPS = 2
@@ -1097,6 +1102,8 @@ class _CheckpointPlan:
         self.costs: dict[tuple[int, int], tuple] = {}
         # Shapes above the lean threshold whose kept calls are not lean after all (see _settle).
         self.full: set[tuple[int, int]] = set()
+        # Of such a shape, how many of its last calls also hold their relative logits (see _settle_full).
+        self.hold_logits: dict[tuple[int, int], int] = {}
         self.hidden = 0
 
     def begin(self, layer, hidden: torch.Tensor) -> None:
@@ -1122,6 +1129,10 @@ class _CheckpointPlan:
             ):
                 tokens = self.tokens
                 hidden.register_hook(lambda grad: self._settle(tokens))
+            elif self.tokens in self.full and self.tokens not in self.hold_logits and hidden.requires_grad:
+                # The first step whose calls are not lean: what it leaves decides how many hold their logits too.
+                tokens = self.tokens
+                hidden.register_hook(lambda grad: self._settle_full(tokens))
             return
         self.keep = 1 if planned is None else planned
         self.measure = {"tokens": self.tokens, "deltas": {}, "phase": 1 if planned is None else 2}
@@ -1177,12 +1188,13 @@ class _CheckpointPlan:
                 kind = self.kinds[index]
                 largest[kind] = max(largest.get(kind, 0), deltas[index])
             fallback = max(largest.values(), default=1)
-            room, keep = budget - peak, self.keep
+            room, keep, added = budget - peak, self.keep, 0.0
             for index in range(first - 1, -1, -1):
                 cost = largest.get(self.kinds[index], fallback) * self._EXTEND_FACTOR
                 if cost > room:
                     break
                 room -= cost
+                added += cost
                 keep += 1
             if room < 0:
                 keep = max(0, keep - 1)
@@ -1194,7 +1206,13 @@ class _CheckpointPlan:
                 # that buffer at the peak (see _planned_forward), so its bytes are room too.
                 band = sys.modules.get("halo.kernels.inkling2_band_attention")
                 idle = band.idle_logits_bytes() if band is not None and tokens[0] * tokens[1] > _GRAPH_MAX_TOKENS else 0
-                self.spare[tokens] = int(max(room, 0)) + idle
+                # The added calls were costed at their running allocation delta and a margin (what decides whether
+                # they are kept); held, they take less (16.5 GiB for twelve costed at 19.9 at 16,384 tokens: 0.87
+                # of the delta). The estimate of what the plan leaves counts them at _HELD_FACTOR of it, so the
+                # first step of the final plan already holds what the steps after it do (8.9 GiB by the full cost,
+                # under the 11.0 the held residual reads ask for; 12.2 measured a step later).
+                held = added * (1.0 - self._HELD_FACTOR / self._EXTEND_FACTOR)
+                self.spare[tokens] = int(max(room, 0) + held) + idle
             # The next step holds more than any before it (the added calls, the extras): have the allocator take that
             # memory from the device now, in a step that is still settling, not in the first step of the final plan
             # (2048x8: 1.134 s for that step against 1.112 for the ones after it).
@@ -1248,6 +1266,24 @@ class _CheckpointPlan:
             units = sum((16 if full else 8) + (48 if messages else 0) for full, messages in self.kinds)
             if self.spare[tokens] >= 1.2 * units * self.hidden * tokens[0] * tokens[1]:
                 self.full.add(tokens)
+
+    def _settle_full(self, tokens: tuple[int, int]) -> None:
+        """After the first step of a shape whose calls hold everything they would rebuild (``full``): the room its
+        measured peak leaves, in relative-logits buffers of one call (and a quarter more), is how many of its last
+        calls hold theirs from the forward instead of building them again in the backward (8192x1: 24 GiB left,
+        0.47 GiB a call, 0.2 ms a build)."""
+        if tokens in self.hold_logits:
+            return
+        peak, budget = torch.cuda.max_memory_allocated(), self._budget()
+        per_call = self.costs.get(tokens, (0, 0, 0))[2] / max(self.total, 1)
+        room = max(0, budget - peak)
+        self.hold_logits[tokens] = int(min(self.total, room // (self._HOLD_LOGITS_FACTOR * per_call))) if per_call else 0
+
+    def holds_logits(self) -> bool | None:
+        """Whether the decoder call running now (not a lean one) holds its relative logits; None leaves it to the
+        attention's own rule (the steps that run as graphs hold them)."""
+        count = self.hold_logits.get(self.tokens, 0)
+        return True if count and self.calls - 1 >= self.total - count else None
 
     def _extras(self, tokens) -> tuple[bool, bool, bool]:
         spare, costs = self.spare.get(tokens, 0), self.costs.get(tokens, (0, 0, 0))
@@ -1813,8 +1849,9 @@ def _graphed_stack(model, input_ids, kwargs):
     from halo.kernels.inkling2_band_attention import pooled_logits  # noqa: PLC0415
 
     _GRAPHED[key] = graphed
-    # The graphs replay over the band attention's pooled logits buffers: held for as long as the graphs are.
-    _GRAPH_BUFFERS[key] = pooled_logits()
+    # The graphs replay over the band attention's pooled logits buffers and the routers' cached fp32 weights: held
+    # for as long as the graphs are.
+    _GRAPH_BUFFERS[key] = pooled_logits() + _kernels().fp32_weights()
     return graphed
 
 
