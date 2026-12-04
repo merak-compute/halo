@@ -211,12 +211,34 @@ def materialize_gather(rows: torch.Tensor | None) -> None:
         gather_rows(source[0], source[1], out=rows)
 
 
+class SharedGradient:
+    """One tensor's gradient from two nodes that both run in every backward of their graph: the first to run leaves
+    its gradient here and returns none, the second adds it to its own (in its kernel where it has one), instead of
+    autograd summing the two in a pass of its own."""
+
+    def __init__(self):
+        self.value = None
+
+    def take(self):
+        value, self.value = self.value, None
+        return value
+
+    def leave(self, grad) -> None:
+        self.value = grad
+
+
+# Set by a caller around the sort for the gather node about to be built: the link it shares with the other reader
+# of ``tokens`` (see :class:`SharedGradient`). Taken by the node, so the caller sees whether one was built.
+GATHER_LINK: list = [None]
+
+
 class MoEGatherPermute(torch.autograd.Function):
     """``sorted = tokens[sorted_token_idx]`` with an atomic-free gather-reduce backward over ``inv_map``."""
 
     @staticmethod
     def forward(ctx, tokens: torch.Tensor, sorted_token_idx: torch.Tensor, inv_map: torch.Tensor):
         ctx.save_for_backward(inv_map)
+        ctx.link, GATHER_LINK[0] = GATHER_LINK[0], None
         _DEFERRED.clear()
         if tokens.is_cuda and tokens.dim() == 2 and tokens.is_floating_point() and sorted_token_idx.dtype == torch.long:
             if DEFER_GATHER[0]:
@@ -229,7 +251,15 @@ class MoEGatherPermute(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_sorted):
         (inv_map,) = ctx.saved_tensors
-        return gather_reduce_rows(grad_sorted, inv_map), None, None
+        grad = gather_reduce_rows(grad_sorted, inv_map)
+        link = ctx.link
+        if link is not None:
+            other = link.take()
+            if other is None:
+                link.leave(grad)
+                return None, None, None
+            grad = grad.add_(other)
+        return grad, None, None
 
 
 class MoEWeightedUnpermute(torch.autograd.Function):

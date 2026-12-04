@@ -176,6 +176,12 @@ def inkling2_fast_router_enabled() -> bool:
     return env_flag("HALO_INKLING2_FAST_ROUTER", True)
 
 
+def inkling2_router_top_k_enabled() -> bool:
+    """Whether Inkling-2-Mini's router selects its top-k experts in Halo's kernel from 4,096 tokens (the indices
+    ``torch.topk(sorted=False)`` returns, in its order)."""
+    return env_flag("HALO_INKLING2_ROUTER_TOP_K", True)
+
+
 def inkling2_moe_gather_enabled() -> bool:
     """Whether that grouped GEMM reads the routed rows of its [gate | up] product in place, through the sort's
     index, instead of from a permuted copy of the tokens (the same product; one pass over the routed rows less)."""

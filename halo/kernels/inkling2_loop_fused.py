@@ -249,12 +249,14 @@ def frozen_moe_tail(gate_up, down, offs, weights, sorted_token_idx, inv_map, gat
 
 @triton.jit
 def _router_bwd_kernel(
-    dl_ptr, idx_ptr, w_ptr, out_ptr, H, E: tl.constexpr, K: tl.constexpr, BT: tl.constexpr, BH: tl.constexpr
+    dl_ptr, idx_ptr, w_ptr, out_ptr, add_ptr, H, E: tl.constexpr, K: tl.constexpr, BT: tl.constexpr, BH: tl.constexpr,
+    PADD: tl.constexpr,
 ):
     """``out[t] = sum_k dl[t, idx[t, k]] * w[idx[t, k]]`` in fp32, the token's ``K`` (distinct) experts taken in
     ascending order, rounded to ``out``'s dtype: the rows of ``dl @ w`` for a ``dl`` that is zero outside its listed
     columns, bit for bit as the fp32 GEMM adds them (it meets the non-zero terms in that order; the zero ones leave
-    its sums as they are). Tokens a multiple of BT."""
+    its sums as they are). Tokens a multiple of BT. ``PADD``: plus ``add`` (the same tensor's other gradient, in
+    ``out``'s dtype), as autograd adds the two rounded gradients."""
     t = (tl.program_id(0) * BT + tl.arange(0, BT)).to(tl.int64)
     lanes = tl.program_id(1) * BH + tl.arange(0, BH)
     listed = tl.load(idx_ptr + t[:, None] * K + tl.arange(0, K)[None, :])
@@ -266,7 +268,67 @@ def _router_bwd_kernel(
         dl = tl.load(dl_ptr + t * E + e)
         w = tl.load(w_ptr + e[:, None] * H + lanes[None, :])
         acc += dl[:, None] * w
-    tl.store(out_ptr + t[:, None] * H + lanes[None, :], acc.to(out_ptr.dtype.element_ty))
+    out = acc.to(out_ptr.dtype.element_ty)
+    if PADD:
+        other = tl.load(add_ptr + t[:, None] * H + lanes[None, :])
+        out = (out.to(tl.float32) + other.to(tl.float32)).to(out_ptr.dtype.element_ty)
+    tl.store(out_ptr + t[:, None] * H + lanes[None, :], out)
+
+
+@triton.jit
+def _top_k_kernel(x_ptr, idx_ptr, rows_total, E: tl.constexpr, K: tl.constexpr, BT: tl.constexpr):
+    """Each row's ``K`` largest of ``E`` values as ``torch.topk(x, K, sorted=False)`` lists their indices: the ones
+    above the K-th largest value in index order, then the ones equal to it in index order."""
+    rows = tl.program_id(0) * BT + tl.arange(0, BT)
+    ok = rows < rows_total
+    lanes = tl.arange(0, E)
+    r64 = rows.to(tl.int64)
+    x = tl.load(x_ptr + r64[:, None] * E + lanes[None, :], mask=ok[:, None], other=0.0)
+    # The K-th largest value with multiplicity: the distinct values from the top, until K elements are covered.
+    below = tl.full([BT], float("inf"), tl.float32)
+    kth = tl.full([BT], float("-inf"), tl.float32)
+    left = tl.full([BT], K, tl.int32)
+    for i in tl.static_range(K):
+        value = tl.max(tl.where(x < below[:, None], x, float("-inf")), axis=1)
+        count = tl.sum((x == value[:, None]).to(tl.int32), axis=1)
+        open_ = left > 0
+        kth = tl.where(open_, value, kth)
+        left = left - tl.where(open_, count, 0)
+        below = value
+    above = x > kth[:, None]
+    equal = x == kth[:, None]
+    n_above = tl.sum(above.to(tl.int32), axis=1)
+    slot = tl.where(
+        above, tl.cumsum(above.to(tl.int32), axis=1) - 1, n_above[:, None] + tl.cumsum(equal.to(tl.int32), axis=1) - 1
+    )
+    chosen = (above | (equal & (slot < K))) & ok[:, None]
+    picked = lanes[None, :].to(tl.int64) + tl.zeros([BT, E], tl.int64)
+    tl.store(idx_ptr + r64[:, None] * K + slot, picked, mask=chosen)
+
+
+def top_k_indices(x: torch.Tensor, k: int) -> torch.Tensor:
+    """``torch.topk(x, k, dim=-1, sorted=False)[1]`` for a contiguous fp32 ``[rows, E]`` (E a power of two up to
+    1024) with no NaN: the same indices in the same order (sbx/topkb.py), in one small kernel."""
+    rows, experts = x.shape
+    out = torch.empty((rows, k), device=x.device, dtype=torch.int64)
+    if rows:
+        _top_k_kernel[(triton.cdiv(rows, TOP_K_ROWS),)](x, out, rows, E=experts, K=k, BT=TOP_K_ROWS, num_warps=4)
+    return out
+
+
+TOP_K_ROWS = 16
+
+
+@triton.jit
+def _widen_kernel(x_ptr, out_ptr, total, BLOCK: tl.constexpr):
+    """``out = x.float()`` over ``total`` contiguous elements."""
+    idx = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = idx < total
+    tl.store(out_ptr + idx, tl.load(x_ptr + idx, mask=mask, other=0.0).to(tl.float32), mask=mask)
+
+
+_WIDEN_BLOCK = 1024
+_WIDEN_MIN_ELEMENTS = 4096 * 2304
 
 
 # Tokens a program, lanes a program, num_warps. Against the fp32 GEMM and the cast after it (sbx/routerb.py): 0.253 +
@@ -279,7 +341,8 @@ ROUTER_BWD_CONFIG = (16, 256, 4)
 def _router_fwd_kernel(X, W, Y, M, K: tl.constexpr, N: tl.constexpr, PARTS: tl.constexpr, BM: tl.constexpr,
                        BN: tl.constexpr, BK: tl.constexpr):
     """``Y[M, N]`` fp32 = ``X[M, K]`` (bf16) times the sum of ``PARTS`` bf16 weights ``[N, K]`` transposed, on the
-    tensor cores with fp32 accumulation: each product of a bf16 input and a bf16 part is exact in fp32."""
+    tensor cores with fp32 accumulation: each product of a bf16 input and a bf16 part is exact in fp32. (agent-1's
+    kernel, j000260.)"""
     rows = (tl.program_id(0) * BM + tl.arange(0, BM)).to(tl.int64)
     ok = rows < M
     cols = tl.program_id(1) * BN + tl.arange(0, BN)
@@ -293,10 +356,10 @@ def _router_fwd_kernel(X, W, Y, M, K: tl.constexpr, N: tl.constexpr, PARTS: tl.c
     tl.store(Y + rows[:, None] * N + cols[None, :], acc, mask=ok[:, None])
 
 
-# Tokens per step above which the router logits run on the tensor cores (sbx/routerf.py, [16384, 2304] x [128]: the
-# fp32 GEMM and the input's fp32 copy 0.305 ms, this 0.040; logits within ~7e-6 of the largest, no top-8 change on
-# random data). At and below it, the fp32 GEMM: 4096x1's five-step trajectory is as chaotic as 1024x1's, and with these
-# logits its mean loss left the band (0.9113 against the base's 0.9056, j000257).
+# Tokens per step above which the router logits run on the tensor cores (agent-1, j000260: [16384, 2304] x [128]:
+# the fp32 GEMM and the input's fp32 copy 0.305 ms, this 0.040; logits within ~7e-6 of the largest). At and below
+# it, the fp32 GEMM: 4096x1's five-step trajectory is as chaotic as 1024x1's, and with these logits its mean loss
+# left the band (0.9113 against the base's 0.9056).
 ROUTER_FAST_MIN_TOKENS = 4096
 # The fp32 weight as a sum of this many bf16 parts (the residual after two: 2^-17 of each weight).
 ROUTER_PARTS = 2
@@ -365,17 +428,31 @@ class _RouterLogits(torch.autograd.Function):
     def forward(ctx, x, weight):
         ctx.save_for_backward(weight)
         ctx.indices = None
+        ctx.link = None
         ctx.meta = (x.dtype, x.shape)
         if _router_fast_covers(x, weight):
             return router_fast(x, weight)
+        if x.is_cuda and x.dtype == torch.bfloat16 and x.is_contiguous() and x.numel() >= _WIDEN_MIN_ELEMENTS:
+            # ``x.float()`` in one vectorized pass: 0.109 -> 0.058 ms on [16384, 2304], 0.030 -> 0.016 on [4096,
+            # 2304] (sbx/castb.py; at 1,024 rows torch's is the faster).
+            wide = torch.empty(x.shape, device=x.device, dtype=torch.float32)
+            total = x.numel()
+            _widen_kernel[(triton.cdiv(total, _WIDEN_BLOCK),)](x, wide, total, BLOCK=_WIDEN_BLOCK, num_warps=4)
+        else:
+            wide = x.float()
         with torch.amp.autocast("cuda", enabled=False):
-            return torch.nn.functional.linear(x.float(), weight.float())
+            return torch.nn.functional.linear(wide, weight.float())
 
     @staticmethod
     def backward(ctx, d_logits):
         (weight,) = ctx.saved_tensors
         dtype, shape = ctx.meta
         indices, ctx.indices = ctx.indices, None
+        # ``link`` (moe_permute.SharedGradient, set by the caller): ``x``'s other gradient, if its node ran first.
+        link = ctx.link
+        other = link.take() if link is not None else None
+        if other is not None and (other.dtype != dtype or other.shape != shape or not other.is_contiguous()):
+            other = other.to(dtype).reshape(shape).contiguous()
         weight = weight.float()
         tokens, experts = d_logits.shape
         hidden = weight.shape[1]
@@ -390,13 +467,21 @@ class _RouterLogits(torch.autograd.Function):
             or not weight.is_contiguous()
         ):
             # As autograd runs it: the fp32 product, then the cast of ``x.float()``'s backward.
-            return d_logits.mm(weight).to(dtype).view(shape), None
-        out = torch.empty((tokens, hidden), device=d_logits.device, dtype=dtype)
-        _router_bwd_kernel[(tokens // bt, hidden // bh)](
-            d_logits.contiguous(), indices.contiguous(), weight, out, hidden, E=experts, K=indices.shape[1], BT=bt,
-            BH=bh, num_warps=warps,
-        )
-        return out.view(shape), None
+            out = d_logits.mm(weight).to(dtype).view(shape)
+            if other is not None:
+                out = out.add_(other)
+        else:
+            out = torch.empty((tokens, hidden), device=d_logits.device, dtype=dtype)
+            _router_bwd_kernel[(tokens // bt, hidden // bh)](
+                d_logits.contiguous(), indices.contiguous(), weight, out, other if other is not None else out, hidden,
+                E=experts, K=indices.shape[1], BT=bt, BH=bh, PADD=other is not None, num_warps=warps,
+            )
+            out = out.view(shape)
+        if link is not None and other is None:
+            # This node ran first: the other adds this gradient to its own.
+            link.leave(out)
+            return None, None
+        return out, None
 
 
 def router_logits(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -700,8 +785,9 @@ class _BlockResidual(torch.autograd.Function):
     backward reads as they come, where ``unbind`` would stack them into one ``[*lead, K, H]`` gradient first."""
 
     @staticmethod
-    def forward(ctx, blocks, extra, partial, query, eps, link, split, sink, relaxed):
+    def forward(ctx, blocks, extra, partial, query, eps, link, split, sink, relaxed, partial_sink):
         ctx.sink = sink
+        ctx.partial_sink = partial_sink
         ctx.relaxed = relaxed
         H = partial.shape[-1]
         lead = partial.shape[:-1]
@@ -782,6 +868,12 @@ class _BlockResidual(torch.autograd.Function):
             block_h, warps = BR_BWD_MULTI_CONFIG_LARGE if ctx.relaxed else BR_BWD_MULTI_CONFIG
         link, ctx.link = ctx.link, None
         padd = link.pop() if link else None
+        # ``partial``'s gradient from the residuals of the same partial state that ran before this one (RowSink).
+        partial_sink = ctx.partial_sink if padd is None and tokens else None
+        if partial_sink is not None:
+            padd = partial_sink.take()
+            if padd is not None and (padd.shape != dpar.shape or padd.dtype != dpar.dtype):
+                padd = padd.to(dpar.dtype).reshape(dpar.shape)
         if tokens:
             _br_bwd_kernel[(tokens,)](
                 blk,
@@ -820,7 +912,9 @@ class _BlockResidual(torch.autograd.Function):
                 dblk = None
             else:
                 sink.buffer = None
-        return dblk, dext, dpar, None, None, None, None, None, None
+        if partial_sink is not None and partial_sink.leave(dpar):
+            dpar = None
+        return dblk, dext, dpar, None, None, None, None, None, None, None
 
 
 class GradSink:
@@ -848,14 +942,19 @@ def block_residual(
     split: bool = False,
     sink: "GradSink | None" = None,
     relaxed: bool = False,
+    partial_sink: "RowSink | None" = None,
 ):
     """``[*lead, K, H]`` fp32: each of ``query``'s ``K`` rows attends, softmax over the stack, to the unweighted-RMS-
     normalized fp32 stack ``[blocks..., extra, partial]`` (``blocks`` ``[*lead, n, H]``, ``extra`` and ``partial``
     ``[*lead, H]``), with logits scaled by ``H ** -0.5``. ``query`` is frozen. ``split`` (for 2 to 4 queries): a tuple
     of the ``K`` rows ``[*lead, H]`` instead. ``link``: see :class:`_BlockResidual`. ``sink``: ``blocks``'
-    :class:`GradSink`, registered for this node. ``relaxed``: the faster tiles (another reduction order)."""
+    :class:`GradSink`, registered for this node. ``relaxed``: the faster tiles (another reduction order).
+    ``partial_sink``: a :class:`RowSink` shared by the residuals that read this ``partial``."""
     query = query.reshape(-1, partial.shape[-1])
-    return _BlockResidual.apply(blocks, extra, partial, query, float(eps), link, split, sink, bool(relaxed))
+    return _BlockResidual.apply(
+        blocks, extra, partial, query, float(eps), link, split, sink, bool(relaxed),
+        partial_sink.register() if partial_sink is not None else None,
+    )
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -1657,7 +1756,8 @@ def _msg_normcat_fwd_kernel(h_ptr, sh, m_ptr, sm, out_ptr, H, eps, BLOCK_H: tl.c
 
 @triton.jit
 def _msg_normcat_bwd_kernel(
-    h_ptr, sh, m_ptr, sm, d_ptr, dh_ptr, dm_ptr, H, eps, BLOCK_H: tl.constexpr, ACC: tl.constexpr = False
+    h_ptr, sh, m_ptr, sm, d_ptr, dh_ptr, dm_ptr, hadd_ptr, H, eps, BLOCK_H: tl.constexpr, ACC: tl.constexpr = False,
+    HADD: tl.constexpr = False,
 ):
     t = tl.program_id(0).to(tl.int64)
     hh = tl.arange(0, BLOCK_H)
@@ -1675,6 +1775,9 @@ def _msg_normcat_bwd_kernel(
         # Onto the other branch's gradient of the same inputs (fp32 addition, as autograd would sum the two).
         gh += tl.load(dh_ptr + t * H + hh, mask=hm, other=0.0)
         gm += tl.load(dm_ptr + t * H + hh, mask=hm, other=0.0)
+    if HADD:
+        # The gradient of ``h`` from its other readers so far (gates of the same hidden row), as autograd would add it.
+        gh += tl.load(hadd_ptr + t * H + hh, mask=hm, other=0.0)
     tl.store(dh_ptr + t * H + hh, gh, mask=hm)
     tl.store(dm_ptr + t * H + hh, gm, mask=hm)
 
@@ -1704,7 +1807,7 @@ class _MessageNormCat(torch.autograd.Function):
         dm = torch.empty(shape, device=dout.device, dtype=torch.float32)
         if tokens:
             _msg_normcat_bwd_kernel[(tokens,)](
-                h2, sh, m2, sm, dout, dh, dm, H, eps, BLOCK_H=triton.next_power_of_2(H), num_warps=8
+                h2, sh, m2, sm, dout, dh, dm, dh, H, eps, BLOCK_H=triton.next_power_of_2(H), num_warps=8
             )
         return dh.to(h_dtype), dm.to(m_dtype), None, None
 
@@ -1778,6 +1881,31 @@ def _gate_norm_bwd_kernel(
     dg = (d * m) * (1.0 - tg * tg)
     tl.store(dfg_ptr + t * (2 * H) + hh, df.to(dfg_ptr.dtype.element_ty), mask=hm)
     tl.store(dfg_ptr + t * (2 * H) + H + hh, dg.to(dfg_ptr.dtype.element_ty), mask=hm)
+
+
+@triton.jit
+def _gate_norm_fwd_part(fg_ptr, h_ptr, m_ptr, t, sh, sm, H, first, N: tl.constexpr):
+    hh = first + tl.arange(0, N)
+    f = tl.load(fg_ptr + t * (2 * H) + hh).to(tl.float32)
+    g = tl.load(fg_ptr + t * (2 * H) + H + hh).to(tl.float32)
+    h = tl.load(h_ptr + t * sh + hh).to(tl.float32)
+    m = tl.load(m_ptr + t * sm + hh).to(tl.float32)
+    return hh, (1.0 - libdevice.tanh(f)) * h + libdevice.tanh(g) * m
+
+
+@triton.jit
+def _gate_norm_fwd_split_kernel(
+    fg_ptr, h_ptr, sh, m_ptr, sm, w_ptr, out_ptr, H, eps, MAIN: tl.constexpr, TAIL: tl.constexpr
+):
+    """One row of the message gate's combine, then the weighted norm and the cast, without the fp32 row that
+    _msg_combine_fwd_kernel writes for _rms_cast_fwd_kernel to read: exactly ``H = MAIN + TAIL`` lanes in two
+    blocks (see _gate_norm_bwd_split_kernel), the row sum adding the two blocks', so for relaxed steps."""
+    t = tl.program_id(0).to(tl.int64)
+    hh1, x1 = _gate_norm_fwd_part(fg_ptr, h_ptr, m_ptr, t, sh, sm, H, 0, MAIN)
+    hh2, x2 = _gate_norm_fwd_part(fg_ptr, h_ptr, m_ptr, t, sh, sm, H, MAIN, TAIL)
+    r = tl.rsqrt((tl.sum(x1 * x1, axis=0) + tl.sum(x2 * x2, axis=0)) / H + eps)
+    tl.store(out_ptr + t * H + hh1, (tl.load(w_ptr + hh1).to(tl.float32) * (x1 * r)).to(out_ptr.dtype.element_ty))
+    tl.store(out_ptr + t * H + hh2, (tl.load(w_ptr + hh2).to(tl.float32) * (x2 * r)).to(out_ptr.dtype.element_ty))
 
 
 @triton.jit
@@ -1904,18 +2032,26 @@ class _MessageGateNorm(torch.autograd.Function):
     but rebuilt. Bit for bit either way."""
 
     @staticmethod
-    def forward(ctx, h, m, down, stacked, weight, gate_eps, norm_eps, out_dtype, lean, h_lazy, m_lazy, relaxed):
+    def forward(ctx, h, m, down, stacked, weight, gate_eps, norm_eps, out_dtype, lean, h_lazy, m_lazy, relaxed, h_sink):
         ctx.relaxed = relaxed
+        ctx.h_sink = h_sink
         H = h.shape[-1]
         tokens = h.numel() // H
         h2, sh = _token_rows(h, tokens)
         m2, sm = _token_rows(m, tokens)
         block = triton.next_power_of_2(H)
-        combined = torch.empty((tokens, H), device=h.device, dtype=torch.float32)
+        main = block // 2
         out = torch.empty((*h.shape[:-1], H), device=h.device, dtype=out_dtype)
         low = _gate_low(h2, sh, m2, sm, H, tokens, down, gate_eps)
         fg = _gate_logits(low, stacked)
-        if tokens:
+        if tokens and relaxed and 0 < H - main == triton.next_power_of_2(H - main):
+            # Combine and norm in one kernel, no fp32 row between them (0.208 -> 0.127 ms at 16,384 tokens); its row
+            # sum is in another order (and one output in 60,000 moves a bf16 step even in the one-block form).
+            _gate_norm_fwd_split_kernel[(tokens,)](
+                fg, h2, sh, m2, sm, weight, out, H, norm_eps, MAIN=main, TAIL=H - main, num_warps=8
+            )
+        elif tokens:
+            combined = torch.empty((tokens, H), device=h.device, dtype=torch.float32)
             grid = (tokens, triton.cdiv(H, _COMBINE_BLOCK))
             _msg_combine_fwd_kernel[grid](fg, h2, sh, m2, sm, combined, H, BLOCK_H=_COMBINE_BLOCK, num_warps=4)
             _rms_cast_fwd_kernel[(tokens,)](combined, H, weight, out, H, norm_eps, out, BLOCK_H=block, num_warps=4)
@@ -1962,10 +2098,18 @@ class _MessageGateNorm(torch.autograd.Function):
                 )
             d_gate_in = torch.mm(torch.mm(d_fg, stacked), down)
             del d_fg
+            # ``h``'s gradient from the gates of the same row that ran before this one (see RowSink).
+            sink = ctx.h_sink
+            earlier = sink.take() if sink is not None else None
+            if earlier is not None and (earlier.shape != dh.shape or earlier.dtype != dh.dtype):
+                earlier = earlier.to(dh.dtype).reshape(dh.shape)
             _msg_normcat_bwd_kernel[(tokens,)](
-                h2, sh, m2, sm, d_gate_in, dh, dm, H, gate_eps, BLOCK_H=block, ACC=True, num_warps=8
+                h2, sh, m2, sm, d_gate_in, dh, dm, earlier if earlier is not None else dh, H, gate_eps, BLOCK_H=block,
+                ACC=True, HADD=earlier is not None, num_warps=8,
             )
-        return dh.to(h_dtype), dm.to(m_dtype), None, None, None, None, None, None, None, None, None, None
+            if sink is not None and sink.leave(dh):
+                return None, dm.to(m_dtype), None, None, None, None, None, None, None, None, None, None, None
+        return dh.to(h_dtype), dm.to(m_dtype), None, None, None, None, None, None, None, None, None, None, None
 
 
 def _gate_low(h2, sh, m2, sm, H, tokens, down, gate_eps):
@@ -2000,11 +2144,43 @@ def message_gate_norm(
     h_lazy: tuple | None = None,
     m_lazy: tuple | None = None,
     relaxed: bool = False,
+    h_sink: "RowSink | None" = None,
 ) -> torch.Tensor:
     """``rms_norm_cast(message_combine(F.linear(F.linear(message_norm_cat(h, m), down), stacked), h, m))``: the message
     gate (``down`` ``[r, 2H]``, ``stacked`` ``[2H, r]``, frozen) and the weighted norm after it (``weight`` frozen).
-    ``lean`` / ``h_lazy`` / ``m_lazy``: see :class:`_MessageGateNorm`. ``relaxed``: the backward may sum its rows in
-    another order (:func:`_gate_norm_bwd_split_kernel`)."""
+    ``lean`` / ``h_lazy`` / ``m_lazy``: see :class:`_MessageGateNorm`. ``relaxed``: the forward and the backward may
+    sum their rows in another order (the split kernels). ``h_sink``: a :class:`RowSink` shared by the gates that
+    read this ``h``."""
     return _MessageGateNorm.apply(
-        h, m, down, stacked, weight, float(gate_eps), float(norm_eps), out_dtype, bool(lean), h_lazy, m_lazy, relaxed
+        h, m, down, stacked, weight, float(gate_eps), float(norm_eps), out_dtype, bool(lean), h_lazy, m_lazy, relaxed,
+        h_sink.register() if h_sink is not None else None,
     )
+
+
+class RowSink:
+    """The gradient of one hidden row read by several gate nodes that all run in every backward: each adds the sum
+    its predecessors left to its own in its kernel and leaves the result for the next; the last returns it. Where
+    autograd would add the gates' gradients pairwise in passes of its own."""
+
+    def __init__(self):
+        self.readers = 0
+        self.pending = 0
+        self.value = None
+
+    def register(self) -> "RowSink":
+        self.readers += 1
+        self.pending = self.readers
+        return self
+
+    def take(self):
+        value, self.value = self.value, None
+        return value
+
+    def leave(self, grad) -> bool:
+        """Whether ``grad`` (the sum so far) stays here for a later reader; False for the last, which returns it."""
+        self.pending -= 1
+        if self.pending > 0:
+            self.value = grad
+            return True
+        self.pending = self.readers
+        return False

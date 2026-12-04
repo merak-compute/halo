@@ -34,6 +34,7 @@ from halo.env import (
     inkling2_expert_gemm_enabled,
     inkling2_fast_router_enabled,
     inkling2_padded_head_enabled,
+    inkling2_router_top_k_enabled,
     inkling2_sparse_router_enabled,
 )
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, inkling2_relative_flex_attention
@@ -123,7 +124,7 @@ def _warm_jobs(text, device: torch.device) -> list:
         logits = k.router_logits(flat, z(experts, hidden, dtype=fp32, grad=False))
         logits.grad_fn.indices = torch.zeros((tokens, text.num_experts_per_tok), device=device, dtype=torch.int64)
         run(logits, [flat])
-        # The tensor-core logits of the steps above the exact ones (both tiles).
+        # The tensor-core logits of the steps above 4,096 tokens (both tiles).
         for large in (False, True):
             k.router_fast(flat.detach(), z(experts, hidden, dtype=fp32, grad=False), large)
 
@@ -186,6 +187,11 @@ def _warm_jobs(text, device: torch.device) -> list:
         for relaxed in (False, True):
             gate_args = (hidden_states, messages.select(-2, 1), down, stacked, weight, 1e-6, 1e-6, bf16)
             run(k.message_gate_norm(*gate_args, relaxed=relaxed), [])
+        # Two gates of one hidden row: the second's backward adds the first's gradient in its kernel.
+        sink = k.RowSink()
+        pair = [k.message_gate_norm(*gate_args, relaxed=True, h_sink=sink) for _ in range(2)]
+        run(pair[1], [])
+        run(pair[0], [])
 
     def band():
         if not inkling2_band_attention_enabled():
@@ -545,6 +551,11 @@ def _dynamic_key_value(proj, x: torch.Tensor, norm: int):
     return out.transpose(1, 2)
 
 
+# Output width up to which a projection's term of the input gradient joins the stacked GEMM (rel 384, sink 24,
+# k / v 1024 against q and the output gate at 3072: stacking those would copy more than their own pass moves).
+_NARROW_PROJECTION = 1024
+
+
 def _power_of_two(value: float) -> bool:
     return value > 0 and math.frexp(value)[0] == 0.5
 
@@ -589,6 +600,10 @@ class _ProjectionGroup(torch.autograd.Function):
         d_x = None
         lora_grads = []
         pending = []  # (position of the adapter's A gradient, d_low, A), merged
+        # Above the exact steps, the narrow projections' terms of the input gradient as one stacked GEMM: each term
+        # on its own is a read and a write of the [rows, H] gradient (five of them a call with shared k / v).
+        relaxed = flat.shape[0] > _EXACT_MAX_TOKENS
+        narrow = []  # (gradient, weight) of the stacked terms
         lows_iter = iter(lows)
         for (weight, lora_a, lora_b, scaling), grad in zip(parts, grads, strict=True):
             low = next(lows_iter) if lora_a is not None else None
@@ -597,7 +612,9 @@ class _ProjectionGroup(torch.autograd.Function):
                     lora_grads += [None, None]
                 continue
             g = grad.reshape(-1, grad.shape[-1])
-            if d_x is None:
+            if relaxed and weight.shape[0] <= _NARROW_PROJECTION:
+                narrow.append((g, weight))
+            elif d_x is None:
                 d_x = torch.mm(g, weight)
             else:
                 d_x.addmm_(g, weight)
@@ -615,16 +632,31 @@ class _ProjectionGroup(torch.autograd.Function):
                     lora_grads += [None, d_b]
                 else:
                     d_a = torch.mm(d_low.t(), flat)
-                    d_x.addmm_(d_low, lora_a)
+                    if relaxed:
+                        narrow.append((d_low, lora_a))
+                    elif d_x is None:
+                        d_x = torch.mm(d_low, lora_a)
+                    else:
+                        d_x.addmm_(d_low, lora_a)
                     lora_grads += [d_a, d_b]
         if pending:
             d_low_all = torch.cat([d_low for _, d_low, _ in pending], dim=1)
             d_a_all = torch.mm(d_low_all.t(), flat)
-            d_x.addmm_(d_low_all, torch.cat([lora_a for _, _, lora_a in pending], dim=0))
+            narrow.append((d_low_all, torch.cat([lora_a for _, _, lora_a in pending], dim=0)))
             start = 0
             for position, _, lora_a in pending:
                 lora_grads[position] = d_a_all[start : start + lora_a.shape[0]]
                 start += lora_a.shape[0]
+        if narrow:
+            if len(narrow) == 1:
+                g, weight = narrow[0]
+            else:
+                g = torch.cat([term for term, _ in narrow], dim=1)
+                weight = torch.cat([w for _, w in narrow], dim=0)
+            if d_x is None:
+                d_x = torch.mm(g, weight)
+            else:
+                d_x.addmm_(g, weight)
         if d_x is not None:
             d_x = d_x.view(ctx.x_shape)
         return (d_x, None, *lora_grads)
@@ -800,7 +832,7 @@ _GATE_NORM_MIN_TOKENS = 0
 
 
 def _gate_norm(
-    gate, hidden: torch.Tensor, message: torch.Tensor, norm, dtype: torch.dtype, h_lazy=None, m_lazy=None
+    gate, hidden: torch.Tensor, message: torch.Tensor, norm, dtype: torch.dtype, h_lazy=None, m_lazy=None, h_sink=None
 ) -> torch.Tensor:
     """``norm(_message_gate(gate, hidden, message)).to(dtype)``, as one node above ``_GATE_NORM_MIN_TOKENS``. In a lean
     call the node holds neither the gate logits nor, where given (``(LazyResidual, row)``), ``hidden`` / ``message``."""
@@ -826,11 +858,13 @@ def _gate_norm(
             h_lazy[0].register(h_lazy[1]) if lean and h_lazy is not None else None,
             m_lazy[0].register(m_lazy[1]) if lean and m_lazy is not None else None,
             hidden.numel() // hidden.shape[-1] > _EXACT_MAX_TOKENS,
+            h_sink,
         )
     return _norm_cast(norm, _message_gate(gate, hidden, message), dtype)
 
 
 _SINK_ATTR = "_halo_grad_sink"
+_PARTIAL_SINK_ATTR = "_halo_partial_sink"
 
 
 def _block_sink(blocks: torch.Tensor, relaxed: bool):
@@ -913,9 +947,11 @@ def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, p
             v_in = _norm_cast(layer.v_input_layernorm, v_h, dtype, row(mixed_lazy, v_row))
     elif has_messages:
         norm = layer.input_layernorm
-        q_in = _gate_norm(layer.q_message_gate, q_h, q_msg, norm, dtype, row(mixed_lazy, 0), row(message_lazy, 0))
-        k_in = _gate_norm(layer.k_message_gate, k_h, k_msg, norm, dtype, row(mixed_lazy, 0), row(message_lazy, 1))
-        v_in = _gate_norm(layer.v_message_gate, v_h, v_msg, norm, dtype, row(mixed_lazy, 0), row(message_lazy, 2))
+        # The three gates read one hidden row: above the exact steps its gradient is summed in their kernels.
+        sink = k.RowSink() if relaxed and q_h.requires_grad and torch.is_grad_enabled() else None
+        q_in = _gate_norm(layer.q_message_gate, q_h, q_msg, norm, dtype, row(mixed_lazy, 0), row(message_lazy, 0), sink)
+        k_in = _gate_norm(layer.k_message_gate, k_h, k_msg, norm, dtype, row(mixed_lazy, 0), row(message_lazy, 1), sink)
+        v_in = _gate_norm(layer.v_message_gate, v_h, v_msg, norm, dtype, row(mixed_lazy, 0), row(message_lazy, 2), sink)
     else:
         q_in = k_in = v_in = _norm_cast(layer.input_layernorm, q_h, dtype, row(mixed_lazy, 0))
     attn_out = _attention(layer.self_attn, q_in, k_in, v_in, attention_mask, position_ids, extra, hold)
@@ -1344,7 +1380,17 @@ def _message_residual_forward(upstream):
         if torch.is_grad_enabled() and query.dim() == 2 and 1 < query.shape[0] <= 4 and relaxed:
             # The rows as tensors of their own for the fused layer (the only reader of the messages); ``out`` is the
             # same buffer as ``[.., K, H]`` and carries no graph: _real_messages restacks the rows for any other path.
-            rows = _kernels().block_residual(*args, split=True, sink=_block_sink(block_states, True), relaxed=True)
+            # The partial state (the previous pass's hidden state) is read by every looped layer's messages of the
+            # pass: its gradient is summed in these nodes' kernels too.
+            partial_sink = None
+            if partial_block_states.requires_grad:
+                partial_sink = getattr(partial_block_states, _PARTIAL_SINK_ATTR, None)
+                if partial_sink is None:
+                    partial_sink = _kernels().RowSink()
+                    setattr(partial_block_states, _PARTIAL_SINK_ATTR, partial_sink)
+            rows = _kernels().block_residual(
+                *args, split=True, sink=_block_sink(block_states, True), relaxed=True, partial_sink=partial_sink
+            )
             first = rows[0]
             out = torch.empty(0, device=first.device, dtype=first.dtype)
             out = out.set_(first.untyped_storage(), first.storage_offset(), (len(rows), *first.shape)).movedim(0, -2)
@@ -1415,17 +1461,31 @@ def _install_moe_tail(ep_cls) -> None:
 
     @functools.wraps(upstream)
     def _compute_experts_grouped(self, tokens, experts, weights, output_dtype, *, recv_counts):
-        if not _gathers_in_gemm(self, tokens, experts, output_dtype, recv_counts):
-            return _grouped(self, tokens, experts, weights, output_dtype, recv_counts)
         from halo.kernels import moe_permute  # noqa: PLC0415
 
-        # The sort's gather leaves its output unwritten: the [gate | up] GEMM reads the routed rows in place.
-        moe_permute.DEFER_GATHER[0] = True
+        # The tokens have two readers, the router's logits and the sort's gather, and both nodes run in every
+        # backward (the experts' output needs the routed rows and the routing weights): the first leaves its
+        # gradient for the second to add in its kernel, where autograd would sum the two in a pass of its own.
+        route = self.__dict__.pop(_ROUTE_ATTR, None)
+        link = None
+        if route is not None and route[0] is tokens and tokens.requires_grad and torch.is_grad_enabled():
+            link = moe_permute.SharedGradient()
+            moe_permute.GATHER_LINK[0] = link
+        defer = _gathers_in_gemm(self, tokens, experts, output_dtype, recv_counts)
+        # ``defer``: the sort's gather leaves its output unwritten, the [gate | up] GEMM reads the rows in place.
+        moe_permute.DEFER_GATHER[0] = defer
         try:
-            return _grouped(self, tokens, experts, weights, output_dtype, recv_counts)
+            out = _grouped(self, tokens, experts, weights, output_dtype, recv_counts)
         finally:
             moe_permute.DEFER_GATHER[0] = False
-            moe_permute.materialize_gather(None)
+            if defer:
+                moe_permute.materialize_gather(None)
+            taken = link is not None and moe_permute.GATHER_LINK[0] is None
+            moe_permute.GATHER_LINK[0] = None
+        if taken:
+            # A gather node was built with the link: the router's node shares it.
+            route[1].link = link
+        return out
 
     def _grouped(self, tokens, experts, weights, output_dtype, recv_counts):
         # Only in a call that keeps its activations, on a step large enough to be short of memory for them: the tail
@@ -1507,6 +1567,46 @@ def _install_expert_gemm(ep_cls) -> None:
     ep_cls._expert_base_proj = _expert_base_proj
 
 
+# Rows from which the router's top-k runs in Halo's kernel (0.106 -> 0.016 ms at 16,384 rows, 0.030 -> 0.017 at
+# 4,096, the same indices in the same order; below it torch's is as fast).
+_TOP_K_MIN_ROWS = 4096
+
+
+def _route_tokens(layer, logits: torch.Tensor):
+    """``layer.route_tokens_to_experts(logits)``; for the plain group-limited router at one group, the same
+    operations with the top-k selection in :func:`top_k_indices` (torch's single-block top-k is a sort-sized kernel
+    per row)."""
+    from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import (  # noqa: PLC0415
+        EPGroupLimitedMoELayerBase as base,
+    )
+
+    experts = logits.shape[-1]
+    if not (
+        inkling2_router_top_k_enabled()
+        and logits.dim() == 2
+        and logits.dtype == torch.float32
+        and logits.shape[0] >= _TOP_K_MIN_ROWS
+        and experts & (experts - 1) == 0
+        and experts <= 1024
+        and getattr(layer, "n_group", 0) == 1
+        and isinstance(getattr(layer, "top_k", None), int)
+        and type(layer).route_tokens_to_experts is base.route_tokens_to_experts
+        and type(layer)._group_limited_topk is base._group_limited_topk
+    ):
+        return layer.route_tokens_to_experts(logits)
+    # route_tokens_to_experts and _group_limited_topk at one group, line for line but for the selection.
+    scores = layer._routing_scores(logits)
+    select = layer._selection_scores(scores)
+    if select.dtype != torch.float32:
+        return layer._group_limited_topk(select, scores)
+    indices = _kernels().top_k_indices(select.contiguous(), layer.top_k)
+    indices = layer._apply_routing_replay(indices)
+    weights = scores.gather(1, indices)
+    if layer.norm_topk_prob:
+        weights = layer._renormalize_topk_weights(weights)
+    return indices, weights * layer.routed_scaling_factor
+
+
 def _install_router(ep_cls) -> None:
     if getattr(ep_cls._route_hidden_states, _MARK, False):
         return
@@ -1519,8 +1619,8 @@ def _install_router(ep_cls) -> None:
         # these logits, so their gradient is zero at every other expert.
         gate = getattr(self, "gate", None)
         weight = getattr(gate, "weight", None)
-        # Above the exact steps the node's tensor-core logits serve every call, with a graph or not: a checkpointed
-        # call's first pass and its recompute route alike.
+        # Above ROUTER_FAST_MIN_TOKENS the node's tensor-core logits serve every call, with a graph or not: a
+        # checkpointed call's first pass and its recompute route alike (agent-1, j000260).
         fast = (
             inkling2_fast_router_enabled() and flat.dim() == 2 and flat.shape[0] > _kernels().ROUTER_FAST_MIN_TOKENS
         )
@@ -1538,9 +1638,11 @@ def _install_router(ep_cls) -> None:
         ):
             return upstream(self, flat, **kwargs)
         logits = _kernels().router_logits(flat, weight)
-        indices, weights = self.route_tokens_to_experts(logits)
+        indices, weights = _route_tokens(self, logits)
         if logits.grad_fn is not None and indices.dim() == 2:
             logits.grad_fn.indices = indices
+            # For the grouped experts' gather of the same tokens (see _compute_experts_grouped below).
+            self.__dict__[_ROUTE_ATTR] = (flat, logits.grad_fn)
         return indices, weights
 
     setattr(_route_hidden_states, _MARK, True)
@@ -1551,6 +1653,7 @@ def _install_router(ep_cls) -> None:
 # The ``_router_logits`` the node above stands for (``F.linear(flat.float(), gate.weight.float())``): a subclass that
 # overrides it keeps its own.
 _ROUTER_LOGITS: list = [None]
+_ROUTE_ATTR = "_halo_route"
 
 
 def _install_glu(ep_cls) -> None:

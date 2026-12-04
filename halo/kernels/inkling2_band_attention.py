@@ -297,6 +297,12 @@ _SHEAR_GAP = 256  # between rows; >= 2 * BM of the forward tile
 # call at 16,384 tokens forward 0.937 -> 0.741 ms, backward 2.146 -> 1.984 ms. The gaps are filled once per buffer:
 # the buffers are reused (writing the gaps in the builder cost 0.21 ms a build, more than the masks).
 MASK_FREE = True
+# (dK/dV queries, dK/dV keys, dQ queries, dQ keys) for which the dQ pass reads only score gradients the dK/dV pass
+# wrote (see _band_backward; sbx/bandt2.py checks each against a NaN-filled gradient buffer).
+_DQ_COVERED = {
+    (64, 32, 64, 64), (64, 64, 64, 64), (64, 128, 64, 64), (128, 64, 64, 64), (128, 128, 64, 64),
+    (128, 64, 128, 64), (128, 64, 64, 128),
+}
 _LOGITS_POOL: dict = {"key": None, "free": [], "lent": 0}
 _LENT_BACKWARDS = 2
 # Set by the caller around the attention calls that run near its memory peak (the last decoder calls of a forward):
@@ -618,8 +624,8 @@ def _band_forward(q, k, v, bias, scale, window, sinks=None):
     lse = torch.empty((batch, heads, length), device=q.device, dtype=torch.float32)
     data, batch_stride, row, sheared = _bias_args(bias)
     bm, bn, warps, stages = FWD_CONFIG_LARGE
-    # A tile reaches bm - 1 distances before a row and (key blocks dividing the tile and the window) as many past it.
-    masked = not (MASK_FREE and 2 * bm <= _SHEAR_GAP and bm % bn == 0 and window % bn == 0)
+    # A tile reaches at most bm + bn - 2 distances before a row or past it: inside the gap (every cell of it -inf).
+    masked = not (MASK_FREE and bm + bn <= _SHEAR_GAP)
     _band_fwd_kernel[(triton.cdiv(length, bm), batch * heads)](
         q, k, v, data, sinks if sinks is not None else q, out, lse, *_strides(q), *_strides(k), *_strides(v),
         length, batch_stride, scale, H=heads, GROUP=group, E=bias.shape[-1], W=window, D=dim, BM=bm, BN=bn,
@@ -678,15 +684,16 @@ def _band_backward(q, k, v, bias, d_out, lse, delta, scale, window):
     if batch * length <= DKDV_SMALL_TOKENS:
         # Few key blocks: half-width ones fill the device (same query tiles, so each key's sums are unchanged).
         bn = bn // 2
-    # Mask-free when every query tile is whole (a query past the end would count in a key's sums) and, for the dQ
-    # pass, when the dK/dV tiles wrote every score gradient its tiles read: with 64-query tiles in both and keys in
-    # blocks of 64 (dQ) and 32, 64 or 128 (dK/dV), a pair of a dQ tile is a pair of the key's block (queries from
-    # the block's first 64-multiple to the tile that holds the band's end for its last key).
+    # Mask-free when every query tile is whole (a query past the end would count in a key's sums), a tile stays
+    # inside the gaps (at most bm + bn - 2 distances before a row or past it) and, for the dQ pass, when the dK/dV
+    # tiles wrote every score gradient its tiles read (_DQ_COVERED: the tile pairs for which that is worked out,
+    # e.g. with 64-query tiles in both a pair of a dQ tile is a pair of its key's block, whose queries run from the
+    # block's first tile to the one that holds the band's end for its last key).
     dq_bm, dq_bn, dq_warps, dq_stages = DQ_FROM_DS_CONFIG
-    # A key block reaches bn - 1 distances before a row and (query tiles dividing it and the window) as many past.
-    reach = 2 * (bn - 1) if bn % bm == 0 and window % bm == 0 else 2 * (bm + bn)
-    masked = not (MASK_FREE and length % bm == 0 and reach < _SHEAR_GAP)
-    dq_masked = masked or not (bm == dq_bm == dq_bn == 64 and bn in (32, 64, 128) and length % 64 == 0)
+    masked = not (MASK_FREE and length % bm == 0 and bm + bn <= _SHEAR_GAP)
+    dq_masked = masked or not (
+        (bm, bn, dq_bm, dq_bn) in _DQ_COVERED and length % dq_bm == 0 and length % dq_bn == 0 and window % 128 == 0
+    )
     _band_bwd_dkdv_kernel[(triton.cdiv(length, bn), batch * kv_heads)](
         q, k, v, data, d_out, lse, delta, dk, dv, dbias_data, *_strides(q), *_strides(k),
         *_strides(v), length, batch_stride, scale, H=heads, GROUP=group, E=extent, W=window, D=dim, BM=bm, BN=bn,
