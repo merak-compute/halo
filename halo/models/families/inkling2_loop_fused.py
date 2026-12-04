@@ -24,12 +24,11 @@ from halo.env import (
     inkling2_band_attention_enabled,
     inkling2_checkpoint_plan_enabled,
     inkling2_cuda_graphs_enabled,
-    inkling2_expert_gemm_enabled,
     inkling2_fused_enabled,
     inkling2_fused_head_enabled,
     inkling2_lean_kept_calls_enabled,
-    inkling2_merged_projections_enabled,
     inkling2_moe_tail_enabled,
+    inkling2_expert_gemm_enabled,
     inkling2_padded_head_enabled,
 )
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, inkling2_relative_flex_attention
@@ -61,10 +60,9 @@ _WARM_UP: list[threading.Thread] = []
 def _kernels():
     from halo.kernels import inkling2_loop_fused  # noqa: PLC0415 - Triton loads with the first fused call
 
-    for thread in _WARM_UP:
-        if thread.is_alive() and threading.current_thread() not in _WARM_UP:
-            # The first fused call waits for the warm-up rather than compile a kernel it is half way through.
-            thread.join()
+    if _WARM_UP and _WARM_UP[0].is_alive() and threading.current_thread() is not _WARM_UP[0]:
+        # The first fused call waits for the warm-up rather than compile a kernel it is half way through.
+        _WARM_UP[0].join()
     return inkling2_loop_fused
 
 
@@ -202,13 +200,11 @@ def _warm_jobs(text, device: torch.device) -> list:
     return [expert_gemm, swiglu, residuals, convolutions, head_norms, gates, band, moe_tail, head]
 
 
-def _warm(text, device: torch.device, part: int) -> None:
-    """Part 0: the expert GEMMs; part 1: everything else (two threads: their compiles overlap)."""
+def _warm(text, device: torch.device) -> None:
     started = time.perf_counter()
     try:
         with torch.cuda.device(device):
-            jobs = _warm_jobs(text, device)
-            for job in jobs[:1] if part == 0 else jobs[1:]:
+            for job in _warm_jobs(text, device):
                 try:
                     job()
                 except Exception as error:  # noqa: BLE001 - a failed warm-up leaves the compile to the first call
@@ -217,7 +213,7 @@ def _warm(text, device: torch.device, part: int) -> None:
     except Exception as error:  # noqa: BLE001 - as above
         logger.info(f"Inkling-2-Mini fused warm-up skipped: {type(error).__name__}: {error}")
         return
-    logger.info(f"Inkling-2-Mini fused kernels (part {part}) compiled in {time.perf_counter() - started:.1f} s")
+    logger.info(f"Inkling-2-Mini fused kernels compiled in {time.perf_counter() - started:.1f} s")
 
 
 def start_inkling2_loop_fused_warm_up(config) -> None:
@@ -229,10 +225,9 @@ def start_inkling2_loop_fused_warm_up(config) -> None:
     if getattr(text, "model_type", None) != "inkling2_loop_text":
         return
     device = torch.device("cuda", torch.cuda.current_device())
-    for part in (1, 0):
-        thread = threading.Thread(target=_warm, args=(text, device, part), daemon=True, name="inkling2-fused-warm-up")
-        _WARM_UP.append(thread)
-        thread.start()
+    thread = threading.Thread(target=_warm, args=(text, device), daemon=True, name="inkling2-fused-warm-up")
+    _WARM_UP.append(thread)
+    thread.start()
 
 
 def _frozen(module: torch.nn.Module, params) -> bool:
@@ -358,6 +353,10 @@ def _band_covers(attn, query: torch.Tensor, attention_mask, extent: int) -> bool
     far part."""
     if not inkling2_band_attention_enabled() or query.dtype != torch.bfloat16 or query.shape[-1] not in (64, 128):
         return False
+    from halo.kernels.inkling2_band_attention import sheared_logits_cover  # noqa: PLC0415
+
+    if not sheared_logits_cover(attn.relative_position_bias.proj):
+        return False
     if attn.is_sliding and attn.sliding_window != extent:
         return False
     if not attn.is_sliding and query.shape[1] > extent and not _fa3_available():
@@ -372,10 +371,6 @@ def _band_covers(attn, query: torch.Tensor, attention_mask, extent: int) -> bool
         if not all_ones:
             return False
     return True
-
-
-def _merge_enabled() -> bool:
-    return inkling2_merged_projections_enabled()
 
 
 def _linear_parts(linear):
@@ -411,37 +406,6 @@ def _linear_parts(linear):
     if not isinstance(dropouts[name], torch.nn.Identity):
         return None
     return base.weight, lora_a.weight, lora_b.weight, linear.scaling[name]
-
-
-def _merged_linears(owner, group: str, x: torch.Tensor, linears) -> list | None:
-    """``[linear(x) for linear in linears]`` as one GEMM over their stacked frozen weights and one over their stacked
-    LoRA A, each LoRA B and scaling applied as PEFT does (``base + B(A(x)) * scaling``); a split, so the backward cats
-    the gradients once instead of summing one per consumer. None where a linear is not a plain or plain-LoRA one."""
-    parts = [_linear_parts(linear) for linear in linears]
-    if any(part is None for part in parts):
-        return None
-    if any(part[0].requires_grad or part[0].dtype != x.dtype for part in parts):
-        return None
-    if any(part[1] is not None and part[1].dtype != x.dtype for part in parts):
-        return None
-    key = tuple((part[0].data_ptr(), tuple(part[0].shape)) for part in parts)
-    attr = f"_halo_merged_{group}"
-    cached = owner.__dict__.get(attr)
-    if cached is None or cached[0] != key:
-        with torch.no_grad():
-            stacked = torch.cat([part[0] for part in parts], dim=0).contiguous()
-        cached = (key, stacked, [part[0].shape[0] for part in parts])
-        owner.__dict__[attr] = cached
-    _, stacked, sizes = cached
-    outs = list(torch.split(F.linear(x, stacked), sizes, dim=-1))
-    adapted = [index for index, part in enumerate(parts) if part[1] is not None]
-    if adapted:
-        lora_a = torch.cat([parts[index][1] for index in adapted], dim=0)
-        down = torch.split(F.linear(x, lora_a), [parts[index][1].shape[0] for index in adapted], dim=-1)
-        for low, index in zip(down, adapted, strict=True):
-            _, _, lora_b, scaling = parts[index]
-            outs[index] = outs[index] + F.linear(low, lora_b) * scaling
-    return outs
 
 
 # Above this many tokens per step, the full layers' K/V dynamic short convolution and norm run as one kernel pair
@@ -559,8 +523,9 @@ def _projection_group(x: torch.Tensor, linears) -> list | None:
     return list(_ProjectionGroup.apply(x, parts, *lora))
 
 
-def _attention(attn, q_in, k_in, v_in, attention_mask, position_ids, extra):
-    """``Inkling2Loop{Sliding,Full}Attention.forward`` with the compact relative logits, through o_proj."""
+def _attention(attn, q_in, k_in, v_in, attention_mask, position_ids, extra, hold=None):
+    """``Inkling2Loop{Sliding,Full}Attention.forward`` with the compact relative logits, through o_proj. ``hold``:
+    whether the relative logits are held for the backward (None: the band kernel's own token rule)."""
     k = _kernels()
     batch, length, _ = q_in.shape
     full = not attn.is_sliding
@@ -571,19 +536,14 @@ def _attention(attn, q_in, k_in, v_in, attention_mask, position_ids, extra):
     linears = [attn.q_proj.linear, rel.linear, attn.sink_proj, attn.o_proj.gate_proj]
     if shared:
         linears += [attn.k_proj.linear, attn.v_proj.linear]
-    merged = _merged_linears(attn, "shared" if shared else "query", q_in, linears) if _merge_enabled() else None
-    if merged is not None:
-        q_lin, rel_lin, sink_logits, gate = merged[:4]
-        k_lin, v_lin = (merged[4], merged[5]) if shared else (None, None)
+    grouped = _projection_group(q_in, linears)
+    if grouped is not None:
+        q_lin, rel_lin, sink_logits, gate = grouped[:4]
+        k_lin, v_lin = (grouped[4], grouped[5]) if shared else (None, None)
     else:
-        grouped = _projection_group(q_in, linears)
-        if grouped is not None:
-            q_lin, rel_lin, sink_logits, gate = grouped[:4]
-            k_lin, v_lin = (grouped[4], grouped[5]) if shared else (None, None)
-        else:
-            q_lin, rel_lin = attn.q_proj.linear(q_in), rel.linear(q_in)
-            sink_logits, gate = attn.sink_proj(q_in), attn.o_proj.gate_proj(q_in)
-            k_lin = v_lin = None
+        q_lin, rel_lin = attn.q_proj.linear(q_in), rel.linear(q_in)
+        sink_logits, gate = attn.sink_proj(q_in), attn.o_proj.gate_proj(q_in)
+        k_lin = v_lin = None
     if full:
         query = k.head_norm(
             q_lin,
@@ -644,7 +604,7 @@ def _attention(attn, q_in, k_in, v_in, attention_mask, position_ids, extra):
             rel.rel_extent,
             full,
             stash,
-            _HOLD[0],
+            hold,
         )
         out = out.reshape(batch, length, -1)
         return _output_projection(attn.o_proj.linear, k.gated_output(out, gate))
@@ -687,14 +647,16 @@ def _fused_norm_covers(norm, x: torch.Tensor, min_tokens: int) -> bool:
     )
 
 
-def _norm_cast(norm, x: torch.Tensor, dtype: torch.dtype, lazy=None) -> torch.Tensor:
+def _norm_cast(norm, x: torch.Tensor, dtype: torch.dtype, lazy=None, from_out: bool = True) -> torch.Tensor:
     """``norm(x).to(dtype)``; above the fused-path token count, for the family's weighted RMS norm with a frozen weight
     on an fp32 ``[B, S, H]`` input, one kernel each way. ``lazy`` (``(LazyResidual, row)``, a lean call): ``x`` is that
     row of a residual the node rebuilds in its backward instead of holding."""
     if _fused_norm_covers(norm, x, _LARGE_STEP_TOKENS):
-        return _kernels().rms_norm_cast(
-            x, norm.weight, norm.variance_epsilon, dtype, None if lazy is None else lazy[0].register(lazy[1])
-        )
+        # A lean call's norm neither holds nor rebuilds its input: the backward works from the output (with no message
+        # gate reading the residual, the call's backward then never reruns its residual kernel: 48 of 119 reruns).
+        # ``from_out`` False (an output nothing else holds, on a step without the room): the rebuilt input.
+        mode = None if lazy is None else ("out" if from_out else lazy[0].register(lazy[1]))
+        return _kernels().rms_norm_cast(x, norm.weight, norm.variance_epsilon, dtype, mode)
     return norm(x).to(dtype)
 
 
@@ -733,6 +695,12 @@ def _gate_norm(
     return _norm_cast(norm, _message_gate(gate, hidden, message), dtype)
 
 
+def _only_row(residual: torch.Tensor) -> torch.Tensor:
+    """Row 0 of a one-query residual read as a view both ways: ``select``'s backward zero-fills a ``[.., 1, H]``
+    gradient and copies the row into it (two passes over an fp32 hidden state per read), ``squeeze``'s reshapes."""
+    return residual.squeeze(-2) if residual.shape[-2] == 1 else residual.select(-2, 0)
+
+
 def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, position_ids, extra):
     k = _kernels()
     dtype = hidden_states.dtype
@@ -762,7 +730,7 @@ def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, p
         if full:
             q_h, k_h, v_h = mixed.unbind(-2)
         else:
-            q_h = k_h = v_h = mixed.select(-2, 0)
+            q_h = k_h = v_h = _only_row(mixed)
     q_row, k_row, v_row = (0, 1, 2) if full else (0, 0, 0)
     if full:
         if has_messages:
@@ -786,7 +754,16 @@ def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, p
         v_in = _gate_norm(layer.v_message_gate, v_h, v_msg, norm, dtype, row(mixed_lazy, 0), row(message_lazy, 2))
     else:
         q_in = k_in = v_in = _norm_cast(layer.input_layernorm, q_h, dtype, row(mixed_lazy, 0))
-    attn_out = _attention(layer.self_attn, q_in, k_in, v_in, attention_mask, position_ids, extra)
+    # What the settled plan's spare room pays for in a lean call, the cheaper first: the MLP input norm's output held
+    # for its backward (nothing else holds it: 75 MB per call at 16,384 tokens), then the relative logits.
+    norm_out, hold = False, None
+    if lean:
+        attn = layer.self_attn
+        count = hidden_states.shape[0] * hidden_states.shape[1]
+        norm_cost = (_PLAN.total // 2) * count * hidden_states.shape[-1] * 2
+        bias_cost = _PLAN.total * count * attn.num_heads * (attn.relative_position_bias.proj.shape[-1] + 128) * 2
+        norm_out, hold = _PLAN.extras(norm_cost, bias_cost)
+    attn_out = _attention(layer.self_attn, q_in, k_in, v_in, attention_mask, position_ids, extra, hold)
     post_attention = _conv_weight(layer.post_attention_convolution)
     if layer.is_block_boundary:
         residual = k.conv_residual_fp32(attn_out, post_attention, None)
@@ -796,7 +773,7 @@ def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, p
         extra_block = None
     mlp_input = layer.mlp_input
     mlp_args = (block_states, extra_block, residual, mlp_input.query, mlp_input.norm.eps)
-    mlp_h = k.block_residual(*mlp_args).select(-2, 0)
+    mlp_h = _only_row(k.block_residual(*mlp_args))
     if lean:
         mlp_lazy = k.LazyResidual(*mlp_args)
     if has_messages:
@@ -810,7 +787,7 @@ def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, p
             row(message_lazy, 3),
         )
     else:
-        moe_in = _norm_cast(layer.post_attention_layernorm, mlp_h, dtype, row(mlp_lazy, 0))
+        moe_in = _norm_cast(layer.post_attention_layernorm, mlp_h, dtype, row(mlp_lazy, 0), norm_out)
     moe_out = layer.mlp(moe_in)
     return k.conv_residual_out(moe_out, _conv_weight(layer.post_mlp_convolution), residual)
 
@@ -881,13 +858,17 @@ class _CheckpointPlan:
     measurement did not finish keeps its last plan, or none."""
 
     # Left free of the allocator's peak: other allocations, the allocator's own slack and the optimizer's first step.
-    # (6 GiB + 3% stopped 16384x1 and 2048x8 at 45 of 48 calls; 2 GiB + 1.5% is confirmed at every scored point.)
+    # (The unchanged source itself peaks at 137.7 GiB reserved of the card's 139.8 at 4096x5; with 6 GiB + 3% the
+    # plan stopped at 45 of 48 calls at 16384x1, 3 calls / ~5 GiB short.)
     _MARGIN_BYTES = 2 << 30
     _MARGIN_FRACTION = 0.015
     # Over the measured call in the first plan, which costs every kept call as that one.
     _FIRST_FACTOR = 1.15
     # Over the largest measured call of a kind, for calls of that kind the second step did not keep.
     _EXTEND_FACTOR = 1.05
+    # Steps after the final plan that may add calls from the peak the plan really reached: the second step costs a
+    # call as its allocation delta while it runs, ~15% over what it holds afterwards (1.83 vs 1.56 GiB at 16384x1).
+    _REFINE_STEPS = 2
 
     def __init__(self):
         self.calls = 0
@@ -901,8 +882,13 @@ class _CheckpointPlan:
         self.first_details: dict[tuple[int, int], tuple] = {}
         self.kinds: list[tuple[bool, bool]] = []
         self.measure: dict | None = None
-        # Device memory the final plan leaves unused (estimated), per (batch, length).
+        # (calls kept, peak, bytes per call) of the last measured step, the refinements made, and, once the plan is
+        # settled, the bytes its measured peak left under the budget.
+        self.peaks: dict[tuple[int, int], tuple] = {}
+        self.refined: dict[tuple[int, int], int] = {}
         self.spare: dict[tuple[int, int], int] = {}
+        self.settled: set[tuple[int, int]] = set()
+        self.costs: dict[tuple[int, int], tuple] = {}
 
     def begin(self, layer, hidden: torch.Tensor) -> None:
         config = layer.self_attn.config
@@ -917,6 +903,15 @@ class _CheckpointPlan:
         planned = self.plans.get(self.tokens)
         if self.tokens in self.final:
             self.keep = planned
+            # Above the captured shapes, the steps after the final plan measure what it really left (_settle).
+            if (
+                planned
+                and self.tokens not in self.settled
+                and hidden.requires_grad
+                and hidden.shape[0] * hidden.shape[1] > _GRAPH_MAX_TOKENS
+            ):
+                tokens = self.tokens
+                hidden.register_hook(lambda grad: self._settle(tokens))
             return
         self.keep = 1 if planned is None else planned
         self.measure = {"tokens": self.tokens, "deltas": {}, "phase": 1 if planned is None else 2}
@@ -963,7 +958,6 @@ class _CheckpointPlan:
             self.first_details[tokens] = self.details[tokens]
             if keep == 0 or keep == self.total:
                 self.final.add(tokens)
-                self.spare[tokens] = int(budget - peak - keep * extra)
         else:
             first = self.total - self.keep
             if len(self.kinds) < self.total or any(index not in deltas for index in range(first, self.total)):
@@ -984,12 +978,53 @@ class _CheckpointPlan:
                 keep = max(0, keep - 1)
             self.plans[tokens] = keep
             self.final.add(tokens)
-            self.spare[tokens] = int(room)
+            if keep == self.total:
+                # What the estimate leaves, until the next step measures it (the third step already spends it).
+                self.spare[tokens] = int(max(room, 0))
+            self.peaks[tokens] = (self.keep, peak, fallback)
             self.details[tokens] = ("final", keep, fallback, peak, budget)
         logger.info(
             f"Inkling-2-Mini checkpoint plan at batch x length {tokens}: {self.plans[tokens]} of {self.total} decoder "
             f"calls keep their activations (peak {peak / 2**30:.1f} GiB measured, budget {budget / 2**30:.1f} GiB)"
         )
+
+    def _settle(self, tokens: tuple[int, int]) -> None:
+        """After a step under the final plan: add the calls its measured peak leaves room for (at most
+        _REFINE_STEPS times, each costed at what the calls added last really took), then record the room left."""
+        if tokens in self.settled:
+            return
+        peak, budget = torch.cuda.max_memory_allocated(), self._budget()
+        keep, before, steps = self.plans[tokens], self.peaks.get(tokens), self.refined.get(tokens, 0)
+        if keep < self.total and before is not None and steps < self._REFINE_STEPS:
+            kept_before, peak_before, unit = before
+            if keep > kept_before:
+                unit = max((peak - peak_before) / (keep - kept_before), 0.5 * unit)
+            more = int(max(0, budget - peak) // (unit * self._EXTEND_FACTOR))
+            if steps + 1 < self._REFINE_STEPS:
+                # Half of them first: the calls further back are not the kind the last ones were (at 4096x5 five
+                # more cost 1.68 GiB each where the 22 before them averaged 1.37); the last step costs them anew.
+                more = (more + 1) // 2
+            if more > 0:
+                self.plans[tokens] = min(self.total, keep + more)
+                self.peaks[tokens] = (keep, peak, unit)
+                self.refined[tokens] = steps + 1
+                self.details[tokens] = ("refined", self.plans[tokens], int(unit), peak, budget)
+                return
+        # The measured step already spent the estimate's room on these: they are in its peak.
+        norm, hold = self._extras(tokens)
+        norm_cost, bias_cost = self.costs.get(tokens, (0, 0))
+        self.spare[tokens] = int(budget - peak + norm * norm_cost + hold * bias_cost)
+        self.settled.add(tokens)
+
+    def _extras(self, tokens) -> tuple[bool, bool]:
+        spare, (norm_cost, bias_cost) = self.spare.get(tokens, 0), self.costs.get(tokens, (0, 0))
+        return spare >= 1.2 * norm_cost, spare >= 1.2 * (norm_cost + bias_cost)
+
+    def extras(self, norm_cost: int, bias_cost: int) -> tuple[bool, bool]:
+        """What the running shape's plan left room for (and a fifth more) in its lean calls, the cheaper first: the
+        MLP input norm's output held for its backward (``norm_cost`` bytes a step), then the relative logits."""
+        self.costs[self.tokens] = (norm_cost, bias_cost)
+        return self._extras(self.tokens)
 
 
 _PLAN = _CheckpointPlan()
@@ -999,18 +1034,6 @@ _PLAN = _CheckpointPlan()
 # reads (mixed attention and MLP inputs, messages) unheld and rebuild them, bit for bit, in the backward.
 _LEAN = [False]
 _LEAN_MIN_TOKENS = 4096
-# Whether the kept call running now holds its band attention's relative logits from the forward to the backward
-# (instead of building them again): on steps whose plan keeps every call and leaves 1.5x the room for them.
-_HOLD = [False]
-
-
-def _holds_bias(layer, hidden) -> bool:
-    key = _PLAN.tokens
-    if key not in _PLAN.final or _PLAN.plans.get(key) != _PLAN.total or not isinstance(hidden, torch.Tensor):
-        return False
-    attn = layer.self_attn
-    per_call = hidden.shape[0] * hidden.shape[1] * attn.num_heads * (attn.relative_position_bias.proj.shape[-1] + 128)
-    return _PLAN.spare.get(key, 0) >= 1.5 * _PLAN.total * per_call * 2
 _MESSAGE_SOURCE_ATTR = "_halo_message_source"
 
 
@@ -1039,12 +1062,10 @@ def _planned_forward(inner):
                 and hidden.shape[0] * hidden.shape[1] > _LEAN_MIN_TOKENS
             )
             previous, _LEAN[0] = _LEAN[0], lean
-            held, _HOLD[0] = _HOLD[0], _holds_bias(self, hidden)
             try:
                 out = inner(self, *args, **kwargs)
             finally:
                 _LEAN[0] = previous
-                _HOLD[0] = held
         else:
             out = self._gradient_checkpointing_func(functools.partial(inner, self, **kwargs), *args)
         if measuring:

@@ -78,12 +78,15 @@ def _gmm_t_kernel(X, W, Offs, Y, N, K, E: tl.constexpr, BM: tl.constexpr, BK: tl
 # (2304 x 2304) and down (1152 x 2304) banks, skewed top-8 routing, ms against torch's:
 #   1,024 tokens: forward 0.352 / 0.213 (0.473 / 0.281), transposed 0.388 / 0.213 (0.467 / 0.260)
 #   2,048 tokens: forward 0.433 / 0.250 (0.604 / 0.325), transposed 0.505 / 0.269 (0.604 / 0.309)
-#   4,096 tokens: forward 0.670 / 0.408 (0.696 / 0.441), transposed 0.763 / 0.402 (0.708 / 0.459)
-#   8,192 tokens: forward 1.363 / 0.731 (1.167 / 0.730)
+#   4,096 tokens: forward 0.745 / 0.406 (0.822 / 0.434), transposed 0.912 / 0.436 (0.808 / 0.450)
 FWD_CONFIG = (128, 256, 64, 8, 4, 1)
 BWD_CONFIG = (128, 128, 64, 8, 3, 1)
+# The transposed product up to BWD_WIDE_MAX_ROWS rows where 256 divides K (gate/up at 1,024 tokens: 0.396 -> 0.374 ms,
+# same bits; at 2,048 tokens 0.566 -> 0.580, so not there).
+BWD_CONFIG_WIDE = (128, 256, 64, 8, 4, 1)
+BWD_WIDE_MAX_ROWS = 8192
 # Routed rows up to which the forward runs here (4,096 tokens at top-8), torch's grouped GEMM above; the transposed
-# product up to rows x output width of 2,048 tokens of gate/up (4,096 of down).
+# product up to rows x output width of 2,048 tokens of gate/up (4,096 of down: 0.402 vs 0.459 ms, j000048).
 FWD_MAX_ROWS = 32768
 BWD_MAX_WORK = 16384 * 2304
 
@@ -144,7 +147,8 @@ def forward_mm(x: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor) -> tor
 def backward_mm(grad: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
     """``F.grouped_mm(grad, weight.transpose(-2, -1), offs=offs)``, here where it is faster."""
     if grad.shape[0] * weight.shape[1] <= BWD_MAX_WORK and _enabled() and covers(grad, weight):
-        return gmm_t(grad, weight, offs)
+        wide = grad.shape[0] <= BWD_WIDE_MAX_ROWS and weight.shape[1] % BWD_CONFIG_WIDE[1] == 0
+        return gmm_t(grad, weight, offs, BWD_CONFIG_WIDE if wide else None)
     return torch.nn.functional.grouped_mm(grad.contiguous(), weight.transpose(-2, -1), offs=offs)
 
 

@@ -1003,14 +1003,31 @@ def _dyn_conv_bwd_kernel(
 
 
 @triton.jit
-def _rms_cast_fwd_kernel(x_ptr, sx, w_ptr, out_ptr, H, eps, BLOCK_H: tl.constexpr):
+def _rms_cast_fwd_kernel(x_ptr, sx, w_ptr, out_ptr, H, eps, r_ptr, BLOCK_H: tl.constexpr, STORE_R: tl.constexpr = False):
     t = tl.program_id(0).to(tl.int64)
     hh = tl.arange(0, BLOCK_H)
     hm = hh < H
     x = tl.load(x_ptr + t * sx + hh, mask=hm, other=0.0).to(tl.float32)
     w = tl.load(w_ptr + hh, mask=hm, other=0.0).to(tl.float32)
     r = tl.rsqrt(tl.sum(x * x, axis=0) / H + eps)
+    if STORE_R:
+        tl.store(r_ptr + t, r)
     tl.store(out_ptr + t * H + hh, (w * (x * r)).to(out_ptr.dtype.element_ty), mask=hm)
+
+
+@triton.jit
+def _rms_cast_bwd_out_kernel(y_ptr, r_ptr, w_ptr, d_ptr, dx_ptr, H, BLOCK_H: tl.constexpr):
+    """_rms_cast_bwd_kernel without the input: its normalized rows ``x * r`` taken back from the rounded output as
+    ``y / w`` (a bf16 step off per element, in the term that removes the gradient's radial part), ``r`` as stored."""
+    t = tl.program_id(0).to(tl.int64)
+    hh = tl.arange(0, BLOCK_H)
+    hm = hh < H
+    w = tl.load(w_ptr + hh, mask=hm, other=0.0).to(tl.float32)
+    y = tl.load(y_ptr + t * H + hh, mask=hm, other=0.0).to(tl.float32)
+    n = tl.where(w != 0.0, y / tl.where(w != 0.0, w, 1.0), 0.0)
+    dy = tl.load(d_ptr + t * H + hh, mask=hm, other=0.0).to(tl.float32) * w
+    dx = tl.load(r_ptr + t) * (dy - n * (tl.sum(dy * n, axis=0) / H))
+    tl.store(dx_ptr + t * H + hh, dx.to(dx_ptr.dtype.element_ty), mask=hm)
 
 
 @triton.jit
@@ -1033,26 +1050,36 @@ class _RmsNormCast(torch.autograd.Function):
         tokens = x.numel() // H
         x2, sx = _token_rows(x, tokens)
         out = torch.empty((*x.shape[:-1], H), device=x.device, dtype=out_dtype)
+        from_out = lazy == "out"
+        rs = torch.empty(tokens, device=x.device, dtype=torch.float32) if from_out else out
         if tokens:
-            _rms_cast_fwd_kernel[(tokens,)](x2, sx, weight, out, H, eps, BLOCK_H=triton.next_power_of_2(H), num_warps=4)
-        ctx.save_for_backward(x2 if lazy is None else None, weight)
+            _rms_cast_fwd_kernel[(tokens,)](
+                x2, sx, weight, out, H, eps, rs, BLOCK_H=triton.next_power_of_2(H), STORE_R=from_out, num_warps=4
+            )
+        if from_out:
+            ctx.save_for_backward(out, weight, rs)
+        else:
+            ctx.save_for_backward(x2 if lazy is None else None, weight)
         ctx.lazy = lazy
         ctx.meta = (sx, H, tokens, eps, x.shape, x.dtype)
         return out
 
     @staticmethod
     def backward(ctx, dout):
-        x2, weight = ctx.saved_tensors
+        x2, weight, *rs = ctx.saved_tensors
         sx, H, tokens, eps, shape, dtype = ctx.meta
-        if ctx.lazy is not None:
-            x2, sx = _lazy_rows(ctx.lazy, tokens)
-            ctx.lazy = None
+        lazy, ctx.lazy = ctx.lazy, None
         dout = dout.contiguous()
         dx = torch.empty(shape, device=dout.device, dtype=dtype)
+        block = triton.next_power_of_2(H)
+        if rs:
+            if tokens:
+                _rms_cast_bwd_out_kernel[(tokens,)](x2, rs[0], weight, dout, dx, H, BLOCK_H=block, num_warps=4)
+            return dx, None, None, None, None
+        if lazy is not None:
+            x2, sx = _lazy_rows(lazy, tokens)
         if tokens:
-            _rms_cast_bwd_kernel[(tokens,)](
-                x2, sx, weight, dout, dx, H, eps, BLOCK_H=triton.next_power_of_2(H), num_warps=4
-            )
+            _rms_cast_bwd_kernel[(tokens,)](x2, sx, weight, dout, dx, H, eps, BLOCK_H=block, num_warps=4)
         return dx, None, None, None, None
 
 
@@ -1061,7 +1088,7 @@ def rms_norm_cast(
 ) -> torch.Tensor:
     """``(weight * (x.float() * rsqrt(mean(x.float() ** 2) + eps))).to(out_dtype)`` (the weighted RMS norm then the
     cast, one pass each way); ``weight`` frozen. ``lazy`` (``(LazyResidual, row)``): ``x`` is that row, rebuilt in the
-    backward instead of held."""
+    backward instead of held; ``"out"``: ``x`` is not held and the backward works from the output (a lean call's)."""
     return _RmsNormCast.apply(x, weight, float(eps), out_dtype, lazy)
 
 
@@ -1490,7 +1517,7 @@ class _MessageGateNorm(torch.autograd.Function):
         if tokens:
             grid = (tokens, triton.cdiv(H, _COMBINE_BLOCK))
             _msg_combine_fwd_kernel[grid](fg, h2, sh, m2, sm, combined, H, BLOCK_H=_COMBINE_BLOCK, num_warps=4)
-            _rms_cast_fwd_kernel[(tokens,)](combined, H, weight, out, H, norm_eps, BLOCK_H=block, num_warps=4)
+            _rms_cast_fwd_kernel[(tokens,)](combined, H, weight, out, H, norm_eps, out, BLOCK_H=block, num_warps=4)
         ctx.save_for_backward(
             h2 if h_lazy is None else None,
             m2 if m_lazy is None else None,

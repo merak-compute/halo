@@ -158,8 +158,8 @@ def inkling2_moe_tail_enabled() -> bool:
 
 
 def inkling2_expert_gemm_enabled() -> bool:
-    """Whether Inkling-2-Mini's frozen bf16 expert GEMMs run Halo's Triton grouped GEMM (bit-identical to torch's) on
-    steps with few routed rows per expert (``halo/kernels/inkling2_expert_gemm.py``)."""
+    """Whether Inkling-2-Mini's frozen bf16 expert GEMMs run Halo's Triton grouped GEMM on steps with few routed rows
+    per expert, where the bank's read rate bounds them (``halo/kernels/inkling2_expert_gemm.py``)."""
     return env_flag("HALO_INKLING2_EXPERT_GEMM", True)
 
 
@@ -169,13 +169,6 @@ def inkling2_lean_kept_calls_enabled() -> bool:
     residual reads (mixed attention and MLP inputs, the looped passes' messages), so the plan keeps more calls
     (``halo/models/families/inkling2_loop_fused.py``)."""
     return env_flag("HALO_INKLING2_LEAN_KEPT_CALLS", True)
-
-
-def inkling2_merged_projections_enabled() -> bool:
-    """Whether Inkling-2-Mini's fused attention runs the projections that read one input (q, relative, sink and output
-    gate, and k and v where they share it) as one GEMM over the stacked frozen weights plus one over the stacked LoRA A
-    (``halo/models/families/inkling2_loop_fused.py``). Off: measured no faster on H200 (4096x1 0.494 vs 0.486 s)."""
-    return env_flag("HALO_INKLING2_MERGED_PROJECTIONS", False)
 
 
 def inkling2_padded_head_enabled() -> bool:
