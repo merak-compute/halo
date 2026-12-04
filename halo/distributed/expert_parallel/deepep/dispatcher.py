@@ -19,7 +19,7 @@ from halo.distributed.expert_parallel.deepep.backends import (
     free_all_ep_buffers,
 )
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
-from halo.env import env_flag, env_int
+from halo.env import env_int
 from halo.kernels.gptoss_expert_ffn import EXPERT_GRAD_QUEUE
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
 from halo.runtime.collectives import barrier
@@ -33,10 +33,8 @@ _live_dispatchers: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 
 
 def _deterministic_dispatch() -> bool:
-    """HF's ``Trainer.__init__`` turns torch's deterministic mode on for ``full_determinism``;
-    ``HALO_DEEPEP_DETERMINISTIC=1`` asks for DeepEP's prefix-sum token placement alone (a fixed receive order, so the
-    experts' weight-gradient sums run in the same row order whatever the arrival timing)."""
-    return torch.are_deterministic_algorithms_enabled() or env_flag("HALO_DEEPEP_DETERMINISTIC", False)
+    """HF's ``Trainer.__init__`` turns torch's deterministic mode on for ``full_determinism``."""
+    return torch.are_deterministic_algorithms_enabled()
 
 
 def _release_uninitialized_memory_fill() -> None:
@@ -53,7 +51,7 @@ def _release_uninitialized_memory_fill() -> None:
 
 
 # Received rows from which a layer's forward combine is timed for the expert-gradient queue: below it the step is
-# bound by the host, and work put before a combine would only delay it.
+# bound by the host, and work put before a combine would only delay it. (From the fleet's j000051, agent-0.)
 _SLACK_MIN_ROWS = env_int("HALO_EP_SLACK_MIN_ROWS", 8192)
 # What a combine takes with no rank to wait for, in ms: a constant and a share per received row (8x H200, NVLink:
 # 1.4 ms at 54k rows of 3,072, 2.2 at 100k).

@@ -217,7 +217,7 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # matrix of 64 bytes a token, and copy the residual streams into fp32 several times over.
     apply_hyper_connection_patches(model_config)
     # Else a training forward projects every position to the 201k vocabulary, copies the plane to fp32 for the loss and
-    # reads it twice more for the logged accuracy and entropy.
+    # scans it again for the trainer's metrics; the fused head scores the supervised positions alone.
     if model_type_matches(model_config, "gpt_oss"):
         install_gpt_oss_fused_head()
     # Else transformers' 0-dim max_seqlen tensor runs FA4's head_dim-256 varlen kernels on a variant the warm-up does

@@ -45,8 +45,8 @@ logger = logging.getLogger(__name__)
 # Decoder layers per FSDP2 shard group under ZeRO-2; a group all-gathers and reduce-scatters once for all of them.
 # ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group and its
 # prefetch, so units would multiply the gathered window ZeRO-3 exists to bound. Each group costs host time per pass
-# (hooks, all-gather copy-out, reduce-scatter setup) and its collectives are points every rank meets at; 10 layers a
-# group ran faster than 2 at every point measured on Gemma 4 26B and gpt-oss-20b at ep8 (8x H200).
+# (hooks, all-gather copy-out, reduce-scatter setup); on Gemma 4 26B EP8 (8x H200) 10 layers a group ran faster than 2
+# at every point measured.
 LAYERS_PER_UNIT = env_int("HALO_FSDP_LAYERS_PER_UNIT", 10)
 
 

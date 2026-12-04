@@ -1,5 +1,5 @@
 """GptOss's routed-expert FFN over expert-sorted tokens as one autograd node, and the queue that moves its expert
-weight gradients off the path every rank waits on.
+weight gradients off the path every rank waits on. (From the fleet's j000051, agent-0.)
 
 The eager path (``EPGptOssMoELayer._grouped_expert_ffn`` between ``MoEGatherPermute`` and ``MoEWeightedUnpermute``) runs
 three grouped GEMMs with an expert-bias gather and add after each, the clamped SwiGLU, and on the way back six grouped

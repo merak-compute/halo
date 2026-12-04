@@ -123,11 +123,11 @@ def weight_sync_gather_ahead() -> int:
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
 
 
-def fused_head_loss_enabled() -> bool:
-    """Whether a labelled training forward of a plain-head causal LM scores its supervised rows through the fused head
-    loss (``halo/kernels/head_ce_loss.py``) instead of projecting every position to the vocabulary;
-    ``HALO_FUSED_HEAD_LOSS=0`` keeps the model's own head and loss."""
-    return env_flag("HALO_FUSED_HEAD_LOSS", True)
+def ep_defer_weight_grads() -> bool:
+    """Whether the fused expert FFN leaves its experts' weight gradients to the trainer's expert-gradient queue, off
+    the path every rank waits on at each MoE layer (``halo/kernels/gptoss_expert_ffn.py``);
+    ``HALO_EP_DEFER_WEIGHT_GRADS=0`` computes them inside the node."""
+    return env_flag("HALO_EP_DEFER_WEIGHT_GRADS", True)
 
 
 def gptoss_fused_expert_ffn() -> bool:
@@ -135,12 +135,6 @@ def gptoss_fused_expert_ffn() -> bool:
     (``halo/kernels/gptoss_expert_ffn.py``); ``HALO_GPTOSS_FUSED_FFN=0`` keeps the eager chain of grouped GEMMs, bias
     gathers and adds."""
     return env_flag("HALO_GPTOSS_FUSED_FFN", True)
-
-
-def ep_defer_weight_grads() -> bool:
-    """Whether the fused expert FFN leaves its experts' weight gradients to the trainer's expert-gradient queue, off
-    the path every rank waits on at each MoE layer; ``HALO_EP_DEFER_WEIGHT_GRADS=0`` computes them inside the node."""
-    return env_flag("HALO_EP_DEFER_WEIGHT_GRADS", True)
 
 
 def ep_slack_fill() -> float:
@@ -161,6 +155,12 @@ def ep_defer_budget_bytes() -> int:
     """Bytes of operands the expert-gradient queue may keep alive past their backward nodes
     (``HALO_EP_DEFER_BUDGET_GIB``, 24 by default); past it the oldest queued gradients run at once."""
     return env_non_negative_int("HALO_EP_DEFER_BUDGET_GIB", 24) * 2**30
+
+
+def gc_freeze_after_first_step() -> bool:
+    """Whether a distributed trainer freezes the objects alive after its first step out of the garbage collector's
+    walks (``halo/trainers/distributed_trainer.py``); ``HALO_GC_FREEZE_AFTER_FIRST_STEP=0`` leaves them in."""
+    return env_flag("HALO_GC_FREEZE_AFTER_FIRST_STEP", True)
 
 
 def watchdog_bounded_seconds() -> float:
