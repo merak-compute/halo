@@ -14,7 +14,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
-from halo.env import adamw_bf16_hopper_multi_launch
+from halo.env import env_flag
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -58,8 +58,9 @@ _ROW_ONE_MINUS_BETA2 = tl.constexpr(7)
 # Each program binary-searches its launch's first-program row, one probe per halving: 8 probes at this cap.
 _MAX_TENSORS_PER_LAUNCH = 256
 # H100/H200, B200 and B300, where the multi-tensor launch is measured. Elsewhere each launch steps one tensor at
-# TABLE_SIZE 1, which compiles to a lone tensor's per-element code. On H200 a Gemma 4 26B-A4B rank at ep8 steps 981
-# tensors, one host-built launch each otherwise: about 90 ms of a step whatever its length.
+# TABLE_SIZE 1, which compiles to a lone tensor's per-element code. On Hopper a lone launch per tensor costs the host
+# its tables, two pinned copies and a Triton launch for each of the ~630 trainable tensors of a Gemma 4 26B shard, about
+# 100 ms a step with the GPU idle; the multi-tensor launch steps each tensor with its lone launch's per-element code.
 _MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(9, 0), (10, 0), (10, 3)})
 # A program's lookup and table reads run once for all its blocks (the two 1 - beta reads run per block), so a block
 # costs about what a lone launch's program does; more would leave a launch of small tensors too few programs to fill
@@ -339,7 +340,9 @@ def _launch_fused(
 @functools.cache
 def _tensors_per_launch(device: torch.device) -> int:
     capability = torch.cuda.get_device_capability(device)
-    if capability in _MULTI_TENSOR_LAUNCH_CAPABILITIES and (capability != (9, 0) or adamw_bf16_hopper_multi_launch()):
+    if capability == (9, 0) and not env_flag("HALO_ADAMW_BF16_HOPPER_MULTI_TENSOR", True):
+        return 1
+    if capability in _MULTI_TENSOR_LAUNCH_CAPABILITIES:
         return _MAX_TENSORS_PER_LAUNCH
     return 1
 
@@ -441,7 +444,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         folds it into the deferred clip scale of those parameters' launches: a power of two commutes with every
         rounding on the way (the scale's and the product's to the gradient's dtype), so the step matches
         ``grad.mul_(unit)`` followed by the clip bit for bit. A parameter outside the fused step, or a step with no
-        clip scale, takes the multiply in place."""
+        clip scale, takes the multiply in place. (From the fleet's j000171, agent-0.)"""
         if unit <= 0.0 or math.frexp(unit)[0] != 0.5:
             raise ValueError(f"defer_grad_units takes a power of two, got {unit}")
         for param in params:

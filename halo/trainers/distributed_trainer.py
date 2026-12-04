@@ -23,7 +23,7 @@ from halo.distributed.parallelism_rules import (
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
 from halo.env import ep_defer_reserve, ep_defer_weight_grads, gc_freeze_after_first_step
-from halo.kernels.grouped_mm import deferred_weight_grads_need, deferring_weight_grads
+from halo.kernels.grouped_mm import deferring_weight_grads
 from halo.model_loading.liger.dispatch import (
     sanitize_liger_config,
     trl_reapplication_config,
@@ -546,6 +546,10 @@ class DistributedTrainerMixin(
         config = self.parallelism_config
         # FSDP2 replaces managed Parameter objects, so an id memoized pre-wrap names a dead object.
         self._param_id_caches.clear()
+        # As do the per-step clip caches (the deferred sweep's param classes, the FSDP norm group).
+        self._deferred_param_classes = None
+        self._fsdp_norm_group_cache = None
+        self._clip_params_cache = None
         self._install_grad_accum_window()
         self._install_ep_gradient_checkpointing()
         # The reference passes run under peft's disable_adapter(): it must drop the native expert adapters too,
@@ -585,14 +589,8 @@ class DistributedTrainerMixin(
         return model
 
     def _top_level_model(self) -> nn.Module:
-        """The full model under accelerate/DDP and ``torch.compile``; its parameters include an untied ``lm_head``.
-        Memoized per model object: the unwrap walks every module and re-sets each child, and the clip and the
-        post-backward sweep both ask every step."""
-        model, top_level = getattr(self, "_top_level_model_of", (None, None))
-        if model is not self.model:
-            top_level = unwrap_framework_wrappers(self.model)
-            self._top_level_model_of = (self.model, top_level)
-        return top_level
+        """The full model under accelerate/DDP and ``torch.compile``; its parameters include an untied ``lm_head``."""
+        return unwrap_framework_wrappers(self.model)
 
     def get_total_train_batch_size(self, args) -> int:
         """Over the toolkit's DP width: the base Trainer's divisors read state the toolkit never sets and have no PP or
@@ -663,21 +661,6 @@ class DistributedTrainerMixin(
             free_retired_ep_buffers()
         return loss
 
-    def _freeze_long_lived_objects(self) -> None:
-        """Once, as the second step starts: collect, then move every object alive (the model, the trainer, the imported
-        modules, the kernels the first step compiled) out of the garbage collector's reach. A full collection walks
-        every tracked object, over a million in a rank of a large run, for 0.3 to 0.5 s; each rank runs one whenever
-        its own counters say so, and every other rank waits for it at the next collective (8 such stalls in 300 steps of
-        Gemma 4 26B-A4B at ep8: 5% of the run at 1,024 tokens a rank). Frozen objects are never walked again;
-        what the steps allocate from here on still is. ``HALO_GC_FREEZE_AFTER_FIRST_STEP=0`` leaves the collector
-        as it is."""
-        if getattr(self, "_long_lived_frozen", False) or self.state.global_step < 1:
-            return
-        self._long_lived_frozen = True
-        if gc_freeze_after_first_step():
-            gc.collect()
-            gc.freeze()
-
     def _deferred_weight_grads(self) -> tuple[int, frozenset[int] | set[int]]:
         """This step's byte budget and parameters for :func:`deferring_weight_grads`: an EP run's experts, whose
         gradients the post-backward sweep is the first to read, within half the device memory the first step's peak
@@ -686,13 +669,11 @@ class DistributedTrainerMixin(
         if (
             self._ep_config is None
             or not torch.cuda.is_available()
+            or self.state.global_step < 1
             or getattr(self.args, "gradient_checkpointing", False)
             or not ep_defer_weight_grads()
         ):
             return 0, frozenset()
-        if self.state.global_step < 1:
-            # The first step defers nothing: it measures the peak the budget is taken from and what a step asks to keep.
-            return 0, self._get_sharded_expert_param_ids()
         first = getattr(self, "_undeferred_peak_bytes", None) is None
         if first:
             self._undeferred_peak_bytes = torch.cuda.max_memory_allocated()
@@ -700,24 +681,36 @@ class DistributedTrainerMixin(
         budget = (total - self._undeferred_peak_bytes) // 2 - _DEFERRED_WEIGHT_GRADS_MARGIN_BYTES
         budget = min(_DEFERRED_WEIGHT_GRADS_MAX_BYTES, budget)
         if first and budget > 0 and ep_defer_reserve():
-            # Once, half again what the first step asked to keep alive: the caching allocator then holds it as one
-            # free block to carve from, where growing its pool at whichever later step keeps a record amount alive
-            # stalls that step (150 to 400 ms, three times in 30 steps at 8,192 tokens a rank).
-            reserve = min(budget, deferred_weight_grads_need() * 3 // 2)
-            if reserve > 0:
-                torch.empty(reserve, dtype=torch.uint8, device=torch.cuda.current_device())
+            # Once, what the scope may keep alive: the caching allocator then holds it as one free block to carve
+            # from, where growing its pool at whichever later step keeps a record amount alive stalls that step
+            # (150 to 400 ms, three times in 30 steps at 8,192 tokens a rank; agent-0, j000171).
+            torch.empty(budget, dtype=torch.uint8, device=torch.cuda.current_device())
         return budget, self._get_sharded_expert_param_ids()
 
     def _keep_parameter_table(self, model: nn.Module) -> None:
-        """Keep ``model``'s :class:`ParameterTable` for the two walks transformers makes of its parameters after every
-        step: the clip's (:meth:`_clip_params`) and ``model.zero_grad()``, which the model object then answers from
-        the table. Once per model object."""
+        """Keep ``model``'s :class:`ParameterTable` for the walk transformers makes of its parameters after every step,
+        ``model.zero_grad()``, which the model object then answers from the table. Once per model object."""
         table = getattr(self, "_parameter_table", None)
         if table is not None and table.model is model:
             return
         table = self._parameter_table = ParameterTable(model)
         if isinstance(model, nn.Module) and "zero_grad" not in vars(model):
             model.zero_grad = table.zero_grad
+
+    def _freeze_long_lived_objects(self) -> None:
+        """Once, as the second step starts: collect, then move every object alive (the model, the trainer, the imported
+        modules, the kernels the first step compiled) out of the garbage collector's reach. A full collection walks
+        every tracked object, over a million in a rank of a large run, for 0.3 to 0.5 s; each rank runs one whenever
+        its own counters say so, and every other rank waits for it at the next collective (8 such stalls in 300 steps of
+        Gemma 4 26B-A4B at ep8: 5% of the run at 1,024 tokens a rank; agent-0, j000171). Frozen objects are never
+        walked again; what the steps allocate from here on still is. ``HALO_GC_FREEZE_AFTER_FIRST_STEP=0`` leaves the
+        collector as it is."""
+        if getattr(self, "_long_lived_frozen", False) or self.state.global_step < 1:
+            return
+        self._long_lived_frozen = True
+        if gc_freeze_after_first_step():
+            gc.collect()
+            gc.freeze()
 
     def _warn_once_on_thin_memory_margin(self):
         """After the first optimizer step, where weights, grads, optimizer state and a backward's activations first

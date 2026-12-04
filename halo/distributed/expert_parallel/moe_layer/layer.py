@@ -349,11 +349,6 @@ class EPMoELayerBase(
 
         return combined
 
-    def prescaled_expert_params(self, divisor: int) -> list[nn.Parameter]:
-        """This rank's expert parameters whose gradients the layer's own backward already divided by ``divisor``, the
-        post-backward sweep's data-parallel divide, which then leaves them alone; none by default."""
-        return []
-
     def _rank_uniform_dispatch_input(self, flat: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         """``flat`` as a grad-requiring leaf when the experts train but no dispatch operand needs grad, so every rank
         builds the same dispatch/combine backward nodes."""

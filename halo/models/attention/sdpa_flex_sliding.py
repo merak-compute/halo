@@ -6,32 +6,23 @@ from __future__ import annotations
 import logging
 
 import torch
-from torch.autograd.function import once_differentiable
 from torch.nn.attention.flex_attention import BlockMask, flex_attention
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, sdpa_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
-from halo.env import env_flag
+from halo.env import env_flag, env_int
 from halo.hardware import is_blackwell_gpu
+from halo.kernels.flash_window_attention import (
+    FLASH_WINDOW_MAX_HEAD_DIM,
+    flash_window_attention,
+    flash_window_available,
+    flash_window_supported,
+)
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
+from halo.kernels.wide_head_attention import warm_wide_causal_kernels, wide_causal_attention, wide_causal_supported
 from halo.log import warn_once
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
 from halo.models.attention.layout import AttentionCall, attention_call, attention_calls, has_sliding_window_layers
-from halo.models.attention.matmul_backward import (
-    TILED_FORWARD_MIN_SCORES,
-    causal_matmul_attention,
-    causal_matmul_attention_serves,
-    efficient_attention_matmul_backward,
-    flash_attention_backward,
-    flash_backward_usable,
-    flash_causal_attention,
-    flash_causal_attention_serves,
-    is_plain_causal_mask,
-    matmul_backward_enabled,
-    matmul_backward_serves,
-    tiled_forward_enabled,
-    warm_matmul_backward_kernels,
-)
 from halo.models.attention.selection import (
     FLASH_MAX_HEAD_DIM,
     declared_model_class,
@@ -51,6 +42,9 @@ _SDPA_ONLY_KWARGS = ("s_aux", "softcap", "position_bias")
 _SAVED_BYTES_PER_SCORE = 6
 # 16 heads at 4,096 tokens per row; past it a global layer moves to mem-efficient SDPA.
 MATMUL_GLOBAL_BUDGET_BYTES = 2 * 2**30
+# Scores (batch x heads x queries x keys) from which a plain causal wide-head call takes the chunked kernel rather than
+# matmul attention.
+_WIDE_CAUSAL_MIN_SCORES = 50_000_000
 
 # Tuned on Gemma 4's head_dim-256 sliding layers on SM100+. A length-dependent choice would be a guard the compiled
 # kernel recompiles on.
@@ -77,8 +71,6 @@ _INTERVAL_ROWS = 256
 # On the dense mask (empty for a mask SDPA serves), so every layer of a forward shares them and they are freed with it.
 _BLOCK_MASKS_ATTR = "_flex_sliding_block_masks"
 _DOCUMENTS_ATTR = "_flex_sliding_documents"
-# On the dense mask: the window it was found to be causal over on every row, or 0.
-_CAUSAL_WINDOW_ATTR = "_flex_sliding_causal_window"
 # ``custom_mask_type`` of the mem-efficient kernel: causal from each document's first query and key.
 _CAUSAL_FROM_TOP_LEFT = 1
 
@@ -88,6 +80,9 @@ _compiled_flex = torch.compile(flex_attention, dynamic=True)
 
 # The deterministic-algorithms mode the warm-up compiled under, ``None`` in a process that ran none.
 _warmed_deterministic: bool | None = None
+# Set when the warm-up left FlexAttention uncompiled because FlashAttention-2 takes every sliding call; a call it
+# declines then runs SDPA, never a first compile mid-run.
+_flex_compile_skipped = False
 
 _warned_unwarmed_calls: set[tuple] = set()
 
@@ -195,124 +190,14 @@ def _padded_rows(tensor: torch.Tensor) -> list[torch.Tensor]:
     ]
 
 
-class _FlexForwardFlashBackward(torch.autograd.Function):
-    """FlexAttention's forward, row by row as :func:`_block_sparse_attention` runs it (the same kernel on the same
-    operands, so the same bits), with FlashAttention-2's windowed backward over its output and log-sum-exp: one launch
-    for the batch, at under half the compiled backward's time on a Gemma 4 sliding layer of 8,192 tokens (1.7 ms
-    against 3.7 on an H200). For a mask that is one causal window on every row."""
-
-    @staticmethod
-    def forward(ctx, query, key, value, block_masks, scaling, window: int, kernel_options):
-        q_len = query.shape[-2]
-        rows = zip(_padded_rows(query), _padded_rows(key), _padded_rows(value), block_masks, strict=True)
-        outs, lses = [], []
-        for q, k, v, block_mask in rows:
-            out, lse = _compiled_flex(
-                q,
-                k,
-                v,
-                block_mask=block_mask,
-                scale=scaling,
-                enable_gqa=query.shape[1] != key.shape[1],
-                kernel_options=kernel_options,
-                return_lse=True,
-            )
-            outs.append(out)
-            lses.append(lse)
-        out = torch.cat(outs)[:, :, :q_len].transpose(1, 2).contiguous()
-        ctx.save_for_backward(query, key, value, out, torch.cat(lses)[:, :, :q_len].contiguous())
-        ctx.scale = query.shape[-1] ** -0.5 if scaling is None else float(scaling)
-        ctx.window = window
-        return out
-
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, grad):
-        query, key, value, out, lse = ctx.saved_tensors
-        return (*flash_attention_backward(grad, query, key, value, out, lse, ctx.scale, ctx.window), *(None,) * 4)
-
-
-def _is_causal_window(attention_mask: torch.Tensor, window: int) -> bool:
-    """Whether a boolean ``[B, 1, S, S]`` mask lets every query of every row see itself and the ``window - 1`` keys
-    before it, no more and no fewer (no padding, no packed documents). One device comparison and host read per mask,
-    which every layer of a forward shares."""
-    cached = getattr(attention_mask, _CAUSAL_WINDOW_ATTR, None)
-    if cached is None:
-        batch, _, q_len, kv_len = attention_mask.shape
-        cached = 0
-        if q_len == kv_len and attention_mask.dtype == torch.bool:
-            band = torch.ones((q_len, kv_len), dtype=torch.bool, device=attention_mask.device).tril_().triu_(1 - window)
-            if torch.equal(attention_mask[:, 0], band.expand(batch, q_len, kv_len)):
-                cached = window
-        setattr(attention_mask, _CAUSAL_WINDOW_ATTR, cached)
-    return cached == window
-
-
-def _tiled_forward_serves(
-    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, attention_mask: torch.Tensor | None, causal: bool
-) -> bool:
-    """Whether a wide head's call is the long plain causal one the tiled forward takes
-    (:func:`efficient_attention_matmul_backward` with ``tiled_forward``): switched on, of
-    :data:`TILED_FORWARD_MIN_SCORES` scores or more, and causal with no mask or with a mask that is the causal
-    triangle on every row."""
-    if not (
-        tiled_forward_enabled()
-        and query.shape[:-1].numel() * key.shape[-2] >= TILED_FORWARD_MIN_SCORES
-        and matmul_backward_enabled()
-        and matmul_backward_serves(query, key, value, None, True)
-    ):
-        return False
-    return bool(causal) if attention_mask is None else is_plain_causal_mask(attention_mask)
-
-
-def _flash_forward_serves(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    attention_mask: torch.Tensor | None,
-    window: int | None,
-    causal: bool,
-) -> bool:
-    """Whether a sliding layer's call is the plain causal window FlashAttention-2 runs both ways
-    (:func:`flash_causal_attention`): a causal call no longer than its window with no mask, or a boolean mask that is
-    that window on every row (no padding, no packed documents)."""
-    if not (window and window > 0 and flash_causal_attention_serves(query, key, value)):
-        return False
-    if attention_mask is None:
-        return bool(causal) and query.shape[-2] <= window
-    return (
-        attention_mask.dtype == torch.bool
-        and attention_mask.shape == (query.shape[0], 1, query.shape[-2], key.shape[-2])
-        and _is_causal_window(attention_mask, window)
-    )
-
-
-def _flash_window(
-    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, attention_mask: torch.Tensor, window: int | None
-) -> int:
-    """The window :class:`_FlexForwardFlashBackward` takes a masked call's backward over, or 0 for FlexAttention's own:
-    one head width FlashAttention-2 runs, whole KV groups, and a mask that is that causal window on every row."""
-    if not (
-        window
-        and query.shape[-1] == key.shape[-1] == value.shape[-1]
-        and key.shape == value.shape
-        and query.shape[1] % key.shape[1] == 0
-        and flash_backward_usable(query.shape[-1])
-    ):
-        return 0
-    return window if _is_causal_window(attention_mask, window) else 0
-
-
 def _block_sparse_attention(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
     block_masks: list[BlockMask],
     scaling: float | None,
-    flash_window: int = 0,
 ) -> torch.Tensor:
-    """Returns ``[B, S, H, D]``. ``flash_window`` (:func:`_flash_window`) hands a recorded call's backward to
-    FlashAttention-2."""
+    """Returns ``[B, S, H, D]``."""
     q_len = query.shape[-2]
     # fp32 rotary output beside 16-bit values would otherwise be a graph the warm-up never compiled.
     query, key, value = to_autocast_dtype(query, key, value)
@@ -324,11 +209,6 @@ def _block_sparse_attention(
         query.dtype in (torch.bfloat16, torch.float16) and query.shape[-1] == _TUNED_HEAD_DIM and is_blackwell_gpu()
     )
     kernel_options = _SM100_SLIDING_KERNEL_OPTIONS if tuned else None
-    if records_grad and flash_window and query.dtype == key.dtype == value.dtype:
-        with torch.autocast(query.device.type, enabled=False):
-            return _FlexForwardFlashBackward.apply(
-                query, key, value, block_masks, scaling, flash_window, kernel_options
-            )
     rows = zip(_padded_rows(query), _padded_rows(key), _padded_rows(value), block_masks, strict=True)
     with torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
         out = torch.cat(
@@ -380,12 +260,6 @@ def _matmul_global_attention(
     kv_heads = key.shape[1]
     group = heads // kv_heads
     causal = attention_mask is None and is_causal and q_len > 1
-    if causal_matmul_attention_serves(query, key, value) and (
-        causal or (attention_mask is not None and is_plain_causal_mask(attention_mask))
-    ):
-        # The same forward (a mask that is the causal triangle fills the scores the triangle fills), with the chain
-        # between its backward's GEMMs as one launch.
-        return causal_matmul_attention(query, key, value, scaling)
     if causal:
         key, value = key[:, :, :q_len], value[:, :, :q_len]
     kv_len = key.shape[-2]
@@ -511,7 +385,7 @@ def _flex_serves(
     """Whether FlexAttention takes a masked call: more queries than the window and one tile (a single-tile row gives
     the block mask size-1 dims, which Dynamo specializes on), and the heads, widths and scaling of the call the warm-up
     compiles for the module, so no call compiles mid-run."""
-    if not (
+    if _flex_compile_skipped or not (
         attention_mask is not None
         and attention_mask.shape == (query.shape[0], 1, query.shape[-2], key.shape[-2])
         and _flex_widths(query.shape[-1], value.shape[-1])
@@ -537,14 +411,98 @@ def _flex_serves(
     return False
 
 
-def _stock_runs_mem_efficient(query: torch.Tensor) -> bool:
-    """Whether SDPA would take this head to its mem-efficient kernel: the one backend left on, or the one a head past
-    flash's width reaches with cuDNN off."""
-    return (
-        torch.backends.cuda.mem_efficient_sdp_enabled()
-        and not torch.backends.cuda.cudnn_sdp_enabled()
-        and (query.shape[-1] > FLASH_MAX_HEAD_DIM or not torch.backends.cuda.flash_sdp_enabled())
-    )
+def wide_causal_enabled() -> bool:
+    return env_flag("HALO_WIDE_CAUSAL_ATTENTION", True)
+
+
+def _wide_causal_serves(
+    module: torch.nn.Module,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    is_causal: bool | None,
+) -> bool:
+    """Whether a wide-head call past the matmul budget is plain causal self-attention (no mask, or a boolean mask that
+    is one causal document per row), which :func:`wide_causal_attention` serves in place of mem-efficient SDPA."""
+    causal = getattr(module, "is_causal", False) if is_causal is None else is_causal
+    if not (causal and wide_causal_enabled() and query.shape[-1] > FLASH_MAX_HEAD_DIM and query.shape[-2] > 1):
+        return False
+    if not wide_causal_supported(*to_autocast_dtype(query, key, value)):
+        return False
+    if attention_mask is None:
+        return True
+    if attention_mask.dtype != torch.bool or attention_mask.shape != (
+        query.shape[0],
+        1,
+        query.shape[-2],
+        key.shape[-2],
+    ):
+        return False
+    documents = causal_documents(attention_mask)
+    return documents is not None and documents[0].numel() == query.shape[0] + 1
+
+
+def flash_window_enabled() -> bool:
+    return env_flag("HALO_FLASH_WINDOW_ATTENTION", True)
+
+
+# On a sliding mask: the window it was found to be a plain causal window of on every row, or 0 for none.
+_PLAIN_WINDOW_ATTR = "_flex_sliding_plain_window"
+
+
+def _is_plain_window_mask(attention_mask: torch.Tensor, window: int) -> bool:
+    """Whether a boolean ``[B, 1, S, S]`` mask lets each query see exactly itself and the ``window - 1`` keys before it
+    on every row (no padding, no packed documents). One device comparison and host read per mask, which every sliding
+    layer of a forward shares."""
+    cached = getattr(attention_mask, _PLAIN_WINDOW_ATTR, None)
+    if cached is not None:
+        return cached == window
+    batch, _, q_len, kv_len = attention_mask.shape
+    plain = False
+    if q_len == kv_len:
+        positions = torch.arange(q_len, device=attention_mask.device)
+        offset = positions[:, None] - positions[None]
+        expected = (offset >= 0) & (offset < window)
+        plain = bool(torch.equal(attention_mask[:, 0].to(torch.bool), expected.expand(batch, q_len, kv_len)))
+    setattr(attention_mask, _PLAIN_WINDOW_ATTR, window if plain else 0)
+    return plain
+
+
+def _flash_window_serves(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    sliding_window: int | None,
+    is_causal: bool | None,
+    module: torch.nn.Module,
+) -> bool:
+    """Whether a causal sliding-window call is a plain window over unpadded, unpacked rows (no mask, or the mask of
+    exactly that window), which :func:`flash_window_attention` serves on FlashAttention-2."""
+    causal = getattr(module, "is_causal", False) if is_causal is None else is_causal
+    if not (
+        causal
+        and sliding_window is not None
+        and sliding_window > 0
+        and flash_window_enabled()
+        and flash_window_available()
+        and not torch.are_deterministic_algorithms_enabled()
+        and query.shape[-2] > 1
+    ):
+        return False
+    if not flash_window_supported(*to_autocast_dtype(query, key, value)):
+        return False
+    if attention_mask is None:
+        return True
+    if attention_mask.dtype != torch.bool or attention_mask.shape != (
+        query.shape[0],
+        1,
+        query.shape[-2],
+        key.shape[-2],
+    ):
+        return False
+    return _is_plain_window_mask(attention_mask, sliding_window)
 
 
 def _varlen_serves(query: torch.Tensor, key: torch.Tensor, attention_mask: torch.Tensor | None) -> bool:
@@ -587,42 +545,39 @@ def flex_sliding_attention(
         and (query.shape[-1] > FLASH_MAX_HEAD_DIM or not torch.backends.cuda.flash_sdp_enabled())
     )
     scale = query.shape[-1] ** -0.5 if scaling is None else scaling
-    if mem_efficient_only and _tiled_forward_serves(
-        query, key, value, attention_mask, module.is_causal if is_causal is None else is_causal
+    # Past this many scores the chunked kernel beats matmul attention even within its budget (fwd+bwd per Gemma 4
+    # global layer on H200: 4.5 vs 9.3 ms at 1x4096, 7.1 vs 11.7 at 5x2048, 3.8 vs 5.2 at 8x1024, 1.5 vs 2.4 at
+    # 1x2048; 0.9 vs 0.75 at 1x1024).
+    if (
+        mem_efficient_only
+        and query.shape[:-1].numel() * key.shape[-2] >= env_int("HALO_WIDE_CAUSAL_MIN_SCORES", _WIDE_CAUSAL_MIN_SCORES)
+        and _wide_causal_serves(module, query, key, value, attention_mask, is_causal)
     ):
-        # A wide head's long plain causal call: tensor-core GEMMs forward and backward.
-        out = efficient_attention_matmul_backward(query, key, value, None, scale, True, tiled_forward=True)
-        if out is not None:
-            return out, None
+        query, key, value = to_autocast_dtype(query, key, value)
+        with torch.autocast(query.device.type, enabled=False):
+            return wide_causal_attention(query, key, value, scale), None
     if (
         mem_efficient_only
         and query.shape[:-1].numel() * key.shape[-2] * _SAVED_BYTES_PER_SCORE <= MATMUL_GLOBAL_BUDGET_BYTES
     ):
         causal = module.is_causal if is_causal is None else is_causal
         return _matmul_global_attention(query, key, value, attention_mask, scale, causal), None
-    if eligible and _flash_forward_serves(
-        query, key, value, attention_mask, sliding_window, module.is_causal if is_causal is None else is_causal
-    ):
-        # A sliding layer's plain causal window, whatever its length: FlashAttention-2 forward and backward.
-        window = sliding_window if sliding_window < query.shape[-2] else 0
-        return flash_causal_attention(query, key, value, scale, window), None
+    if mem_efficient_only and _wide_causal_serves(module, query, key, value, attention_mask, is_causal):
+        query, key, value = to_autocast_dtype(query, key, value)
+        with torch.autocast(query.device.type, enabled=False):
+            return wide_causal_attention(query, key, value, scale), None
+    if eligible and _flash_window_serves(query, key, value, attention_mask, sliding_window, is_causal, module):
+        query, key, value = to_autocast_dtype(query, key, value)
+        with torch.autocast(query.device.type, enabled=False):
+            return flash_window_attention(query, key, value, sliding_window, scale), None
     if eligible and _flex_serves(module, query, key, value, attention_mask, sliding_window, scaling):
         block_masks = row_block_masks(attention_mask)
         if block_masks is not None:
-            flash_window = _flash_window(query, key, value, attention_mask, sliding_window)
-            return _block_sparse_attention(query, key, value, block_masks, scaling, flash_window), None
+            return _block_sparse_attention(query, key, value, block_masks, scaling), None
     if mem_efficient_only and _varlen_serves(query, key, attention_mask):
         documents = causal_documents(attention_mask)
         if documents is not None:
             return _varlen_causal_attention(query, key, value, documents, scale), None
-    if eligible and _stock_runs_mem_efficient(query) and matmul_backward_enabled():
-        # What SDPA would run on its mem-efficient kernel (a global layer past the matmul budget, a sliding layer
-        # no longer than its window): the same forward, with the closed-form backward.
-        causal = module.is_causal if is_causal is None else is_causal
-        if matmul_backward_serves(query, key, value, attention_mask, causal):
-            out = efficient_attention_matmul_backward(query, key, value, attention_mask, scale, causal)
-            if out is not None:
-                return out, None
     return ALL_ATTENTION_FUNCTIONS["sdpa"](
         module, query, key, value, attention_mask, dropout=dropout, scaling=scaling, is_causal=is_causal, **kwargs
     )
@@ -667,6 +622,25 @@ def resolve_flex_sliding_attn_implementation(model_config, attn_implementation: 
     return register_flex_sliding_attention()
 
 
+def _flash_window_takes_every_call(calls: set[AttentionCall]) -> bool:
+    """Whether every masked call FlexAttention would compile for is a sliding window FlashAttention-2 serves."""
+    return (
+        flash_window_enabled()
+        and env_flag("HALO_FLEX_SKIP_WHEN_FLASH", True)
+        and flash_window_available()
+        and not torch.are_deterministic_algorithms_enabled()
+        and all(
+            call.window
+            and call.softcap is None
+            and call.head_dim == call.v_head_dim
+            and call.head_dim <= FLASH_WINDOW_MAX_HEAD_DIM
+            and call.head_dim % 8 == 0
+            and call.heads % call.kv_heads == 0
+            for call in calls
+        )
+    )
+
+
 def flex_attention_calls(model: torch.nn.Module) -> set[AttentionCall]:
     """The call arguments the compiled kernel's guards key on."""
     return {call for call in attention_calls(model) if _flex_runs(call)}
@@ -680,12 +654,28 @@ def warm_flex_sliding_kernels(
     global _warmed_deterministic
     if effective_attn_implementation(model.config) != SDPA_FLEX_SLIDING:
         return
+    global _flex_compile_skipped
     if device is None:
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
-    if matmul_backward_enabled():
-        warm_matmul_backward_kernels(dtype, device)
+    from halo.kernels.gemma4_warmup import join_gemma4_kernel_warmup  # noqa: PLC0415
+
+    warmed_beside_load = join_gemma4_kernel_warmup()
+    if (
+        not warmed_beside_load
+        and wide_causal_enabled()
+        and any(call.head_dim > FLASH_MAX_HEAD_DIM for call in attention_calls(model))
+    ):
+        warm_wide_causal_kernels(device, dtype)
     calls = flex_attention_calls(model)
     if not calls:  # no graph for a later mode to miss
+        return
+    if _flash_window_takes_every_call(calls):
+        # FlashAttention-2 serves these windows, so the compile (start-up time on every launch) would go unused. A call
+        # it declines (a padded or packed mask, deterministic mode) then runs SDPA rather than compiling mid-run.
+        _flex_compile_skipped = True
+        logger.info(
+            f"{SDPA_FLEX_SLIDING}: sliding-window calls run on FlashAttention-2; FlexAttention compile skipped"
+        )
         return
     for call in sorted(calls, key=str):
         span = max(call.window or 0, _TILE)
@@ -705,17 +695,6 @@ def warm_flex_sliding_kernels(
             out = _block_sparse_attention(q, k, v, block_masks, call.scaling)
             if records_grad:
                 out.sum().backward()
-        # One document under the window alone: the graph that also hands over its log-sum-exp, for the forward whose
-        # backward FlashAttention-2 takes.
-        window_mask = (positions[None] <= positions[:, None])[None, None]
-        if call.window:
-            window_mask = window_mask & (positions[:, None] - positions[None] < call.window)
-        q, k, v = (
-            torch.zeros(shape, device=device, dtype=dtype, requires_grad=True) for shape in (q_shape, k_shape, v_shape)
-        )
-        flash_window = _flash_window(q, k, v, window_mask, call.window)
-        if flash_window:
-            _block_sparse_attention(q, k, v, row_block_masks(window_mask), call.scaling, flash_window).sum().backward()
     _warmed_deterministic = torch.are_deterministic_algorithms_enabled()
     logger.info(
         f"Compiled the {SDPA_FLEX_SLIDING} FlexAttention kernels of {len(calls)} call(s) (training and forward-only)"

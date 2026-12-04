@@ -174,9 +174,9 @@ class GradientSyncMixin:
         """COLLECTIVE, once per optimizer step. Deferred because in-backward hooks would race the EP group's DeepEP
         combine, re-fire per microbatch (PP), or re-fire per nested backward of a reentrant recompute, which the expert
         divide cannot absorb. ``fold_into`` is the optimizer the caller's clip defers its coefficient to, if any: a
-        single EP group's expert divide by a power of two is then left to its step too
-        (``defer_grad_units``) instead of a pass over every expert gradient here, and
-        ``_folded_expert_divisor`` tells the clip's norm what these gradients are still to be divided by."""
+        single EP group's expert divide by a power of two is then left to its step too (``defer_grad_units``) instead
+        of a pass over every expert gradient here, and ``_folded_expert_divisor`` tells the clip's norm what these
+        gradients are still to be divided by. (Fold from the fleet's j000171, agent-0.)"""
         self._folded_expert_divisor = 1
         ep_cfg = require_ep_config(self._ep_config)
         if not ep_cfg.runs_post_backward_sweep:
@@ -198,12 +198,8 @@ class GradientSyncMixin:
             # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
             # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
             # grads train with.
-            # A layer whose backward already made this divide (Gemma 4's lean expert FFN) names its parameters.
-            prescaled = {
-                id(param) for layer in self._ep_layers() for param in layer.prescaled_expert_params(expert_divisor)
-            }
-            owed = [param for param in expert_params if param.grad is not None and id(param) not in prescaled]
-            if owed and not prescaled and _folds_expert_divide(fold_into, expert_divisor):
+            owed = [param for param in expert_params if param.grad is not None]
+            if owed and _folds_expert_divide(fold_into, expert_divisor):
                 # Exact in the step: a power of two commutes with the clip's roundings (AdamWBF16.defer_grad_units).
                 fold_into.defer_grad_units(owed, 1.0 / expert_divisor)
                 self._folded_expert_divisor = expert_divisor
@@ -240,18 +236,23 @@ class GradientSyncMixin:
     def _classify_deferred_params(self, ep_cfg) -> tuple[list[nn.Parameter], list[nn.Parameter], list[nn.Parameter]]:
         """``(expert, world, replica)``: expert FFN shards (SUM over replicas, then the DP divide), router / replicated
         EP / plain non-expert params (AVG over the DP scope), and non-expert FSDP shards within the EP group
-        (``is_deferred_dp``: replica-group AVG). The split of the parameters trainable at the first sweep is kept with
-        the other per-wrap parameter caches (the walk over the model's modules and its ~1,000 parameters took 21 ms of
-        every optimizer step on Gemma 4 26B-A4B); each sweep reads which of them still train."""
-        classes = self._param_id_caches.get("deferred_param_classes")
-        if classes is None:
-            classes = self._param_id_caches["deferred_param_classes"] = self._split_deferred_params(ep_cfg)
-        expert_params, world_params, replica_params = (
-            [param for param in params if param.requires_grad] for params in classes
-        )
-        return expert_params, world_params, replica_params
+        (``is_deferred_dp``: replica-group AVG). Memoized per model, EP config and trainable set: the walk reads
+        ``param.data`` of every parameter, a DTensor wrapper per FSDP2 shard, ~20 ms of host time a step on Gemma 4."""
+        # Keyed on the wrapper object itself: unwrapping walks every module, which is what the cache saves.
+        cached = getattr(self, "_deferred_param_classes", None)
+        if cached is not None and cached[0] is self.model and cached[1] is ep_cfg:
+            params, trainable, classes = cached[2], cached[3], cached[4]
+            if tuple(param.requires_grad for param in params) == trainable:
+                return classes
+        params = list(self._top_level_model().parameters())
+        classes = self._classify_deferred_params_uncached(ep_cfg)
+        trainable = tuple(param.requires_grad for param in params)
+        self._deferred_param_classes = (self.model, ep_cfg, params, trainable, classes)
+        return classes
 
-    def _split_deferred_params(self, ep_cfg) -> tuple[list[nn.Parameter], list[nn.Parameter], list[nn.Parameter]]:
+    def _classify_deferred_params_uncached(
+        self, ep_cfg
+    ) -> tuple[list[nn.Parameter], list[nn.Parameter], list[nn.Parameter]]:
         expert_ids = self._get_sharded_expert_param_ids()
         ep_ids = self._get_ep_param_ids()
         expert_params: list[nn.Parameter] = []

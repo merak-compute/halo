@@ -24,7 +24,7 @@ from torch.distributed.utils import _apply_to_tensors
 from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
-from halo.env import fsdp_forward_prefetch, fsdp_layers_per_unit
+from halo.env import env_int
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
@@ -44,11 +44,10 @@ logger = logging.getLogger(__name__)
 
 # Decoder layers per FSDP2 shard group under ZeRO-2; a group all-gathers and reduce-scatters once for all of them.
 # ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group and its
-# prefetch, so units would multiply the gathered window ZeRO-3 exists to bound. Every group is two collectives a step
-# that all ranks must reach, and the host blocks in both: on 8x H200 (Gemma 4 26B-A4B, ep8, 30 layers) a step at 1,024
-# tokens took 323 ms at 2 layers a group (17 groups) and 301 ms at 8 (6 groups), for 0.4 GiB more at the peak: the
-# gradient a group holds gathered before its reduce grows with it.
-LAYERS_PER_UNIT = 8
+# prefetch, so units would multiply the gathered window ZeRO-3 exists to bound. Each group costs host time per pass
+# (hooks, all-gather copy-out, reduce-scatter setup); on Gemma 4 26B EP8 (8x H200) 10 layers a group against 2: 1024x1
+# 0.261 vs 0.285 s, 1024x8 0.743 vs 0.769, 4096x2 0.785 vs 0.805, 2048x5 0.916 vs 0.957, 8192x1 within noise.
+LAYERS_PER_UNIT = env_int("HALO_FSDP_LAYERS_PER_UNIT", 10)
 
 
 class IdentityParamSet:
@@ -223,7 +222,7 @@ def _layer_units(
 
 
 def layers_per_shard_group(reshard_after_forward: bool) -> int:
-    return 1 if reshard_after_forward else fsdp_layers_per_unit(LAYERS_PER_UNIT)
+    return 1 if reshard_after_forward else LAYERS_PER_UNIT
 
 
 def _install_unit_hooks(unit: list[nn.Module]) -> None:
@@ -372,8 +371,6 @@ def apply_fsdp2_per_layer(
 
     sharded = 0
     split_off: list[str] = []
-    # Each group's first module, in forward order past the root.
-    group_heads: list[nn.Module] = []
     if layers is not None:
         head = find_mtp_head(model)
         trunk = [layer for layer in layers if layer is not head]
@@ -392,7 +389,6 @@ def apply_fsdp2_per_layer(
                 for module in splits[index]:
                     _shard(module, reserved=root_reserved)
             _shard(*unit_layers, reserved=root_reserved)
-            group_heads.append(unit_layers[0])
             if len(unit_layers) > 1:
                 _install_unit_hooks(unit_layers)
             for index in unit:
@@ -415,25 +411,7 @@ def apply_fsdp2_per_layer(
     if config_declares_multimodality(getattr(model, "config", None)):
         for module in {embed_backbone, model}:
             _agree_grad_presence_before_reducing(module)
-    if not reshard_after_forward and fsdp_forward_prefetch():
-        _prefetch_groups_from_entry(model, embed_backbone, group_heads)
     return sharded
-
-
-def _prefetch_groups_from_entry(model: nn.Module, embed_backbone: nn.Module, group_heads: list[nn.Module]) -> None:
-    """Have the forward's entry group start every later group's all-gather as its own pre-forward ends (FSDP2's
-    explicit forward prefetch), in forward order. ZeRO-2 gathers every group in each forward and holds it to the
-    backward, so nothing is gathered that would not be; left to its own layers' pre-forward, a group's all-gather
-    (NVLink-bound, about 3 ms a group of 8 Gemma 4 layers on 8x H200) starts only once the forward has reached it and
-    stalls the compute stream for its whole length. Started up front, the collectives run on FSDP2's all-gather
-    streams under the layers before them."""
-    entry = model if isinstance(model, FSDPModule) else embed_backbone
-    if not isinstance(entry, FSDPModule):
-        return
-    later = [embed_backbone, *group_heads] if entry is not embed_backbone else list(group_heads)
-    targets = [module for module in later if isinstance(module, FSDPModule) and module is not entry]
-    if targets:
-        entry.set_modules_to_forward_prefetch(targets)
 
 
 def _apply_fsdp2(
