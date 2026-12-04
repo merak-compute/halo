@@ -287,6 +287,19 @@ def _reduce_over_gathered_schemas(
     return world, union
 
 
+def _lone_rank_states(records: Records, schema: Schema) -> dict[str, tuple[str, State]]:
+    """A run of one rank: every tensor read in one host sync and each column folded on the host, as Python folds a
+    list, which is what the device fold reproduces bit for bit. The device fold costs some thirty small launches a
+    flush, on a device that idles for them once the flush's read-back has drained it."""
+    tensors = [value for _, rows in records.values() for row in rows for value in row if torch.is_tensor(value)]
+    read = iter(_column(tensors, _home_device(tensors)).tolist() if tensors else ())
+    states = {
+        key: (kind, _fold(kind, [tuple(next(read) if torch.is_tensor(v) else float(v) for v in row) for row in rows]))
+        for key, (kind, rows) in records.items()
+    }
+    return {key: states[key] for key, _ in schema}
+
+
 def _world_states(
     records: Records,
     layout: Schema,
@@ -296,8 +309,11 @@ def _world_states(
     """COLLECTIVE over ``group``. While every rank's keys fit ``layout``, one SUM and one MAX all-reduce carry
     everything, so no width or host work grows with the world. A key outside it, a mismatch or a percentile takes one
     object gather."""
+    if not is_multi_rank_run():
+        schema = _schema(records)
+        return _lone_rank_states(records, schema), tuple(sorted({**dict(layout), **dict(schema)}.items()))
     rank_fold, schema = _RankFold(records), _schema(records)
-    if is_multi_rank_run() and not any(_pooled(kind) for _, kind in layout):
+    if not any(_pooled(kind) for _, kind in layout):
         world = _reduce_over_layout(rank_fold, schema, layout, group, key_mismatch_error)
         if world is not None:
             return world, layout
@@ -308,10 +324,14 @@ def _world_states(
 def world_sums(values: Sequence[Count]) -> list[float]:
     """COLLECTIVE. One all-reduce read back once; every rank sends the same count, zeros with nothing to report. For a
     counter kept across steps, read where TRL's ``log`` would report one rank's."""
-    local = _column(values, _home_device(values) or collective_device())
-    if is_multi_rank_run():
-        local = local.to(collective_device())
-        dist.all_reduce(local)
+    if not is_multi_rank_run():
+        # Nothing to reduce: the host's numbers stay on the host (staging them is a pinned buffer and a copy), and
+        # the tensors come back in one read.
+        tensors = [value for value in values if torch.is_tensor(value)]
+        read = iter(_column(tensors, _home_device(tensors)).tolist() if tensors else ())
+        return [next(read) if torch.is_tensor(value) else float(value) for value in values]
+    local = _column(values, _home_device(values) or collective_device()).to(collective_device())
+    dist.all_reduce(local)
     return local.tolist()
 
 

@@ -176,6 +176,13 @@ def inkling2_fast_router_enabled() -> bool:
     return env_flag("HALO_INKLING2_FAST_ROUTER", True)
 
 
+def inkling2_table_cross_entropy_enabled() -> bool:
+    """Whether, above 1,024 tokens a step, Inkling-2-Mini's padded head runs its softcapped cross-entropy in Halo's
+    kernel (vector loads and stores, the softcap and the exponential from a table over the bf16 values) instead of
+    Liger's (``halo/kernels/inkling2_padded_head.py``)."""
+    return env_flag("HALO_INKLING2_TABLE_CROSS_ENTROPY", True)
+
+
 def inkling2_router_top_k_enabled() -> bool:
     """Whether Inkling-2-Mini's router selects its top-k experts in Halo's kernel from 4,096 tokens (the indices
     ``torch.topk(sorted=False)`` returns, in its order)."""

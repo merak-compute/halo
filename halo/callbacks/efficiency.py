@@ -275,9 +275,14 @@ class EfficiencyCallback(transformers.TrainerCallback):
 
     def on_step_end(self, args, state, control, **kwargs):
         step_end = mark_boundary()
+        measured = not self._is_warmup_step(state)
+        if measured:
+            # The allocator's counters are the host's: read while the device still runs the step, ahead of the
+            # drain's read-back, after which every host millisecond is one the device idles.
+            self._record_memory()
         # Before the warmup gate, so a warmup step's work never leaks into the first measured one.
         work = self._drain_step_work()
-        if not self._is_warmup_step(state):
+        if measured:
             rank_tokens, cluster_tokens = self._step_tokens(state)
             # One step later the earlier end marks have passed, so reading them waits on nothing.
             self._record_pending_steps()
@@ -291,7 +296,6 @@ class EfficiencyCallback(transformers.TrainerCallback):
                     work.data_wait,
                 )
             )
-            self._record_memory()
         self._run.step_start = step_end
         if state.num_input_tokens_seen is not None:
             self._run.step_start_tokens_seen = state.num_input_tokens_seen

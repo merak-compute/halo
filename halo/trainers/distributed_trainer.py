@@ -3,6 +3,7 @@ module."""
 
 import contextlib
 import logging
+from collections.abc import Mapping
 from typing import Any, ClassVar, Literal
 
 import torch
@@ -640,13 +641,16 @@ class DistributedTrainerMixin(
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Arm FSDP2's per-window toggles and complete its post-backward after the inherited step. COLLECTIVE once a
         step's last backward is done, which frees the DeepEP buffers its grows retired."""
-        self._accumulate_unmasked_output_tokens(self._extract_output_token_count(inputs))
-        self._accumulate_attention_flops(inputs)
         if self._pp_runner is not None:
+            self._account_batch(inputs)
             # The schedule drives forward and backward, so the inherited step must not also run them.
             loss = self._pp_training_step(inputs)
             free_retired_ep_buffers()
             return loss
+        # The batch's accounting (a dozen small device launches, no read-back) follows the step's own launches: the
+        # device was drained at the previous step's end and would idle for whatever the host does ahead of them.
+        # Its keys as they arrived, since the loss adds its own and may pop the labels.
+        batch = dict(inputs) if isinstance(inputs, Mapping) else inputs
         self._warn_once_on_thin_memory_margin()
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
@@ -662,10 +666,17 @@ class DistributedTrainerMixin(
                 f"context tearing down; diagnose this OOM, not those. {e}"
             )
             raise
+        self._account_batch(batch)
         self._finish_fsdp2_backward(model)
         if self.accelerator.sync_gradients:
             free_retired_ep_buffers()
         return loss
+
+    def _account_batch(self, inputs) -> None:
+        """One micro-batch's loss tokens and attention work, summed on the device for the step's and the log's
+        drains."""
+        self._accumulate_unmasked_output_tokens(self._extract_output_token_count(inputs))
+        self._accumulate_attention_flops(inputs)
 
     def _warn_once_on_thin_memory_margin(self):
         """After the first optimizer step, where weights, grads, optimizer state and a backward's activations first

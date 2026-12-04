@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import torch
 import triton
+import triton.language as tl
 
 _PAD = 64
 _PADDED_ATTR = "_halo_padded_head"
@@ -26,6 +27,105 @@ CE_LARGE_MIN_ROWS = 0
 # full batch's, so short runs keep the full projection).
 TRAINED_ROWS_MIN_ROWS = 0
 CE_CONFIG_LARGE = (16384, 16)
+# Above this many rows of hidden states (a step's tokens) the cross-entropy runs in ``_ce_table_kernel``: Liger's
+# arithmetic to within an fp32 rounding (other operations, so other last bits: the exact steps keep Liger's kernel).
+CE_TABLE_MIN_ROWS = 1024
+# (block, warps), swept at 2048 rows of 200,058 in sbx/ceb3.py: 1.00 ms against 2.29 for Liger's kernel.
+CE_TABLE_CONFIG = (2048, 8)
+# exp(-softcap) must stay a normal fp32 (the target's 1 - tanh^2 is read as a quotient of two table entries).
+_CE_TABLE_MAX_SOFTCAP = 80.0
+_CE_TABLES: dict = {}
+
+
+@triton.jit
+def _ce_table_kernel(
+    X_ptr,
+    X_stride,
+    Y_ptr,
+    table_ptr,
+    loss_ptr,
+    acc_ptr,
+    n_cols,
+    n_full,
+    n_non_ignore,
+    ignore_index,
+    softcap,
+    HAS_GRADIENTS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """One row of softcapped logits (bf16, ``n_cols`` of them): its mean-reduced loss, whether its target is the
+    first maximum, and (``HAS_GRADIENTS``) the loss gradient written over the logits, as Liger's kernel leaves them.
+
+    Liger's kernel masks every load and store by the column count, which makes them scalar (0.7 TB/s where the card
+    reads 4.4), and evaluates tanh and exp twice an element. Here the blocks below ``n_full`` (a multiple of
+    ``BLOCK``) carry no mask, so they load and store as vectors; ``exp(softcap * tanh(x / softcap))`` and that times
+    ``1 - tanh^2`` come from ``table_ptr`` (``[65536, 2]`` fp32 over the bf16 bit patterns); and the sum and the
+    target's rank accumulate per lane and reduce once a row. ``softcap * tanh`` lies in ``[-softcap, softcap]``, so
+    the plain sum of exponentials needs no running maximum."""
+    row = tl.program_id(0).to(tl.int64)
+    y = tl.load(Y_ptr + row)
+    X = X_ptr + row * X_stride
+    cols = tl.arange(0, BLOCK)
+    tail = n_full + cols
+    tail_mask = tail < n_cols
+    if y == ignore_index:
+        for i in range(0, n_full, BLOCK):
+            tl.store(X + i + cols, tl.zeros([BLOCK], tl.float32).to(X_ptr.dtype.element_ty))
+        tl.store(X + tail, tl.zeros([BLOCK], tl.float32).to(X_ptr.dtype.element_ty), mask=tail_mask)
+        return
+    # Read before any thread writes a gradient (the reductions below are barriers between the two passes).
+    x_y = tl.load(X + y)
+    idx_y = x_y.to(tl.uint16, bitcast=True).to(tl.int32)
+    e_y = tl.load(table_ptr + idx_y * 2)
+    f_y = tl.load(table_ptr + idx_y * 2 + 1)
+    total = tl.zeros([BLOCK], tl.float32)
+    ahead = tl.zeros([BLOCK], tl.int32)
+    for i in range(0, n_full, BLOCK):
+        x = tl.load(X + i + cols)
+        e = tl.load(table_ptr + x.to(tl.uint16, bitcast=True).to(tl.int32) * 2)
+        total += e
+        # Entries the first-maximum rule ranks ahead of the target: larger, or equal and earlier.
+        ahead += ((e > e_y) | ((e == e_y) & (i + cols < y))).to(tl.int32)
+    x = tl.load(X + tail, mask=tail_mask, other=0.0)
+    e = tl.load(table_ptr + x.to(tl.uint16, bitcast=True).to(tl.int32) * 2, mask=tail_mask, other=0.0)
+    total += e
+    ahead += (tail_mask & ((e > e_y) | ((e == e_y) & (tail < y)))).to(tl.int32)
+    d = tl.sum(total)
+    z_y = softcap * (2.0 / (1.0 + tl.exp(-2.0 * x_y.to(tl.float32) / softcap)) - 1.0)
+    tl.store(loss_ptr + row, (tl.log(d) - z_y) / n_non_ignore)
+    tl.store(acc_ptr + row, tl.where(tl.sum(ahead) == 0, 1.0, 0.0))
+    if HAS_GRADIENTS:
+        scale = (1.0 / d) / n_non_ignore
+        for i in range(0, n_full, BLOCK):
+            x = tl.load(X + i + cols)
+            f = tl.load(table_ptr + x.to(tl.uint16, bitcast=True).to(tl.int32) * 2 + 1)
+            tl.store(X + i + cols, (f * scale).to(X_ptr.dtype.element_ty))
+        x = tl.load(X + tail, mask=tail_mask, other=0.0)
+        f = tl.load(table_ptr + x.to(tl.uint16, bitcast=True).to(tl.int32) * 2 + 1, mask=tail_mask, other=0.0)
+        tl.store(X + tail, (f * scale).to(X_ptr.dtype.element_ty), mask=tail_mask)
+        # The target's own entry, its probability less one, by the lane that stored it above: a scalar store is one
+        # thread's, which other warps' vector stores may follow.
+        start = (y // BLOCK) * BLOCK
+        fixed = f_y * scale - (f_y / e_y) / n_non_ignore
+        tl.store(
+            X + start + cols,
+            (tl.zeros([BLOCK], tl.float32) + fixed).to(X_ptr.dtype.element_ty),
+            mask=(start + cols) == y,
+        )
+
+
+def _ce_table(softcap: float, device: torch.device) -> torch.Tensor:
+    """``[65536, 2]`` fp32 over the bf16 bit patterns ``x``: ``exp(softcap * tanh(x / softcap))`` and that times
+    ``1 - tanh(x / softcap)^2``, computed in fp64 (a NaN pattern holds zeros)."""
+    key = (softcap, device)
+    table = _CE_TABLES.get(key)
+    if table is None:
+        bits = torch.arange(65536, dtype=torch.int32, device=device).to(torch.int16)
+        tanh = torch.tanh(bits.view(torch.bfloat16).double() / softcap)
+        capped = torch.exp(softcap * tanh)
+        table = torch.nan_to_num(torch.stack((capped, capped * (1.0 - tanh * tanh)), dim=1).float(), nan=0.0)
+        table = _CE_TABLES[key] = table.contiguous()
+    return table
 
 
 def padded_weight(weight: torch.Tensor) -> torch.Tensor:
@@ -44,7 +144,7 @@ def padded_weight(weight: torch.Tensor) -> torch.Tensor:
 
 class _PaddedHeadCrossEntropy(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, hidden, weight_padded, weight, targets, softcap, ignore_index):
+    def forward(ctx, hidden, weight_padded, weight, targets, softcap, ignore_index, table):
         vocab = weight.shape[0]
         import liger_kernel.ops.fused_linear_cross_entropy as flce  # noqa: PLC0415
 
@@ -71,11 +171,45 @@ class _PaddedHeadCrossEntropy(torch.autograd.Function):
             block, warps = CE_CONFIG_LARGE
         else:
             block, warps = min(flce.MAX_FUSED_SIZE, triton.next_power_of_2(vocab)), 32
+        # By the step's size alone (never by the batch's content or the grad mode).
+        table = (
+            _ce_table(softcap, hidden.device)
+            if table
+            and all_rows > CE_TABLE_MIN_ROWS
+            and hidden.dtype == torch.bfloat16
+            and target.dtype == torch.int64
+            and 0.0 < softcap <= _CE_TABLE_MAX_SOFTCAP
+            else None
+        )
         for start in range(0, rows, chunk):
             end = min(start + chunk, rows)
             logits = storage[: end - start]
             torch.mm(hidden[start:end], weight_padded.t(), out=logits)
             view = logits[:, :vocab]
+            if table is not None:
+                table_block, table_warps = CE_TABLE_CONFIG
+                _ce_table_kernel[(end - start,)](
+                    logits,
+                    logits.stride(0),
+                    target[start:end],
+                    table,
+                    loss_1d[start:end],
+                    accuracy_1d[start:end],
+                    vocab,
+                    vocab // table_block * table_block,
+                    float(n_non_ignore),
+                    ignore_index,
+                    softcap,
+                    HAS_GRADIENTS=needs_grad,
+                    BLOCK=table_block,
+                    num_warps=table_warps,
+                )
+                if needs_grad:
+                    if padded_gradient:
+                        torch.mm(logits, weight_padded, out=grad_input[start:end])
+                    else:
+                        torch.mm(view, weight, out=grad_input[start:end])
+                continue
             flce.liger_cross_entropy_kernel[(end - start,)](
                 X_ptr=view,
                 X_stride=view.stride(-2),
@@ -127,7 +261,7 @@ class _PaddedHeadCrossEntropy(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_loss, grad_accuracy):
         (grad_input,) = ctx.saved_tensors
-        return grad_input.mul_(grad_loss), None, None, None, None, None
+        return grad_input.mul_(grad_loss), None, None, None, None, None, None
 
 
 def head_targets(labels: torch.Tensor, ignore_index: int = -100) -> tuple:
@@ -150,11 +284,15 @@ def padded_head_cross_entropy(
     softcap: float,
     ignore_index: int = -100,
     targets: tuple | None = None,
+    table: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``(mean loss, token accuracy)`` of ``softcap * tanh(hidden @ weight.T / softcap)`` against the next-token
     ``labels`` (shifted as ``LigerForCausalLMLoss`` shifts them); ``weight`` frozen. ``targets``: :func:`head_targets`
-    of ``labels``, taken ahead."""
+    of ``labels``, taken ahead. ``table``: above ``CE_TABLE_MIN_ROWS`` rows the cross-entropy runs in
+    ``_ce_table_kernel`` instead of Liger's kernel."""
     if targets is None:
         targets = head_targets(labels, ignore_index)
     flat = hidden.contiguous().view(-1, hidden.shape[-1])
-    return _PaddedHeadCrossEntropy.apply(flat, padded_weight(weight), weight, targets, float(softcap), ignore_index)
+    return _PaddedHeadCrossEntropy.apply(
+        flat, padded_weight(weight), weight, targets, float(softcap), ignore_index, bool(table)
+    )

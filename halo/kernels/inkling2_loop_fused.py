@@ -425,12 +425,12 @@ class _RouterLogits(torch.autograd.Function):
     the dense fp32 GEMM (40 TFLOP/s on a ``[tokens, E] x [E, H]`` product) and casting its output."""
 
     @staticmethod
-    def forward(ctx, x, weight):
+    def forward(ctx, x, weight, fast):
         ctx.save_for_backward(weight)
         ctx.indices = None
         ctx.link = None
         ctx.meta = (x.dtype, x.shape)
-        if _router_fast_covers(x, weight):
+        if fast and _router_fast_covers(x, weight):
             return router_fast(x, weight)
         if x.is_cuda and x.dtype == torch.bfloat16 and x.is_contiguous() and x.numel() >= _WIDEN_MIN_ELEMENTS:
             # ``x.float()`` in one vectorized pass: 0.109 -> 0.058 ms on [16384, 2304], 0.030 -> 0.016 on [4096,
@@ -480,13 +480,14 @@ class _RouterLogits(torch.autograd.Function):
         if link is not None and other is None:
             # This node ran first: the other adds this gradient to its own.
             link.leave(out)
-            return None, None
-        return out, None
+            return None, None, None
+        return out, None, None
 
 
-def router_logits(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    """``F.linear(x.float(), weight.float())`` for ``x`` ``[tokens, H]``; see :class:`_RouterLogits`."""
-    return _RouterLogits.apply(x, weight)
+def router_logits(x: torch.Tensor, weight: torch.Tensor, fast: bool = False) -> torch.Tensor:
+    """``F.linear(x.float(), weight.float())`` for ``x`` ``[tokens, H]``; see :class:`_RouterLogits`. ``fast``: the
+    tensor-core logits where they apply (:func:`router_fast`; the caller decides by the step's shape)."""
+    return _RouterLogits.apply(x, weight, bool(fast))
 
 
 # ----------------------------------------------------------------------------------------------------------------------

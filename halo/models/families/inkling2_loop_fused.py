@@ -34,6 +34,7 @@ from halo.env import (
     inkling2_expert_gemm_enabled,
     inkling2_fast_router_enabled,
     inkling2_padded_head_enabled,
+    inkling2_table_cross_entropy_enabled,
     inkling2_router_top_k_enabled,
     inkling2_sparse_router_enabled,
 )
@@ -983,6 +984,7 @@ def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, p
         )
     else:
         moe_in = _norm_cast(layer.post_attention_layernorm, mlp_h, dtype, row(mlp_lazy, 0), norm_out)
+    _ROUTE_SHAPE[0] = (hidden_states.shape[0], hidden_states.shape[1])
     moe_out = layer.mlp(moe_in)
     return k.conv_residual_out(moe_out, _conv_weight(layer.post_mlp_convolution), residual, link)
 
@@ -1620,9 +1622,16 @@ def _install_router(ep_cls) -> None:
         gate = getattr(self, "gate", None)
         weight = getattr(gate, "weight", None)
         # Above ROUTER_FAST_MIN_TOKENS the node's tensor-core logits serve every call, with a graph or not: a
-        # checkpointed call's first pass and its recompute route alike (agent-1, j000260).
+        # checkpointed call's first pass and its recompute route alike (agent-1, j000260). Only for rows longer than
+        # _ROUTER_FAST_MIN_LENGTH: at 1024x16 these logits raised the losses of steps 5-8 by 1-2% (0.9848 against
+        # 0.9749 over steps 2-8), where 2048x8, 4096x5, 8192x1/2 and 16384x1 moved by 0.1%.
+        batch, length = _ROUTE_SHAPE[0]
         fast = (
-            inkling2_fast_router_enabled() and flat.dim() == 2 and flat.shape[0] > _kernels().ROUTER_FAST_MIN_TOKENS
+            inkling2_fast_router_enabled()
+            and flat.dim() == 2
+            and flat.shape[0] > _kernels().ROUTER_FAST_MIN_TOKENS
+            and batch * length == flat.shape[0]
+            and length >= _ROUTER_FAST_MIN_LENGTH
         )
         if not (
             inkling2_fused_enabled()
@@ -1637,7 +1646,7 @@ def _install_router(ep_cls) -> None:
             and type(self)._router_logits is _ROUTER_LOGITS[0]
         ):
             return upstream(self, flat, **kwargs)
-        logits = _kernels().router_logits(flat, weight)
+        logits = _kernels().router_logits(flat, weight, fast)
         indices, weights = _route_tokens(self, logits)
         if logits.grad_fn is not None and indices.dim() == 2:
             logits.grad_fn.indices = indices
@@ -1653,6 +1662,10 @@ def _install_router(ep_cls) -> None:
 # The ``_router_logits`` the node above stands for (``F.linear(flat.float(), gate.weight.float())``): a subclass that
 # overrides it keeps its own.
 _ROUTER_LOGITS: list = [None]
+# (batch, length) of the fused decoder call whose MLP is running (set by _fused_layer), and the row length from which
+# its router may take the tensor-core logits.
+_ROUTE_SHAPE: list = [(0, 0)]
+_ROUTER_FAST_MIN_LENGTH = 2048
 _ROUTE_ATTR = "_halo_route"
 
 
@@ -1882,7 +1895,12 @@ def _head_forward(upstream):
             from halo.kernels.inkling2_padded_head import padded_head_cross_entropy  # noqa: PLC0415
 
             loss, token_accuracy = padded_head_cross_entropy(
-                hidden, self.lm_head.weight, labels, text.final_logit_softcapping, targets=targets
+                hidden,
+                self.lm_head.weight,
+                labels,
+                text.final_logit_softcapping,
+                targets=targets,
+                table=inkling2_table_cross_entropy_enabled(),
             )
         else:
             result = LigerForCausalLMLoss(
