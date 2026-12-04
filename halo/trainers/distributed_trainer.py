@@ -535,6 +535,9 @@ class DistributedTrainerMixin(
         config = self.parallelism_config
         # FSDP2 replaces managed Parameter objects, so an id memoized pre-wrap names a dead object.
         self._param_id_caches.clear()
+        # As do the per-step clip caches (the deferred sweep's param classes, the FSDP norm group).
+        self._deferred_param_classes = None
+        self._fsdp_norm_group_cache = None
         self._install_grad_accum_window()
         self._install_ep_gradient_checkpointing()
         # The reference passes run under peft's disable_adapter(): it must drop the native expert adapters too,
@@ -574,14 +577,8 @@ class DistributedTrainerMixin(
         return model
 
     def _top_level_model(self) -> nn.Module:
-        """The full model under accelerate/DDP and ``torch.compile``; its parameters include an untied ``lm_head``.
-        Memoized per model object: the unwrap walks every module and re-sets each child, and the clip and the
-        post-backward sweep both ask every step."""
-        model, top_level = getattr(self, "_top_level_model_of", (None, None))
-        if model is not self.model:
-            top_level = unwrap_framework_wrappers(self.model)
-            self._top_level_model_of = (self.model, top_level)
-        return top_level
+        """The full model under accelerate/DDP and ``torch.compile``; its parameters include an untied ``lm_head``."""
+        return unwrap_framework_wrappers(self.model)
 
     def get_total_train_batch_size(self, args) -> int:
         """Over the toolkit's DP width: the base Trainer's divisors read state the toolkit never sets and have no PP or

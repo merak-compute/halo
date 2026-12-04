@@ -48,19 +48,10 @@ def _release_uninitialized_memory_fill() -> None:
             )
 
 
-def _wire_contiguous(backend, t: torch.Tensor) -> torch.Tensor:
-    """``t`` contiguous, unless the backend sends it as it lies (a row view at the wire width, written there by its
-    producer so the padding copy is skipped)."""
-    accepts = getattr(backend, "accepts_wire_view", None)
-    if accepts is not None and accepts(t):
-        return t
-    return t.contiguous()
-
-
 def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -> tuple[torch.Tensor, torch.Tensor]:
     """The gradient of a dispatch: a combine over the layout cached on ``ctx.handle``."""
     grad_x, grad_topk_weights = ctx.dispatcher.backend.dispatch_backward(
-        _wire_contiguous(ctx.dispatcher.backend, grad_recv_x), grad_recv_topk_weights, ctx.handle
+        grad_recv_x.contiguous(), grad_recv_topk_weights, ctx.handle
     )
     if grad_x.dtype != ctx.input_dtype:
         grad_x = grad_x.to(ctx.input_dtype)
@@ -103,7 +94,7 @@ class DeepEPCombineFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, topk_weights: torch.Tensor, handle: object, dispatcher):
-        x = _wire_contiguous(dispatcher.backend, x)
+        x = x.contiguous()
         topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
         combined_x = dispatcher.backend.combine_forward(x, topk_weights, handle)
         ctx.dispatcher = dispatcher
