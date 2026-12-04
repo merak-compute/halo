@@ -21,6 +21,8 @@ from halo.distributed.parallelism_rules import (
     reject_custom_parallelism_under_accelerate,
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
+from halo.env import ep_defer_weight_grads
+from halo.kernels.grouped_mm import deferring_weight_grads
 from halo.model_loading.liger.dispatch import (
     sanitize_liger_config,
     trl_reapplication_config,
@@ -99,6 +101,7 @@ from halo.trainers.parallelism.ep_layers import EPLayersMixin, apply_checkpointi
 from halo.trainers.parallelism.grad_clipping import GradientClippingMixin
 from halo.trainers.parallelism.grad_sync import GradientSyncMixin
 from halo.trainers.parallelism.mode_setup import ModeSetupMixin, reject_unsynced_trainable_params
+from halo.trainers.parallelism.parameter_table import ParameterTable
 from halo.trainers.parallelism.pipeline_rules import reject_pp_named_optimizer
 from halo.trainers.parallelism.pipeline_trainer import PipelineTrainerMixin
 from halo.trainers.parallelism.tp_leader import TPLeaderBroadcastMixin
@@ -107,6 +110,11 @@ logger = logging.getLogger(__name__)
 
 # Peak-allocated device fraction: a rank this close to full after the first optimizer step OOMs on a later backward.
 MEMORY_MARGIN_WARN_RATIO = 0.92
+# The operands a step may keep past its backward for the experts' deferred weight gradients: half of what the first
+# step's peak left free on the device less the margin, and never more than the cap (Gemma 4 26B-A4B at ep8 and 8,192
+# tokens a rank keeps 1 GiB a layer, 30 GiB for all of them).
+_DEFERRED_WEIGHT_GRADS_MARGIN_BYTES = 4 * 2**30
+_DEFERRED_WEIGHT_GRADS_MAX_BYTES = 32 * 2**30
 
 
 def thin_memory_margin_message(peak_bytes: int, total_bytes: int, rank: int) -> str | None:
@@ -302,6 +310,8 @@ class DistributedTrainerMixin(
         self._device_mesh = None
         self._fsdp_wrapped = False
         self._param_id_caches = {}
+        # The first step's peak allocation, which the deferred weight gradients' budget is taken from.
+        self._undeferred_peak_bytes: int | None = None
         self._window_modules = []
         self._window_end_armed = True
         self._warned_empty_labels = False
@@ -535,9 +545,6 @@ class DistributedTrainerMixin(
         config = self.parallelism_config
         # FSDP2 replaces managed Parameter objects, so an id memoized pre-wrap names a dead object.
         self._param_id_caches.clear()
-        # As do the per-step clip caches (the deferred sweep's param classes, the FSDP norm group).
-        self._deferred_param_classes = None
-        self._fsdp_norm_group_cache = None
         self._install_grad_accum_window()
         self._install_ep_gradient_checkpointing()
         # The reference passes run under peft's disable_adapter(): it must drop the native expert adapters too,
@@ -577,8 +584,14 @@ class DistributedTrainerMixin(
         return model
 
     def _top_level_model(self) -> nn.Module:
-        """The full model under accelerate/DDP and ``torch.compile``; its parameters include an untied ``lm_head``."""
-        return unwrap_framework_wrappers(self.model)
+        """The full model under accelerate/DDP and ``torch.compile``; its parameters include an untied ``lm_head``.
+        Memoized per model object: the unwrap walks every module and re-sets each child, and the clip and the
+        post-backward sweep both ask every step."""
+        model, top_level = getattr(self, "_top_level_model_of", (None, None))
+        if model is not self.model:
+            top_level = unwrap_framework_wrappers(self.model)
+            self._top_level_model_of = (self.model, top_level)
+        return top_level
 
     def get_total_train_batch_size(self, args) -> int:
         """Over the toolkit's DP width: the base Trainer's divisors read state the toolkit never sets and have no PP or
@@ -627,10 +640,13 @@ class DistributedTrainerMixin(
             free_retired_ep_buffers()
             return loss
         self._warn_once_on_thin_memory_margin()
+        self._keep_parameter_table(model)
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
         try:
-            loss = super().training_step(model, inputs, num_items_in_batch)
+            # The experts' weight gradients are computed as the scope exits, the backward done.
+            with deferring_weight_grads(*self._deferred_weight_grads()):
+                loss = super().training_step(model, inputs, num_items_in_batch)
         except torch.OutOfMemoryError as e:
             # The peers die on launch failures in whatever kernel is on-stream (DeepEP combine, cuBLAS; Xid 43),
             # which read like a compute bug, so the rank that ran out of memory says so, whichever rank it is.
@@ -644,6 +660,36 @@ class DistributedTrainerMixin(
         if self.accelerator.sync_gradients:
             free_retired_ep_buffers()
         return loss
+
+    def _deferred_weight_grads(self) -> tuple[int, frozenset[int] | set[int]]:
+        """This step's byte budget and parameters for :func:`deferring_weight_grads`: an EP run's experts, whose
+        gradients the post-backward sweep is the first to read, within half the device memory the first step's peak
+        left free, less a margin. Nothing in the first step (it measures that peak), under gradient checkpointing
+        (whose recompute holds what the budget counts as free), off CUDA or with ``HALO_EP_DEFER_WEIGHT_GRADS=0``."""
+        if (
+            self._ep_config is None
+            or not torch.cuda.is_available()
+            or self.state.global_step < 1
+            or getattr(self.args, "gradient_checkpointing", False)
+            or not ep_defer_weight_grads()
+        ):
+            return 0, frozenset()
+        if getattr(self, "_undeferred_peak_bytes", None) is None:
+            self._undeferred_peak_bytes = torch.cuda.max_memory_allocated()
+        total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
+        budget = (total - self._undeferred_peak_bytes) // 2 - _DEFERRED_WEIGHT_GRADS_MARGIN_BYTES
+        return min(_DEFERRED_WEIGHT_GRADS_MAX_BYTES, budget), self._get_sharded_expert_param_ids()
+
+    def _keep_parameter_table(self, model: nn.Module) -> None:
+        """Keep ``model``'s :class:`ParameterTable` for the two walks transformers makes of its parameters after every
+        step: the clip's (:meth:`_clip_params`) and ``model.zero_grad()``, which the model object then answers from
+        the table. Once per model object."""
+        table = getattr(self, "_parameter_table", None)
+        if table is not None and table.model is model:
+            return
+        table = self._parameter_table = ParameterTable(model)
+        if isinstance(model, nn.Module) and "zero_grad" not in vars(model):
+            model.zero_grad = table.zero_grad
 
     def _warn_once_on_thin_memory_margin(self):
         """After the first optimizer step, where weights, grads, optimizer state and a backward's activations first

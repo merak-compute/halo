@@ -123,6 +123,52 @@ def weight_sync_gather_ahead() -> int:
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
 
 
+def adamw_bf16_hopper_multi_launch() -> bool:
+    """Whether AdamWBF16 steps many tensors per kernel launch on Hopper (sm_90), as it does on Blackwell; off
+    (``HALO_ADAMW_BF16_HOPPER_MULTI_LAUNCH=0``), one tensor per launch."""
+    return env_flag("HALO_ADAMW_BF16_HOPPER_MULTI_LAUNCH", True)
+
+
+def fsdp_layers_per_unit(default: int) -> int:
+    """Decoder layers per FSDP2 shard group under ZeRO-2 (``halo/distributed/fsdp.py``), ``HALO_FSDP_LAYERS_PER_UNIT``
+    where set: fewer groups are fewer all-gathers and reduce-scatters a step, each a collective every rank must reach."""
+    return env_positive_int("HALO_FSDP_LAYERS_PER_UNIT", default)
+
+
+def fsdp_forward_prefetch() -> bool:
+    """``HALO_FSDP_FORWARD_PREFETCH=1`` has a ZeRO-2 forward start every shard group's all-gather as it begins
+    (``halo/distributed/fsdp.py``) instead of leaving each to the forward of its own layers. Off by default: on 8x H200
+    (Gemma 4 26B-A4B, ep8) it measured no faster at 1,024 tokens (263 and 271 ms against 261) or at 8,192 a rank."""
+    return env_flag("HALO_FSDP_FORWARD_PREFETCH", False)
+
+
+def ep_defer_weight_grads() -> bool:
+    """Whether an EP run computes its experts' weight gradients after the backward instead of inside it, where every
+    rank waits at each MoE layer for the rank routing loaded most (``halo/kernels/grouped_mm.py``);
+    ``HALO_EP_DEFER_WEIGHT_GRADS=0`` keeps them inside."""
+    return env_flag("HALO_EP_DEFER_WEIGHT_GRADS", True)
+
+
+def ep_fold_expert_divide() -> bool:
+    """Whether a single EP group's data-parallel divide of its expert gradients (by a power of two) rides the
+    optimizer's deferred clip scale instead of a pass over them after every backward
+    (``halo/trainers/parallelism/grad_sync.py``); ``HALO_EP_FOLD_EXPERT_DIVIDE=0`` keeps the pass."""
+    return env_flag("HALO_EP_FOLD_EXPERT_DIVIDE", True)
+
+
+def rms_norm_one_pass_backward() -> bool:
+    """``HALO_RMS_NORM_ONE_PASS_BACKWARD=1`` runs a native RMSNorm's backward as one launch over its rows
+    (``halo/kernels/rms_norm_backward.py``). Off by default: on an H200 torch's two-kernel backward is the faster
+    (0.16 ms against 0.23 at 8,192 rows of 2,816; 0.23 against 0.48 at 131,072 rows of 256), at the same accuracy."""
+    return env_flag("HALO_RMS_NORM_ONE_PASS_BACKWARD", False)
+
+
+def rank_numa_binding() -> bool:
+    """Whether each rank binds itself to the CPUs of its GPU's NUMA node as it starts (``halo/runtime/numa.py``);
+    ``HALO_RANK_NUMA_BINDING=0`` leaves its threads and memory where the scheduler puts them."""
+    return env_flag("HALO_RANK_NUMA_BINDING", True)
+
+
 def watchdog_bounded_seconds() -> float:
     """Longest a rank may block in one rollout call, since every peer waits at the next collective."""
     return nccl_timeout().total_seconds() * WATCHDOG_WARN_FRACTION

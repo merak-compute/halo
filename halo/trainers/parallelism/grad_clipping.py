@@ -95,9 +95,9 @@ class GradientClippingMixin:
             )
         require_ep_config(self._ep_config)
 
-        def sync(params: list) -> None:
+        def sync(params: list, fold_into=None) -> None:
             # Before the norm, so the clip runs on fully-synced grads and matches on every rank.
-            self._run_deferred_grad_sweep()
+            self._run_deferred_grad_sweep(fold_into=fold_into)
             # EP+TP: TP-average replicated grads first, else norms / the shared expert drift across the TP axis.
             if self.parallelism_config.is_tp_mode:
                 self._sync_tp_replicated_grads(self._non_expert_params(params))
@@ -128,16 +128,29 @@ class GradientClippingMixin:
 
         def clip_grad_norm_(parameters, max_norm, norm_type=2) -> torch.Tensor:
             require_l2(norm_type, path)
-            params = trainable_clip_params(parameters)
+            params = self._clip_params(parameters)
             # Structural, never grad-presence: the sync and the norm issue collectives.
             if not params:
                 return torch.tensor(0.0, device=current_device())
-            sync(params)
+            self._folded_expert_divisor = 1
+            candidate = None
+            if defer_to_optimizer and is_clipping_enabled(max_norm):
+                # The optimizer that will take the coefficient inside its step can take the sync's divide there too.
+                candidate = self._grad_scale_deferring_optimizer(params)
+                sync(params, candidate)
+            else:
+                sync(params)
             global_norm = self._compute_global_grad_norm(params)
             # Device-resident: reading the norm back stalls the launch queue.
             if not is_clipping_enabled(max_norm):
                 return global_norm
-            deferred = self._grad_scale_deferring_optimizer(params) if defer_to_optimizer else None
+            if not defer_to_optimizer:
+                deferred = None
+            elif self._folded_expert_divisor != 1:
+                # A sync that folded its divide reduced nothing, so the candidate was judged on these gradients.
+                deferred = candidate
+            else:
+                deferred = self._grad_scale_deferring_optimizer(params)
             if deferred is not None:
                 deferred.defer_grad_scale(clip_coefficient(float(max_norm), global_norm))
             else:
@@ -145,6 +158,14 @@ class GradientClippingMixin:
             return global_norm
 
         return clip_grad_norm_
+
+    def _clip_params(self, parameters) -> list[nn.Parameter]:
+        """:func:`trainable_clip_params`, read off the step's parameter table where ``parameters`` is the walk of the
+        model that table lists (transformers passes ``model.parameters()`` every step)."""
+        table = getattr(self, "_parameter_table", None)
+        if table is not None and table.yields(parameters):
+            return [p for p in table.parameters() if p.requires_grad]
+        return trainable_clip_params(parameters)
 
     def _grad_scale_deferring_optimizer(self, params: list):
         """Only an optimizer exposing ``defer_grad_scale`` (AdamWBF16) whose parameters with gradients are exactly the
@@ -172,13 +193,30 @@ class GradientClippingMixin:
                 norm_sq["tp1d"], norm_sq["tp2d"], norm_sq["dp"]
             )
         elif self._fsdp_wrapped:
-            dist.all_reduce(norm_sq["fsdp_full"], op=dist.ReduceOp.SUM, group=self._fsdp_norm_group())
+            # Off the first non-expert DTensor *parameter*, which exists in identical order on every rank
+            # (unlike the first non-None grad); without one, the stage group, never a cross-stage reduce.
+            expert_ids = self._get_sharded_expert_param_ids()
+            sharded = next(
+                (
+                    p
+                    for p in self._top_level_model().parameters()
+                    if id(p) not in expert_ids and isinstance(p, DTensor)
+                ),
+                None,
+            )
+            group = self._pp_stage_group if sharded is None else self._fsdp_shard_group(sharded.device_mesh)
+            dist.all_reduce(norm_sq["fsdp_full"], op=dist.ReduceOp.SUM, group=group)
             total_norm_sq = total_norm_sq + norm_sq["fsdp_full"]
 
         # The EP config holds the expert groups; a dense TP run has none and no expert bucket.
         ep_cfg = self._ep_config
         if ep_cfg is not None:
             expert_norm_sq = norm_sq["expert"]
+            folded = getattr(self, "_folded_expert_divisor", 1)
+            if folded != 1:
+                # The sync left these gradients for the optimizer to divide by a power of two: the divided ones'
+                # squared norm is this one over its square, to the bit.
+                expert_norm_sq = expert_norm_sq / float(folded * folded)
             if ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
                 dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)
             if ep_cfg.dispatch_ep_group is not None:
@@ -188,22 +226,6 @@ class GradientClippingMixin:
         if self._pp_chain_group is not None:
             dist.all_reduce(total_norm_sq, op=dist.ReduceOp.SUM, group=self._pp_chain_group)
         return total_norm_sq.sqrt()
-
-    def _fsdp_norm_group(self):
-        """The group the ``fsdp_full`` bucket reduces over: off the first non-expert DTensor *parameter*, which exists
-        in identical order on every rank (unlike the first non-None grad); without one, the stage group, never a
-        cross-stage reduce. Memoized per model object, as finding it unwraps the model, a walk over every module."""
-        cached = getattr(self, "_fsdp_norm_group_cache", None)
-        if cached is not None and cached[0] is self.model:
-            return cached[1]
-        expert_ids = self._get_sharded_expert_param_ids()
-        sharded = next(
-            (p for p in self._top_level_model().parameters() if id(p) not in expert_ids and isinstance(p, DTensor)),
-            None,
-        )
-        group = self._pp_stage_group if sharded is None else self._fsdp_shard_group(sharded.device_mesh)
-        self._fsdp_norm_group_cache = (self.model, group)
-        return group
 
     def _bucket_grad_shards(self, params: list[nn.Parameter]) -> dict[str, list[torch.Tensor]]:
         """Every bucket is declared so an empty one still joins its reduce: ``expert`` (EP/ETP-distributed shards),

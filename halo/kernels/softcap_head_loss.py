@@ -1,183 +1,266 @@
-"""Cross-entropy of a softcapped output head over the supervised rows alone, with no fp32 logit plane.
+"""A causal-LM head with a final logit softcap and its summed cross-entropy over the rows that train, as three GEMMs
+and two launches, the gradients written in the forward.
 
-The eager head this replaces computes, in the half dtype, ``logits = h @ W.T``, ``a = logits / cap``, ``t = tanh(a)``,
-``z = t * cap`` (each op rounding to the half dtype), copies ``z`` to fp32 and runs a cross-entropy over every
-position, ignored ones included. Here the head GEMM covers only the rows whose shifted label is supervised, one row
-kernel reproduces that rounding chain and computes the row's loss, log-sum-exp, arg-max and entropy, and writes the
-gradient of the loss with respect to the half-precision logits in place, through the same rounding chain the eager
-backward takes (fp32 -> half cast, ``* cap``, ``tanh`` backward over the saved half output, ``/ cap``). The backward is
-the two GEMMs the eager head's ``F.linear`` backward runs, over those rows."""
+The eager head projects every row, then divides, tanh-es and multiplies the ``[rows, vocab]`` logits, upcasts them to
+fp32 for the cross-entropy, and reads them twice more for the logged accuracy and entropy: about ten passes over 4 to
+9 GiB at a 262,144-token vocabulary, and as many again backward. Here only the rows whose shifted label is trained are
+projected (an ignored row adds zero to the loss, to both metrics and to the weight's gradient, and its hidden state's
+gradient is zero), and two kernels pass over the raw logits in blocks of a row: the first leaves the tanh in place and
+reduces each block of capped logits (maximum, arg-max, the two sums of the softmax and of the entropy, the target's
+logit), a handful of small tensor ops fold the blocks into each row's log-sum-exp, and the second writes
+``d loss / d raw logit`` in place.
+
+Rounding. Each value is rounded where the eager chain stores it: the divide as the reciprocal multiply torch's CUDA
+kernel runs, the tanh and the multiply in the logits' dtype, and backward the same four steps (the fp32-to-half copy,
+the multiply, the tanh's ``g * (1 - t * t)`` with each of its operations rounded, the reciprocal multiply). The
+cross-entropy itself is a softmax in fp32, as Liger's. The loss scale the backward is handed multiplies the two
+gradient products instead of the logits' gradient, in fp32 with one rounding."""
 
 from __future__ import annotations
 
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra import libdevice
+from triton.language.extra.libdevice import tanh
 
-_BLOCK = 4096
+from halo.kernels.fp32_matmul import GEMM_ALIGNMENT
+from halo.kernels.half_rounding import round_to_bf16
 
-
-@triton.jit
-def _round(x, DT: tl.constexpr):
-    """``x`` rounded to ``DT`` and back. bf16 rounds on the bits (nearest, ties to even): the compiler folds a
-    ``to(bf16).to(fp32)`` pair away, which would skip the eager ops' roundings. Finite inputs only."""
-    if DT == tl.bfloat16:
-        bits = x.to(tl.uint32, bitcast=True)
-        bits = (bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000
-        return bits.to(tl.float32, bitcast=True)
-    return x.to(DT).to(tl.float32)
+# Logits one program reads: a block of one row.
+_BLOCK = 1024
+_NUM_WARPS = 4
+_SCALE_BLOCK = 4096
+# The kernels round as bf16 rounds.
+_HALF_DTYPES = (torch.bfloat16,)
 
 
-@triton.jit
-def _softcapped(x, inv_cap, cap, DT: tl.constexpr):
-    """``(t, z)``: the eager head's ``tanh(x / cap)`` and ``t * cap``, each rounded to ``DT`` as the eager ops round."""
-    a = _round(x * inv_cap, DT)
-    t = _round(libdevice.tanh(a), DT)
-    z = _round(t * cap, DT)
-    return t, z
-
-
-@triton.jit(do_not_specialize=["n_cols", "stride"])
-def _softcap_ce_kernel(
-    LOGITS,
-    stride,
-    TARGET,
-    LOSS,
-    ENTROPY,
-    PRED,
+@triton.jit(do_not_specialize=["row_stride", "n_cols", "n_blocks"])
+def _softcap_block_stats_kernel(
+    logits_ptr,
+    targets_ptr,
+    max_ptr,
+    sum_ptr,
+    weighted_ptr,
+    argmax_ptr,
+    target_ptr,
+    row_stride,
     n_cols,
-    cap,
+    n_blocks,
     inv_cap,
-    grad_scale,
+    cap,
     BLOCK: tl.constexpr,
 ):
+    """One block of one row: the tanh of the scaled raw logits written in place, and over the capped logits ``z`` the
+    block's maximum, its first arg-max, ``sum exp(z - cap)``, ``sum exp(z - cap) * z`` and the target's ``z``. No
+    capped logit passes ``cap``, so the exponentials need no running maximum: they lie in ``[exp(-2 cap), 1]``."""
+    # int64, as row * stride passes 2**31 on a few thousand rows of a large vocabulary.
     row = tl.program_id(0).to(tl.int64)
-    ptr = LOGITS + row * stride
-    DT: tl.constexpr = LOGITS.dtype.element_ty
-    target = tl.load(TARGET + row).to(tl.int64)
-    cols = tl.arange(0, BLOCK)
-
-    m = tl.full([], float("-inf"), tl.float32)
-    total = tl.zeros([], tl.float32)
-    weighted = tl.zeros([], tl.float32)
-    best = tl.full([], float("-inf"), tl.float32)
-    best_idx = tl.zeros([], tl.int64)
-    for start in range(0, n_cols, BLOCK):
-        c = start + cols
-        inside = c < n_cols
-        x = tl.load(ptr + c, mask=inside, other=0.0).to(tl.float32)
-        _, z = _softcapped(x, inv_cap, cap, DT)
-        z = tl.where(inside, z, float("-inf"))
-        block_max = tl.max(z, 0)
-        block_arg = tl.argmax(z, 0)
-        better = block_max > best
-        best_idx = tl.where(better, start + block_arg.to(tl.int64), best_idx)
-        best = tl.where(better, block_max, best)
-        m_new = tl.maximum(m, block_max)
-        rescale = tl.exp(m - m_new)
-        e = tl.exp(z - m_new)
-        total = total * rescale + tl.sum(e, 0)
-        weighted = weighted * rescale + tl.sum(tl.where(inside, e * z, 0.0), 0)
-        m = m_new
-    lse = m + tl.log(total)
-    _, z_target = _softcapped(tl.load(ptr + target).to(tl.float32), inv_cap, cap, DT)
-    tl.store(LOSS + row, lse - z_target)
-    tl.store(ENTROPY + row, lse - weighted / total)
-    tl.store(PRED + row, best_idx)
-
-    for start in range(0, n_cols, BLOCK):
-        c = start + cols
-        inside = c < n_cols
-        x = tl.load(ptr + c, mask=inside, other=0.0).to(tl.float32)
-        t, z = _softcapped(x, inv_cap, cap, DT)
-        p = tl.exp(z - lse)
-        g = (p - tl.where(c == target, 1.0, 0.0)) * grad_scale
-        g = _round(g, DT)  # the fp32 logits' cast back
-        g = _round(g * cap, DT)  # ``* cap``
-        g = _round(g * (1.0 - t * t), DT)  # tanh backward over its saved output
-        g = _round(g * inv_cap, DT)  # ``/ cap``
-        tl.store(ptr + c, g.to(DT), mask=inside)
+    block = tl.program_id(1)
+    cols = block * BLOCK + tl.arange(0, BLOCK)
+    mask = cols < n_cols
+    raw = tl.load(logits_ptr + row * row_stride + cols, mask=mask, other=0.0)
+    # The eager chain's three stores: the reciprocal multiply, the tanh, the multiply.
+    scaled = round_to_bf16(raw.to(tl.float32) * inv_cap)
+    squashed = round_to_bf16(tanh(scaled))
+    tl.store(logits_ptr + row * row_stride + cols, squashed.to(tl.bfloat16), mask=mask)
+    capped = round_to_bf16(squashed * cap)
+    logits = tl.where(mask, capped, float("-inf"))
+    weights = tl.where(mask, tl.exp(capped - cap), 0.0)
+    slot = row * n_blocks + block
+    tl.store(max_ptr + slot, tl.max(logits, axis=0))
+    tl.store(sum_ptr + slot, tl.sum(weights, axis=0))
+    tl.store(weighted_ptr + slot, tl.sum(weights * capped, axis=0))
+    tl.store(argmax_ptr + slot, block * BLOCK + tl.argmax(logits, axis=0))
+    # An ignored row's target matches no column.
+    target = tl.load(targets_ptr + row)
+    tl.store(target_ptr + slot, tl.sum(tl.where(cols == target, capped, 0.0), axis=0))
 
 
-@triton.jit
-def _scale_unless_one_kernel(G, SCALE, n, BLOCK: tl.constexpr):
-    """``G *= scale`` in place, rounded to G's dtype, unless ``scale`` is exactly one (then nothing is read or written):
-    the loss's incoming gradient decides on the device, so the backward reads nothing back to the host."""
-    scale = tl.load(SCALE).to(tl.float32)
-    if scale != 1.0:
-        offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-        mask = offs < n
-        g = tl.load(G + offs, mask=mask).to(tl.float32)
-        tl.store(G + offs, (g * scale).to(G.dtype.element_ty), mask=mask)
+@triton.jit(do_not_specialize=["row_stride", "n_cols", "ignore_index"])
+def _softcap_grad_kernel(
+    logits_ptr, targets_ptr, log_z_ptr, row_stride, n_cols, ignore_index, inv_cap, cap, BLOCK: tl.constexpr
+):
+    """One block of one row, over the tanh the first kernel left: ``d loss / d raw logit`` in place, zero for an
+    ignored row."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = cols < n_cols
+    squashed = tl.load(logits_ptr + row * row_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    capped = round_to_bf16(squashed * cap)
+    target = tl.load(targets_ptr + row)
+    grad = tl.exp(capped - tl.load(log_z_ptr + row))
+    grad = tl.where(cols == target, grad - 1.0, grad)
+    grad = tl.where(target == ignore_index, 0.0, grad)
+    # The eager backward's four stores: the half copy, the multiply, the tanh, the reciprocal multiply.
+    grad = round_to_bf16(round_to_bf16(grad) * cap)
+    slope = round_to_bf16(1.0 - round_to_bf16(squashed * squashed))
+    grad = round_to_bf16(round_to_bf16(grad * slope) * inv_cap)
+    tl.store(logits_ptr + row * row_stride + cols, grad.to(tl.bfloat16), mask=mask)
 
 
-class _SoftcapHeadLoss(torch.autograd.Function):
-    """``hidden [N, H]``, ``weight [V, H]``, the supervised rows ``rows [n]`` and their targets ``[n]``; returns the mean
-    cross-entropy over the ``n`` rows and, without gradient, the per-row arg-max ``[n]`` and entropy sum."""
-
-    @staticmethod
-    def forward(ctx, hidden, weight, rows, targets, cap: float):
-        count = rows.numel()
-        # The supervised row count changes every step; the buffers are sized by every row instead, so the allocator
-        # serves the same blocks each step rather than splitting its cache over a new plane size each time.
-        selected = hidden.new_empty(hidden.shape)[:count]
-        torch.index_select(hidden, 0, rows, out=selected)
-        logits = hidden.new_empty((hidden.shape[0], weight.shape[0]))[:count]
-        torch.mm(selected, weight.t(), out=logits)
-        loss_rows = torch.empty(count, device=hidden.device, dtype=torch.float32)
-        entropy = torch.empty_like(loss_rows)
-        predicted = torch.empty(count, device=hidden.device, dtype=torch.int64)
-        _softcap_ce_kernel[(count,)](
-            logits,
-            logits.stride(0),
-            targets,
-            loss_rows,
-            entropy,
-            predicted,
-            logits.shape[1],
-            float(cap),
-            1.0 / float(cap),
-            1.0 / count,
-            BLOCK=_BLOCK,
-            num_warps=8,
-        )
-        ctx.save_for_backward(selected, weight, rows, logits)
-        ctx.num_rows = hidden.shape[0]
-        ctx.mark_non_differentiable(predicted, entropy)
-        return loss_rows.sum() / count, predicted, entropy.sum()
-
-    @staticmethod
-    def backward(ctx, grad_loss, _grad_predicted, _grad_entropy):
-        selected, weight, rows, grad_logits = ctx.saved_tensors
-        if grad_loss is not None and grad_logits.numel():
-            block = 4096
-            _scale_unless_one_kernel[(triton.cdiv(grad_logits.numel(), block),)](
-                grad_logits, grad_loss.detach().reshape(1), grad_logits.numel(), BLOCK=block
-            )
-        grad_hidden = grad_weight = None
-        if ctx.needs_input_grad[0]:
-            grad_hidden = selected.new_zeros((ctx.num_rows, selected.shape[1]))
-            grad_hidden.index_copy_(0, rows, torch.mm(grad_logits, weight))
-        if ctx.needs_input_grad[1]:
-            grad_weight = torch.mm(grad_logits.t(), selected)
-        return grad_hidden, grad_weight, None, None, None
+@triton.jit(do_not_specialize=["n"])
+def _scale_kernel(x_ptr, scale_ptr, out_ptr, n, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < n
+    x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    scale = tl.load(scale_ptr).to(tl.float32)
+    tl.store(out_ptr + offsets, (x * scale).to(out_ptr.dtype.element_ty), mask=mask)
 
 
-def softcap_head_loss(
-    hidden: torch.Tensor, weight: torch.Tensor, rows: torch.Tensor, targets: torch.Tensor, cap: float
+def _scaled(grad: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """``grad * scale`` with the fp32 scalar applied in fp32 and the product rounded once to ``grad``'s dtype."""
+    grad = grad.contiguous()
+    out = torch.empty_like(grad)
+    n = grad.numel()
+    if n:
+        scale = scale.detach().to(device=grad.device, dtype=torch.float32).reshape(1)
+        _scale_kernel[(triton.cdiv(n, _SCALE_BLOCK),)](grad, scale, out, n, BLOCK=_SCALE_BLOCK)
+    return out
+
+
+def _reciprocal(cap: float) -> float:
+    """``1 / cap`` as torch's CUDA divide-by-scalar forms it: an fp32 divide."""
+    return (torch.tensor(1.0, dtype=torch.float32) / torch.tensor(cap, dtype=torch.float32)).item()
+
+
+def _softcap_cross_entropy_(
+    logits: torch.Tensor, targets: torch.Tensor, cap: float, ignore_index: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """``(mean loss, arg-max [n], entropy sum)`` of the softcapped head ``weight`` over ``hidden[rows]`` (``[N, H]``)
-    against ``targets [n]``."""
-    return _SoftcapHeadLoss.apply(hidden, weight, rows, targets, cap)
+    """Per row of the raw ``logits [R, V]``, which are overwritten with the loss's gradient onto them: the
+    cross-entropy of the capped logits, whether their arg-max is the target, and their entropy; zeros for an ignored
+    row."""
+    rows, vocab = logits.shape
+    device = logits.device
+    n_blocks = triton.cdiv(vocab, _BLOCK)
+    block_max, block_sum, block_weighted, block_target = (
+        torch.empty((rows, n_blocks), dtype=torch.float32, device=device) for _ in range(4)
+    )
+    block_argmax = torch.empty((rows, n_blocks), dtype=torch.int32, device=device)
+    inv_cap = _reciprocal(cap)
+    grid = (rows, n_blocks)
+    _softcap_block_stats_kernel[grid](
+        logits,
+        targets,
+        block_max,
+        block_sum,
+        block_weighted,
+        block_argmax,
+        block_target,
+        logits.stride(0),
+        vocab,
+        n_blocks,
+        inv_cap,
+        float(cap),
+        BLOCK=_BLOCK,
+        num_warps=_NUM_WARPS,
+    )
+    sum_exp = block_sum.sum(dim=1)
+    log_z = torch.log(sum_exp) + float(cap)
+    # The first maximum of the row: the earliest block that holds it, and that block's own first.
+    row_max = block_max.amax(dim=1, keepdim=True)
+    blocks = torch.arange(n_blocks, device=device, dtype=torch.int64)
+    first_block = torch.where(block_max == row_max, blocks, n_blocks).amin(dim=1, keepdim=True)
+    best = block_argmax.gather(1, first_block).squeeze(1)
+    trained = targets != ignore_index
+    zero = log_z.new_zeros(())
+    nll = torch.where(trained, log_z - block_target.sum(dim=1), zero)
+    # -sum p log p = log Z - sum p * logit.
+    entropy = torch.where(trained, log_z - block_weighted.sum(dim=1) / sum_exp, zero)
+    correct = (best == targets) & trained
+    _softcap_grad_kernel[grid](
+        logits,
+        targets,
+        log_z,
+        logits.stride(0),
+        vocab,
+        ignore_index,
+        inv_cap,
+        float(cap),
+        BLOCK=_BLOCK,
+        num_warps=_NUM_WARPS,
+    )
+    return nll, correct, entropy
 
 
-def warm_softcap_head_kernels(device: torch.device, dtype: torch.dtype) -> None:
-    """Compile the row kernel so no rank compiles it mid-step."""
-    with torch.enable_grad():
-        hidden = torch.zeros((4, 64), device=device, dtype=dtype, requires_grad=True)
-        weight = torch.zeros((_BLOCK + 64, 64), device=device, dtype=dtype, requires_grad=True)
-        rows = torch.tensor([0, 2], device=device)
-        targets = torch.tensor([1, 5], device=device)
-        loss, _, _ = softcap_head_loss(hidden, weight, rows, targets, 30.0)
-        loss.backward()
+class SoftcapHeadCrossEntropy(torch.autograd.Function):
+    """``(summed cross-entropy, rows whose arg-max is the target, summed entropy)`` over the rows of ``hidden [N, H]``
+    whose int64 ``targets [N]`` are not ``ignore_index``, under the bias-free head ``weight [V, H]`` and
+    ``cap * tanh(logits / cap)``. ``rows`` indexes those rows. Both gradients are computed in the forward and scaled in
+    the backward."""
+
+    @staticmethod
+    def forward(ctx, hidden, weight, targets, rows, cap: float, ignore_index: int):
+        count = rows.shape[0]
+        # A GEMM-aligned row count, the inner dimension of the weight gradient's product; a padding row is ignored.
+        padded = -(-count // GEMM_ALIGNMENT) * GEMM_ALIGNMENT
+        kept = hidden.new_zeros((padded, hidden.shape[1]))
+        kept[:count] = hidden.index_select(0, rows)
+        kept_targets = targets.new_full((padded,), ignore_index)
+        kept_targets[:count] = targets.index_select(0, rows)
+        logits = torch.mm(kept, weight.t())
+        if padded:
+            nll, correct, entropy = _softcap_cross_entropy_(logits, kept_targets, cap, ignore_index)
+            loss, hits, entropy_sum = nll.sum(), correct.sum(), entropy.sum()
+        else:
+            loss = hidden.new_zeros((), dtype=torch.float32)
+            hits, entropy_sum = torch.zeros((), dtype=torch.int64, device=hidden.device), loss.clone()
+        need_hidden, need_weight = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        grad_kept = torch.mm(logits, weight) if need_hidden else None
+        grad_weight = torch.mm(logits.t(), kept) if need_weight else None
+        del logits
+        ctx.grads = (grad_kept, grad_weight)
+        ctx.rows, ctx.count, ctx.hidden_shape = rows, count, hidden.shape
+        ctx.mark_non_differentiable(hits, entropy_sum)
+        return loss, hits, entropy_sum
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad_loss, _grad_correct, _grad_entropy):
+        grad_kept, grad_weight = ctx.grads
+        ctx.grads = None
+        grad_hidden = None
+        if grad_kept is not None:
+            grad_hidden = grad_kept.new_zeros(ctx.hidden_shape)
+            grad_hidden.index_copy_(0, ctx.rows, _scaled(grad_kept[: ctx.count], grad_loss))
+        return (
+            grad_hidden,
+            None if grad_weight is None else _scaled(grad_weight, grad_loss),
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+def softcap_head_serves(hidden: torch.Tensor, weight: torch.Tensor) -> bool:
+    """Half-precision CUDA rows and a head weight of their dtype."""
+    return (
+        type(hidden) is torch.Tensor
+        and hidden.is_cuda
+        and hidden.dtype in _HALF_DTYPES
+        and weight.dtype == hidden.dtype
+        and weight.dim() == 2
+        and weight.shape[1] == hidden.shape[-1]
+    )
+
+
+def softcap_head_cross_entropy(
+    hidden: torch.Tensor, weight: torch.Tensor, targets: torch.Tensor, cap: float, ignore_index: int = -100
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    """See :class:`SoftcapHeadCrossEntropy`; also returns the number of trained rows (one host read)."""
+    rows = (targets != ignore_index).nonzero().squeeze(1)
+    loss, correct, entropy = SoftcapHeadCrossEntropy.apply(hidden, weight, targets, rows, float(cap), ignore_index)
+    return loss, correct, entropy, rows.shape[0]
+
+
+def warm_softcap_head(hidden_size: int, vocab: int, cap: float, dtype: torch.dtype, device: torch.device) -> None:
+    """Compile and load the node's kernels. Call with grad enabled; zeros, drawn from no generator. The kernels
+    specialize on nothing a vocabulary changes, so a small one compiles the binaries the model's runs."""
+    if dtype not in _HALF_DTYPES or device.type != "cuda":
+        return
+    vocab = min(vocab, 4 * _BLOCK)
+    hidden = torch.zeros((GEMM_ALIGNMENT, hidden_size), device=device, dtype=dtype, requires_grad=True)
+    weight = torch.zeros((vocab, hidden_size), device=device, dtype=dtype, requires_grad=True)
+    targets = torch.zeros(GEMM_ALIGNMENT, device=device, dtype=torch.long)
+    loss, _, _, _ = softcap_head_cross_entropy(hidden, weight, targets, cap)
+    torch.autograd.grad(loss, (hidden, weight))

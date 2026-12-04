@@ -392,10 +392,29 @@ class _ElasticBackend(DeepEPBackend):
         )
         return self._slice(grad_x)
 
+    @property
+    def wire_width(self) -> int:
+        """The padded width a producer may write its rows at (:meth:`accepts_wire_view`), or 0 where none is padded."""
+        return self._padded_hidden if self._needs_pad else 0
+
+    def accepts_wire_view(self, t: torch.Tensor) -> bool:
+        """Whether ``t`` is the leading ``hidden`` columns of rows laid out at the wire width, in storage that holds
+        every row's padding: such a tensor goes on the wire as it lies, without the padding copy. Its producer wrote
+        the padding columns as zeros, as the copy would."""
+        if not self._needs_pad or t.dim() != 2 or t.shape[-1] != self._d.hidden_dim or t.shape[0] == 0:
+            return False
+        if t.stride(1) != 1 or t.stride(0) != self._padded_hidden:
+            return False
+        needed = (t.storage_offset() + t.shape[0] * self._padded_hidden) * t.element_size()
+        return t.untyped_storage().nbytes() >= needed
+
     def _pad(self, t: torch.Tensor) -> torch.Tensor:
-        """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two)."""
+        """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two). A wire view
+        (:meth:`accepts_wire_view`) is widened in place."""
         if not self._needs_pad:
             return t
+        if self.accepts_wire_view(t):
+            return t.as_strided((t.shape[0], self._padded_hidden), (self._padded_hidden, 1))
         hidden = self._d.hidden_dim
         out = t.new_empty((*t.shape[:-1], self._padded_hidden))
         out[..., :hidden].copy_(t)

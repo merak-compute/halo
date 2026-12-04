@@ -26,9 +26,11 @@ def _splitmix64(x: int) -> int:
 
 
 @functools.cache
+@functools.cache
 def sr_param_index(name: str) -> int:
     """Hashes the name, as ranks can hold different parameter lists (an expert-TP rank owns a bias its partners do not)
-    and a replicated parameter must still round alike on every rank."""
+    and a replicated parameter must still round alike on every rank. Kept per name: every step asks for each of a
+    model's parameters again."""
     return int.from_bytes(hashlib.blake2b(name.encode(), digest_size=8).digest(), "little")
 
 
