@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 UPSTREAM_APPLY_ROTARY_POS_EMB = modeling_gemma4.apply_rotary_pos_emb
 UPSTREAM_CONDITIONAL_GENERATION_FORWARD = modeling_gemma4.Gemma4ForConditionalGeneration.forward
 UPSTREAM_DECODER_LAYER_FORWARD = modeling_gemma4.Gemma4TextDecoderLayer.forward
+UPSTREAM_ROUTER_FORWARD = modeling_gemma4.Gemma4TextRouter.forward
 
 # The loss arguments the fused head reproduces or that never reach the loss; any other leaves the call to transformers.
 _FUSED_HEAD_LOSS_KWARGS = frozenset({"num_items_in_batch", "return_token_accuracy", "use_token_scaling"})
@@ -68,6 +69,59 @@ def _apply_rotary_pos_emb(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
     if unsqueeze_dim == 2 and fused_rotary_serves(x, cos, sin) and fused_rotary_enabled():
         return fused_rotary(x, cos, sin)
     return UPSTREAM_APPLY_ROTARY_POS_EMB(x, cos, sin, unsqueeze_dim)
+
+
+def router_scale_gather_enabled() -> bool:
+    """``HALO_GEMMA4_ROUTER_SCALE_GATHER=1`` reads the router's per-expert scale through
+    :class:`_PerExpertScaleGather`; off, transformers' indexing, whose backward is an accumulating ``index_put_``."""
+    return env_flag("HALO_GEMMA4_ROUTER_SCALE_GATHER", False)
+
+
+# Tokens a router call must carry for the gather's own backward: under it the sorted ``index_put_`` is as cheap and
+# takes fewer launches (measured by agent-1 on 8x H200: +4 ms a step at 1,024 tokens a rank, -6 at 8,192).
+_ROUTER_SCALE_GATHER_MIN_TOKENS = 4096
+
+
+class _PerExpertScaleGather(torch.autograd.Function):
+    """``scale[index]`` for a vector ``scale`` ``[E]``: the same values forward. Backward, each expert's gradient is
+    the fp32 sum of its slots' through one product with the index's one-hot, where indexing's own backward sorts every
+    ``(token, slot)`` index and accumulates the sorted slots in the gradient's 16-bit dtype (0.4 ms a layer at 8,192
+    tokens a rank for 128 values). The same sum in another order and width, so the values differ in rounding."""
+
+    @staticmethod
+    def forward(ctx, scale, index):
+        ctx.save_for_backward(index)
+        ctx.experts = scale.shape[0]
+        return scale.index_select(0, index.reshape(-1)).view(index.shape)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad):
+        (index,) = ctx.saved_tensors
+        slots = index.reshape(1, -1)
+        experts = torch.arange(ctx.experts, device=slots.device).unsqueeze(1)
+        summed = torch.mv((experts == slots).to(torch.float32), grad.reshape(-1).to(torch.float32))
+        return summed.to(grad.dtype), None
+
+
+def _router_forward(self, hidden_states: torch.Tensor):
+    """transformers' forward op for op, with the per-expert scale read through :class:`_PerExpertScaleGather` on a
+    recorded CUDA call of :data:`_ROUTER_SCALE_GATHER_MIN_TOKENS` tokens or more."""
+    if not (
+        router_scale_gather_enabled()
+        and hidden_states.is_cuda
+        and torch.is_grad_enabled()
+        and hidden_states.shape[:-1].numel() >= _ROUTER_SCALE_GATHER_MIN_TOKENS
+    ):
+        return UPSTREAM_ROUTER_FORWARD(self, hidden_states)
+    hidden_states = self.norm(hidden_states)
+    hidden_states = hidden_states * self.scale * self.scalar_root_size
+    expert_scores = self.proj(hidden_states)
+    router_probabilities = nn.functional.softmax(expert_scores, dim=-1, dtype=torch.float32)
+    top_k_weights, top_k_index = torch.topk(router_probabilities, k=self.config.top_k_experts, dim=-1)
+    top_k_weights /= top_k_weights.sum(dim=-1, keepdim=True)
+    top_k_weights = top_k_weights * _PerExpertScaleGather.apply(self.per_expert_scale, top_k_index)
+    return router_probabilities, top_k_weights, top_k_index
 
 
 # One side stream per device for the dense MLP beside the routed experts' transport.
@@ -309,4 +363,6 @@ def apply_gemma4_patches() -> None:
     modeling_gemma4.apply_rotary_pos_emb = _apply_rotary_pos_emb
     modeling_gemma4.Gemma4ForConditionalGeneration.forward = _conditional_generation_forward
     patch_layer_forward(modeling_gemma4.Gemma4TextDecoderLayer, _decoder_layer_forward)
+    verify_upstream_parameters(UPSTREAM_ROUTER_FORWARD, ("self", "hidden_states"), "_router_forward")
+    modeling_gemma4.Gemma4TextRouter.forward = _router_forward
     register_kernel_warmup(_warm_gemma4_kernels)

@@ -23,6 +23,8 @@ from halo.models.attention.matmul_backward import (
     efficient_attention_matmul_backward,
     flash_attention_backward,
     flash_backward_usable,
+    flash_causal_attention,
+    flash_causal_attention_serves,
     is_plain_causal_mask,
     matmul_backward_enabled,
     matmul_backward_serves,
@@ -242,6 +244,28 @@ def _is_causal_window(attention_mask: torch.Tensor, window: int) -> bool:
                 cached = window
         setattr(attention_mask, _CAUSAL_WINDOW_ATTR, cached)
     return cached == window
+
+
+def _flash_forward_serves(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    window: int | None,
+    causal: bool,
+) -> bool:
+    """Whether a sliding layer's call is the plain causal window FlashAttention-2 runs both ways
+    (:func:`flash_causal_attention`): a causal call no longer than its window with no mask, or a boolean mask that is
+    that window on every row (no padding, no packed documents)."""
+    if not (window and window > 0 and flash_causal_attention_serves(query, key, value)):
+        return False
+    if attention_mask is None:
+        return bool(causal) and query.shape[-2] <= window
+    return (
+        attention_mask.dtype == torch.bool
+        and attention_mask.shape == (query.shape[0], 1, query.shape[-2], key.shape[-2])
+        and _is_causal_window(attention_mask, window)
+    )
 
 
 def _flash_window(
@@ -550,6 +574,12 @@ def flex_sliding_attention(
     ):
         causal = module.is_causal if is_causal is None else is_causal
         return _matmul_global_attention(query, key, value, attention_mask, scale, causal), None
+    if eligible and _flash_forward_serves(
+        query, key, value, attention_mask, sliding_window, module.is_causal if is_causal is None else is_causal
+    ):
+        # A sliding layer's plain causal window, whatever its length: FlashAttention-2 forward and backward.
+        window = sliding_window if sliding_window < query.shape[-2] else 0
+        return flash_causal_attention(query, key, value, scale, window), None
     if eligible and _flex_serves(module, query, key, value, attention_mask, sliding_window, scaling):
         block_masks = row_block_masks(attention_mask)
         if block_masks is not None:

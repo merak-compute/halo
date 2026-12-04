@@ -1,6 +1,7 @@
 """The trainer spine every distributed trainer composes before its TRL/HF base; each concern lives in a sibling
 module."""
 
+import gc
 import logging
 from typing import Any, ClassVar, Literal
 
@@ -21,7 +22,7 @@ from halo.distributed.parallelism_rules import (
     reject_custom_parallelism_under_accelerate,
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
-from halo.env import ep_defer_weight_grads
+from halo.env import ep_defer_reserve, ep_defer_weight_grads, gc_freeze_after_first_step
 from halo.kernels.grouped_mm import deferring_weight_grads
 from halo.model_loading.liger.dispatch import (
     sanitize_liger_config,
@@ -640,6 +641,7 @@ class DistributedTrainerMixin(
             free_retired_ep_buffers()
             return loss
         self._warn_once_on_thin_memory_margin()
+        self._freeze_long_lived_objects()
         self._keep_parameter_table(model)
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
@@ -661,6 +663,21 @@ class DistributedTrainerMixin(
             free_retired_ep_buffers()
         return loss
 
+    def _freeze_long_lived_objects(self) -> None:
+        """Once, as the second step starts: collect, then move every object alive (the model, the trainer, the imported
+        modules, the kernels the first step compiled) out of the garbage collector's reach. A full collection walks
+        every tracked object, over a million in a rank of a large run, for 0.3 to 0.5 s; each rank runs one whenever
+        its own counters say so, and every other rank waits for it at the next collective (8 such stalls in 300 steps of
+        Gemma 4 26B-A4B at ep8: 5% of the run at 1,024 tokens a rank). Frozen objects are never walked again;
+        what the steps allocate from here on still is. ``HALO_GC_FREEZE_AFTER_FIRST_STEP=0`` leaves the collector
+        as it is."""
+        if getattr(self, "_long_lived_frozen", False) or self.state.global_step < 1:
+            return
+        self._long_lived_frozen = True
+        if gc_freeze_after_first_step():
+            gc.collect()
+            gc.freeze()
+
     def _deferred_weight_grads(self) -> tuple[int, frozenset[int] | set[int]]:
         """This step's byte budget and parameters for :func:`deferring_weight_grads`: an EP run's experts, whose
         gradients the post-backward sweep is the first to read, within half the device memory the first step's peak
@@ -674,11 +691,18 @@ class DistributedTrainerMixin(
             or not ep_defer_weight_grads()
         ):
             return 0, frozenset()
-        if getattr(self, "_undeferred_peak_bytes", None) is None:
+        first = getattr(self, "_undeferred_peak_bytes", None) is None
+        if first:
             self._undeferred_peak_bytes = torch.cuda.max_memory_allocated()
         total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
         budget = (total - self._undeferred_peak_bytes) // 2 - _DEFERRED_WEIGHT_GRADS_MARGIN_BYTES
-        return min(_DEFERRED_WEIGHT_GRADS_MAX_BYTES, budget), self._get_sharded_expert_param_ids()
+        budget = min(_DEFERRED_WEIGHT_GRADS_MAX_BYTES, budget)
+        if first and budget > 0 and ep_defer_reserve():
+            # Once, what the scope may keep alive: the caching allocator then holds it as one free block to carve
+            # from, where growing its pool at whichever later step keeps a record amount alive stalls that step
+            # (150 to 400 ms, three times in 30 steps at 8,192 tokens a rank).
+            torch.empty(budget, dtype=torch.uint8, device=torch.cuda.current_device())
+        return budget, self._get_sharded_expert_param_ids()
 
     def _keep_parameter_table(self, model: nn.Module) -> None:
         """Keep ``model``'s :class:`ParameterTable` for the two walks transformers makes of its parameters after every

@@ -149,6 +149,19 @@ def ep_defer_weight_grads() -> bool:
     return env_flag("HALO_EP_DEFER_WEIGHT_GRADS", True)
 
 
+def gc_freeze_after_first_step() -> bool:
+    """Whether a distributed trainer freezes the objects alive after its first step out of the garbage collector's
+    walks (``halo/trainers/distributed_trainer.py``); ``HALO_GC_FREEZE_AFTER_FIRST_STEP=0`` leaves them in."""
+    return env_flag("HALO_GC_FREEZE_AFTER_FIRST_STEP", True)
+
+
+def ep_defer_reserve() -> bool:
+    """Whether the deferred weight gradients' byte budget is reserved in the device allocator once, at the first step
+    that defers (``halo/trainers/distributed_trainer.py``); ``HALO_EP_DEFER_RESERVE=0`` lets the pool grow as steps
+    need it."""
+    return env_flag("HALO_EP_DEFER_RESERVE", True)
+
+
 def ep_fold_expert_divide() -> bool:
     """Whether a single EP group's data-parallel divide of its expert gradients (by a power of two) rides the
     optimizer's deferred clip scale instead of a pass over them after every backward

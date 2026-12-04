@@ -381,6 +381,89 @@ def is_plain_causal_mask(mask: torch.Tensor) -> bool:
     return mask.dtype == torch.bool and mask.dim() == 4 and mask.shape[1] == 1 and _is_plain_causal(mask)
 
 
+def flash_forward_enabled() -> bool:
+    """Whether a sliding layer's plain causal window runs on FlashAttention-2 forward as well as backward (merged
+    from the fleet's j000117: 0.42 ms against 1.35 a layer at 8x1,024 tokens on an H200, 0.54 against 1.10 at
+    2x4,096, the same error against fp64). ``HALO_ATTN_FLASH_FORWARD=0`` keeps the stock forward kernels
+    (mem-efficient SDPA, FlexAttention) under FlashAttention-2's backward, and with them the stock forward's bits:
+    the two forwards differ in rounding (2e-3 relative in bf16), which moves the step-1 loss in its last digits."""
+    return env_flag("HALO_ATTN_FLASH_FORWARD", True)
+
+
+def _flash_forward_available() -> bool:
+    try:
+        return torch.ops.aten._flash_attention_forward is not None
+    except (AttributeError, RuntimeError):
+        return False
+
+
+class _FlashCausalAttention(torch.autograd.Function):
+    """Causal attention on torch's FlashAttention-2 kernels both ways, for ``q`` ``[B, H, S, D]`` and ``k``, ``v``
+    ``[B, KV, S, D]`` of one half dtype with ``D`` at most 256: each query sees itself and the ``window - 1`` keys
+    before it (every earlier key at ``window`` 0). The operands are read as the model lays them (transposed views of
+    ``[B, S, heads, D]``), grouped KV heads without the repeat. Not the stock kernels' rounding: the output differs
+    from mem-efficient SDPA's and FlexAttention's in the last bits (about 1e-3 relative in bf16)."""
+
+    @staticmethod
+    def forward(ctx, query, key, value, scale: float, window: int):
+        q, k, v = (states.transpose(1, 2).contiguous() for states in (query, key, value))
+        out, lse, _, _, _ = torch.ops.aten._flash_attention_forward(
+            q,
+            k,
+            v,
+            None,
+            None,
+            q.shape[1],
+            k.shape[1],
+            0.0,
+            True,
+            False,
+            scale=scale,
+            window_size_left=window - 1 if window else -1,
+            window_size_right=0,
+        )
+        ctx.save_for_backward(query, key, value, out, lse)
+        ctx.scale, ctx.window = scale, window
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad):
+        query, key, value, out, lse = ctx.saved_tensors
+        return (*flash_attention_backward(grad, query, key, value, out, lse, ctx.scale, ctx.window), None, None)
+
+
+def flash_causal_attention_serves(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> bool:
+    """Whether :class:`_FlashCausalAttention` takes operands of these shapes and dtypes: CUDA self-attention of one
+    half dtype (as autocast would leave it) and one head width FlashAttention-2 runs, whole KV groups."""
+    if not (
+        flash_forward_enabled()
+        and query.is_cuda
+        and type(query) is type(key) is type(value) is torch.Tensor
+        and query.dim() == key.dim() == value.dim() == 4
+        and query.dtype == key.dtype == value.dtype
+        and query.dtype in _HALF_DTYPES
+        and key.shape == value.shape
+        and query.shape[-1] == key.shape[-1]
+        and query.shape[-1] % GEMM_ALIGNMENT == 0
+        and query.shape[-2] == key.shape[-2] > 1
+        and query.shape[1] % key.shape[1] == 0
+        and flash_backward_usable(query.shape[-1])
+        and _flash_forward_available()
+    ):
+        return False
+    device_type = query.device.type
+    return not torch.is_autocast_enabled(device_type) or torch.get_autocast_dtype(device_type) == query.dtype
+
+
+def flash_causal_attention(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, scale: float, window: int = 0
+) -> torch.Tensor:
+    """See :class:`_FlashCausalAttention`. Returns ``[B, S, H, D]``."""
+    with torch.autocast(query.device.type, enabled=False):
+        return _FlashCausalAttention.apply(query, key, value, float(scale), int(window))
+
+
 def _flash_backward_serves(query: torch.Tensor, mask: torch.Tensor | None, causal: bool) -> bool:
     """A plain causal call at a head width FlashAttention-2 takes, outside deterministic mode."""
     if not flash_backward_usable(query.shape[-1]):
