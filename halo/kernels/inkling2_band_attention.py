@@ -636,7 +636,7 @@ def _far_backward(q, k, v, d_out, out, lse, scale, extent):
 
 class _BandAttention(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, k, v, rel_states, proj, sinks, scale, window, far, stash):
+    def forward(ctx, q, k, v, rel_states, proj, sinks, scale, window, far, stash, hold):
         """``q`` ``[B, S, H, D]``, ``k``/``v`` ``[B, S, KV, D]``, the relative logits ``rel_states @ proj``
         (``[B, S, H, R] @ [R, E]``), ``sinks`` ``[B, S, H]``. The ``[B, S, H, E]`` logits are rebuilt in the backward
         rather than held. ``stash`` (a dict) carries a checkpointed call's output from its first pass to its recompute,
@@ -664,6 +664,8 @@ class _BandAttention(torch.autograd.Function):
             far_weight = torch.exp(lse_far - lse[:, :, extent:]).transpose(1, 2).unsqueeze(-1)
             merged[:, extent:] += out_far.float() * far_weight
             out = merged.to(q.dtype)
+        # ``hold``: the backward reads these logits instead of building them again (a step with room for them).
+        ctx.held_bias = bias if hold else None
         del bias
         if stash is not None and not torch.is_grad_enabled():
             stash["band"] = (out, lse)
@@ -676,7 +678,10 @@ class _BandAttention(torch.autograd.Function):
         q, k, v, rel_states, proj, sinks, out, lse = ctx.saved_tensors
         scale, window, use_far = ctx.meta
         d_out = d_out.contiguous()
-        bias = _relative_logits(rel_states, proj)
+        bias = getattr(ctx, "held_bias", None)
+        ctx.held_bias = None
+        if bias is None:
+            bias = _relative_logits(rel_states, proj)
         delta, d_sink = _delta_and_sink_grad(d_out, out, lse, sinks)
         dq, dk, dv, dbias = _band_backward(q, k, v, bias, d_out, lse, delta, scale, window)
         del bias
@@ -695,7 +700,7 @@ class _BandAttention(torch.autograd.Function):
         d_proj = None
         if ctx.needs_input_grad[4]:
             d_proj = rel_states.reshape(-1, rel_states.shape[-1]).t() @ dbias.reshape(-1, dbias.shape[-1])
-        return dq, dk, dv, d_rel, d_proj, d_sink, None, None, None, None
+        return dq, dk, dv, d_rel, d_proj, d_sink, None, None, None, None, None
 
 
 def band_attention(
@@ -709,6 +714,7 @@ def band_attention(
     window: int,
     full: bool,
     stash: dict | None = None,
+    hold: bool = False,
 ) -> torch.Tensor:
     """``[B, S, H, D]``: the band (distances below ``window``, which is the bias extent) with the relative logits
     ``rel_states @ proj`` (``[B, S, H, R] @ [R, E]``), the far part (``full``) without, and the sink, in one softmax.
@@ -716,7 +722,9 @@ def band_attention(
     slot, filled by its no-grad first pass and taken by its recompute."""
     if proj.shape[-1] != window:
         raise ValueError(f"the band covers the bias extent: window {window}, extent {proj.shape[-1]}")
-    return _BandAttention.apply(q, k, v, rel_states, proj, sinks, float(scale), int(window), bool(full), stash)
+    return _BandAttention.apply(
+        q, k, v, rel_states, proj, sinks, float(scale), int(window), bool(full), stash, bool(hold)
+    )
 
 
 def head_dim_supported(dim: int) -> bool:

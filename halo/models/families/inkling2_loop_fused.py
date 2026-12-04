@@ -61,9 +61,10 @@ _WARM_UP: list[threading.Thread] = []
 def _kernels():
     from halo.kernels import inkling2_loop_fused  # noqa: PLC0415 - Triton loads with the first fused call
 
-    if _WARM_UP and _WARM_UP[0].is_alive() and threading.current_thread() is not _WARM_UP[0]:
-        # The first fused call waits for the warm-up rather than compile a kernel it is half way through.
-        _WARM_UP[0].join()
+    for thread in _WARM_UP:
+        if thread.is_alive() and threading.current_thread() not in _WARM_UP:
+            # The first fused call waits for the warm-up rather than compile a kernel it is half way through.
+            thread.join()
     return inkling2_loop_fused
 
 
@@ -201,11 +202,13 @@ def _warm_jobs(text, device: torch.device) -> list:
     return [expert_gemm, swiglu, residuals, convolutions, head_norms, gates, band, moe_tail, head]
 
 
-def _warm(text, device: torch.device) -> None:
+def _warm(text, device: torch.device, part: int) -> None:
+    """Part 0: the expert GEMMs; part 1: everything else (two threads: their compiles overlap)."""
     started = time.perf_counter()
     try:
         with torch.cuda.device(device):
-            for job in _warm_jobs(text, device):
+            jobs = _warm_jobs(text, device)
+            for job in jobs[:1] if part == 0 else jobs[1:]:
                 try:
                     job()
                 except Exception as error:  # noqa: BLE001 - a failed warm-up leaves the compile to the first call
@@ -214,7 +217,7 @@ def _warm(text, device: torch.device) -> None:
     except Exception as error:  # noqa: BLE001 - as above
         logger.info(f"Inkling-2-Mini fused warm-up skipped: {type(error).__name__}: {error}")
         return
-    logger.info(f"Inkling-2-Mini fused kernels compiled in {time.perf_counter() - started:.1f} s")
+    logger.info(f"Inkling-2-Mini fused kernels (part {part}) compiled in {time.perf_counter() - started:.1f} s")
 
 
 def start_inkling2_loop_fused_warm_up(config) -> None:
@@ -226,9 +229,10 @@ def start_inkling2_loop_fused_warm_up(config) -> None:
     if getattr(text, "model_type", None) != "inkling2_loop_text":
         return
     device = torch.device("cuda", torch.cuda.current_device())
-    thread = threading.Thread(target=_warm, args=(text, device), daemon=True, name="inkling2-fused-warm-up")
-    _WARM_UP.append(thread)
-    thread.start()
+    for part in (1, 0):
+        thread = threading.Thread(target=_warm, args=(text, device, part), daemon=True, name="inkling2-fused-warm-up")
+        _WARM_UP.append(thread)
+        thread.start()
 
 
 def _frozen(module: torch.nn.Module, params) -> bool:
@@ -640,6 +644,7 @@ def _attention(attn, q_in, k_in, v_in, attention_mask, position_ids, extra):
             rel.rel_extent,
             full,
             stash,
+            _HOLD[0],
         )
         out = out.reshape(batch, length, -1)
         return _output_projection(attn.o_proj.linear, k.gated_output(out, gate))
@@ -876,8 +881,9 @@ class _CheckpointPlan:
     measurement did not finish keeps its last plan, or none."""
 
     # Left free of the allocator's peak: other allocations, the allocator's own slack and the optimizer's first step.
-    _MARGIN_BYTES = 6 << 30
-    _MARGIN_FRACTION = 0.03
+    # (6 GiB + 3% stopped 16384x1 and 2048x8 at 45 of 48 calls; 2 GiB + 1.5% is confirmed at every scored point.)
+    _MARGIN_BYTES = 2 << 30
+    _MARGIN_FRACTION = 0.015
     # Over the measured call in the first plan, which costs every kept call as that one.
     _FIRST_FACTOR = 1.15
     # Over the largest measured call of a kind, for calls of that kind the second step did not keep.
@@ -895,6 +901,8 @@ class _CheckpointPlan:
         self.first_details: dict[tuple[int, int], tuple] = {}
         self.kinds: list[tuple[bool, bool]] = []
         self.measure: dict | None = None
+        # Device memory the final plan leaves unused (estimated), per (batch, length).
+        self.spare: dict[tuple[int, int], int] = {}
 
     def begin(self, layer, hidden: torch.Tensor) -> None:
         config = layer.self_attn.config
@@ -955,6 +963,7 @@ class _CheckpointPlan:
             self.first_details[tokens] = self.details[tokens]
             if keep == 0 or keep == self.total:
                 self.final.add(tokens)
+                self.spare[tokens] = int(budget - peak - keep * extra)
         else:
             first = self.total - self.keep
             if len(self.kinds) < self.total or any(index not in deltas for index in range(first, self.total)):
@@ -975,6 +984,7 @@ class _CheckpointPlan:
                 keep = max(0, keep - 1)
             self.plans[tokens] = keep
             self.final.add(tokens)
+            self.spare[tokens] = int(room)
             self.details[tokens] = ("final", keep, fallback, peak, budget)
         logger.info(
             f"Inkling-2-Mini checkpoint plan at batch x length {tokens}: {self.plans[tokens]} of {self.total} decoder "
@@ -989,6 +999,18 @@ _PLAN = _CheckpointPlan()
 # reads (mixed attention and MLP inputs, messages) unheld and rebuild them, bit for bit, in the backward.
 _LEAN = [False]
 _LEAN_MIN_TOKENS = 4096
+# Whether the kept call running now holds its band attention's relative logits from the forward to the backward
+# (instead of building them again): on steps whose plan keeps every call and leaves 1.5x the room for them.
+_HOLD = [False]
+
+
+def _holds_bias(layer, hidden) -> bool:
+    key = _PLAN.tokens
+    if key not in _PLAN.final or _PLAN.plans.get(key) != _PLAN.total or not isinstance(hidden, torch.Tensor):
+        return False
+    attn = layer.self_attn
+    per_call = hidden.shape[0] * hidden.shape[1] * attn.num_heads * (attn.relative_position_bias.proj.shape[-1] + 128)
+    return _PLAN.spare.get(key, 0) >= 1.5 * _PLAN.total * per_call * 2
 _MESSAGE_SOURCE_ATTR = "_halo_message_source"
 
 
@@ -1017,10 +1039,12 @@ def _planned_forward(inner):
                 and hidden.shape[0] * hidden.shape[1] > _LEAN_MIN_TOKENS
             )
             previous, _LEAN[0] = _LEAN[0], lean
+            held, _HOLD[0] = _HOLD[0], _holds_bias(self, hidden)
             try:
                 out = inner(self, *args, **kwargs)
             finally:
                 _LEAN[0] = previous
+                _HOLD[0] = held
         else:
             out = self._gradient_checkpointing_func(functools.partial(inner, self, **kwargs), *args)
         if measuring:
