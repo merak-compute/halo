@@ -570,7 +570,10 @@ def _sheared_rel_grad_fast_kernel(
     table = Table + residue * (R * EP)
     cols = tl.arange(0, BE)
     acc = tl.zeros([BQ, R], tl.float32)
-    for i in range(0, E + BE, BE):
+    # A block of distances past the group's last query holds no gradient (every cell of it is selected away below):
+    # not read. At 1,024-token rows that is a third of the blocks.
+    stop = tl.minimum(E + BE, q_first + 8 * (BQ - 1) - aligned + BE + 1)
+    for i in range(0, stop, BE):
         e0 = aligned - BE + i
         offs_e = e0 + cols
         ok = (offs_e[None, :] >= 0) & (offs_e[None, :] < E) & (offs_e[None, :] <= offs_q[:, None])

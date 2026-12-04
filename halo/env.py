@@ -123,6 +123,18 @@ def weight_sync_gather_ahead() -> int:
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
 
 
+def batch_fetch_ahead_enabled() -> bool:
+    """Whether a trainer draws the next optimizer step's first batch once the current step's last backward is
+    launched (the same batches in the same order), instead of between the steps, where the device waits for it."""
+    return env_flag("HALO_BATCH_FETCH_AHEAD", True)
+
+
+def deferred_progress_enabled() -> bool:
+    """Whether transformers' progress bar updates and writes its log line while the device runs the next step
+    (the same output, a fraction of a step later), instead of between the steps."""
+    return env_flag("HALO_DEFERRED_PROGRESS", True)
+
+
 def inkling2_fused_enabled() -> bool:
     """Whether Inkling-2-Mini's decoder layers run their per-token elementwise chains as the fused kernels of
     ``halo/kernels/inkling2_loop_fused.py`` (``halo/models/families/inkling2_loop_fused.py``)."""
@@ -227,6 +239,12 @@ def inkling2_cuda_graphs_enabled() -> bool:
     """Whether Inkling-2-Mini's embedding and decoder run as captured CUDA graphs (forward and backward) at a short,
     unpadded shape whose decoder calls all keep their activations (``halo/models/families/inkling2_loop_fused.py``)."""
     return env_flag("HALO_INKLING2_CUDA_GRAPHS", True)
+
+
+def inkling2_split_expert_gemm_enabled() -> bool:
+    """Whether Inkling-2-Mini's grouped expert GEMMs above 4,096 tokens sort the routed rows with the large experts
+    first and run those in torch's grouped GEMM, the small ones in Halo's (``halo/kernels/inkling2_expert_gemm.py``)."""
+    return env_flag("HALO_INKLING2_SPLIT_EXPERT_GEMM", True)
 
 
 def inkling2_checkpoint_plan_enabled() -> bool:

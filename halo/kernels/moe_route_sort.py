@@ -54,6 +54,54 @@ def _histogram_kernel(
     tl.store(hist_ptr + tl.program_id(0).to(tl.int64) * E_PAD + tl.arange(0, E_PAD), counts)
 
 
+# Set by a caller whose grouped GEMMs take the split order (halo.kernels.inkling2_expert_gemm): the experts with at
+# least this many slots first, in expert order, then the others, in expert order; 0 for the plain expert order.
+SPLIT_BELOW: list = [0]
+# On the ``offs`` of a split sort: int32 ``[3 * experts + 1]``. First ``experts + 1`` values: the first row of the
+# small experts' part, then each expert's end within it (a large expert's is the end before it). ``offs`` itself then
+# holds the large experts' ends (a small expert's is the end before it), so each array is the group ends of one part
+# with the other's groups empty. Then every expert's own first row (``experts`` values) and end (``experts``).
+SMALL_ENDS_ATTR = "_halo_small_ends"
+
+
+@triton.jit(do_not_specialize=["n_blocks", "n_valid", "split_below"])
+def _split_scan_kernel(
+    hist_ptr, offs_ptr, shift_ptr, ok_ptr, small_ptr, n_blocks, n_local, n_valid, split_below,
+    E_PAD: tl.constexpr, CHUNK: tl.constexpr,
+):
+    # _scan_kernel for the split order (SPLIT_BELOW): offs[e] = the end of expert e's group among the large experts,
+    # small[0] = the first row of the small experts, small[1 + e] = the end of expert e's group among them.
+    e = tl.arange(0, E_PAD)
+    totals = tl.zeros((E_PAD,), dtype=tl.int32)
+    for b0 in range(0, n_blocks, CHUNK):
+        b = b0 + tl.arange(0, CHUNK)
+        h = tl.load(hist_ptr + b[:, None] * E_PAD + e[None, :], mask=(b < n_blocks)[:, None], other=0)
+        totals += tl.sum(h, axis=0)
+    large = totals >= split_below
+    large_totals = tl.where(large, totals, 0)
+    large_end = tl.cumsum(large_totals, axis=0)
+    first_small = tl.sum(large_totals, axis=0)
+    small_end = first_small + tl.cumsum(totals - large_totals, axis=0)
+    end = tl.where(large, large_end, small_end)
+    tl.store(offs_ptr + e, large_end, mask=e < n_local)
+    tl.store(small_ptr + e, tl.zeros_like(totals) + first_small, mask=e == 0)
+    tl.store(small_ptr + 1 + e, small_end, mask=e < n_local)
+    running = end - totals
+    # Every expert's own first row and end in this order, for a reader that takes both parts at once.
+    tl.store(small_ptr + (n_local + 1) + e, running, mask=e < n_local)
+    tl.store(small_ptr + (2 * n_local + 1) + e, end, mask=e < n_local)
+    for b0 in range(0, n_blocks, CHUNK):
+        b = b0 + tl.arange(0, CHUNK)
+        tile = b[:, None] * E_PAD + e[None, :]
+        in_range = (b < n_blocks)[:, None]
+        h = tl.load(hist_ptr + tile, mask=in_range, other=0)
+        block_start = running[None, :] + tl.cumsum(h, axis=0) - h
+        first_in_block = tl.cumsum(h, axis=1) - h
+        tl.store(shift_ptr + tile, block_start - first_in_block, mask=in_range)
+        running += tl.sum(h, axis=0)
+    tl.store(ok_ptr, (tl.sum(totals, axis=0) == n_valid).to(tl.int32))
+
+
 @triton.jit(do_not_specialize=["n_blocks", "n_valid"])
 def _scan_kernel(
     hist_ptr, offs_ptr, shift_ptr, ok_ptr, n_blocks, n_local, n_valid, E_PAD: tl.constexpr, CHUNK: tl.constexpr
@@ -150,10 +198,19 @@ class _CountingSort(torch.autograd.Function):
         sorted_expert_ids = torch.empty(n_valid, dtype=experts.dtype, device=device)
         inv_map = torch.empty((n_rows, top_k), dtype=torch.long, device=device)
         block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": rows, "E_PAD": e_pad}
-        _histogram_kernel[(n_blocks,)](experts, hist, n_rows, num_local_experts, **block)
-        _scan_kernel[(1,)](
-            hist, offs, shift, ok, n_blocks, num_local_experts, n_valid, E_PAD=e_pad, CHUNK=max(1, _SCAN_TILE // e_pad)
+        split_below = int(SPLIT_BELOW[0])
+        small_ends = (
+            torch.empty(3 * num_local_experts + 1, dtype=torch.int32, device=device) if split_below > 0 else None
         )
+        _histogram_kernel[(n_blocks,)](experts, hist, n_rows, num_local_experts, **block)
+        chunk = max(1, _SCAN_TILE // e_pad)
+        if small_ends is not None:
+            _split_scan_kernel[(1,)](
+                hist, offs, shift, ok, small_ends, n_blocks, num_local_experts, n_valid, split_below, E_PAD=e_pad,
+                CHUNK=chunk,
+            )
+        else:
+            _scan_kernel[(1,)](hist, offs, shift, ok, n_blocks, num_local_experts, n_valid, E_PAD=e_pad, CHUNK=chunk)
         # Before the placement, as a wrong total would write past the outputs the counts sized or leave them short.
         torch._assert_async(ok, NONLOCAL_EXPERT_ID_MESSAGE if counts is None else RECEIVE_COUNTS_DISAGREE)
         _place_kernel[(n_blocks,)](
@@ -173,13 +230,16 @@ class _CountingSort(torch.autograd.Function):
         )
         ctx.save_for_backward(dest)
         ctx.weights_shape = weights.shape
-        ctx.mark_non_differentiable(sorted_token_idx, sorted_expert_ids, offs, inv_map)
         # The integer outputs take no gradient; materialized, each would cost a zero-fill in every backward.
         ctx.set_materialize_grads(False)
+        if small_ends is not None:
+            ctx.mark_non_differentiable(sorted_token_idx, sorted_expert_ids, offs, inv_map, small_ends)
+            return sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map, small_ends
+        ctx.mark_non_differentiable(sorted_token_idx, sorted_expert_ids, offs, inv_map)
         return sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map
 
     @staticmethod
-    def backward(ctx, _token_grad, sorted_weights_grad, _expert_grad, _offs_grad, _inv_map_grad):
+    def backward(ctx, _token_grad, sorted_weights_grad, _expert_grad, _offs_grad, _inv_map_grad, *_small_grad):
         if sorted_weights_grad is None:
             return None, None, None, None
         (dest,) = ctx.saved_tensors
@@ -195,7 +255,10 @@ class _CountingSort(torch.autograd.Function):
 def _counting_sort(
     experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
 ):
-    return _CountingSort.apply(weights, experts, num_local_experts, counts)
+    out = _CountingSort.apply(weights, experts, num_local_experts, counts)
+    if len(out) == 6:
+        setattr(out[3], SMALL_ENDS_ATTR, out[5])
+    return out[:5]
 
 
 def _argsort_routing(

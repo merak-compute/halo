@@ -178,11 +178,13 @@ def _weighted_gather_kernel(g_ptr, idx_ptr, w_ptr, out_ptr, rows_total, H: tl.co
 
 class _FrozenMoETail(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, gate_up, down, offs, weights, sorted_token_idx, inv_map, gate_cap, up_cap, stash):
+    def forward(ctx, gate_up, down, offs, weights, sorted_token_idx, inv_map, gate_cap, up_cap, stash, small):
         from halo.kernels.inkling2_expert_gemm import forward_mm  # noqa: PLC0415
         from halo.kernels.moe_permute import gather_reduce_rows  # noqa: PLC0415
 
         offs = offs.to(torch.int32)
+        # A split sort's small ends (halo.kernels.inkling2_expert_gemm.small_ends), for both grouped GEMMs.
+        ctx.small = small
         weights = weights.contiguous()
         recorded = stash.pop("moe", None) if stash is not None else None
         if recorded is not None:
@@ -195,7 +197,7 @@ class _FrozenMoETail(torch.autograd.Function):
                 _swiglu_fwd_kernel[(triton.cdiv(total, _ELEMENTWISE_BLOCK),)](
                     gate_up, activation, total, m, gate_cap, up_cap, BLOCK=_ELEMENTWISE_BLOCK, num_warps=4
                 )
-            out = gather_reduce_rows(forward_mm(activation, down, offs).contiguous(), inv_map, weights)
+            out = gather_reduce_rows(forward_mm(activation, down, offs, small=small).contiguous(), inv_map, weights)
             if stash is not None and not torch.is_grad_enabled():
                 stash["moe"] = out
         ctx.save_for_backward(gate_up, down, offs, weights, sorted_token_idx.contiguous())
@@ -224,13 +226,13 @@ class _FrozenMoETail(torch.autograd.Function):
                 _weighted_gather_kernel[(rows, triton.cdiv(hidden, 1024))](
                     grad_out, sorted_token_idx, weights, weighted, rows, H=hidden, BLOCK=1024, num_warps=4
                 )
-            grad_activation = backward_mm(weighted, down, offs)
+            grad_activation = backward_mm(weighted, down, offs, ctx.small)
             del weighted
             _moe_tail_bwd_kernel[(triton.cdiv(rows, 8),)](
                 gate_up, grad_activation, weights, d_gate_up, d_weights, rows, M=m, GATE_CAP=gate_cap,
                 UP_CAP=up_cap, ROWS=8, BLOCK=128, num_warps=4,
             )
-        return d_gate_up, None, None, d_weights.to(weights.dtype), None, None, None, None, None
+        return d_gate_up, None, None, d_weights.to(weights.dtype), None, None, None, None, None, None
 
 
 def frozen_moe_tail(gate_up, down, offs, weights, sorted_token_idx, inv_map, gate_cap, up_cap, stash=None):
@@ -239,8 +241,11 @@ def frozen_moe_tail(gate_up, down, offs, weights, sorted_token_idx, inv_map, gat
     and weighted unpermute it replaces, bit for bit. Holds only ``gate_up`` for the backward, which takes the routing
     weights' gradient ``<grad_out @ down.T, activation>`` from the transposed GEMM it runs anyway. ``down`` frozen.
     ``stash``: a checkpointed call's slot; the recompute takes the first pass's output and runs none of the three."""
+    from halo.kernels.inkling2_expert_gemm import small_ends  # noqa: PLC0415
+
     return _FrozenMoETail.apply(
-        gate_up, down, offs, weights, sorted_token_idx, inv_map, float(gate_cap), float(up_cap), stash
+        gate_up, down, offs, weights, sorted_token_idx, inv_map, float(gate_cap), float(up_cap), stash,
+        small_ends(offs),
     )
 
 

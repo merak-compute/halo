@@ -1540,11 +1540,40 @@ def _gathers_in_gemm(layer, tokens: torch.Tensor, experts: torch.Tensor, output_
     weight = getattr(layer, "gate_up_proj", None)
     if not isinstance(weight, torch.Tensor) or weight.requires_grad or tokens.dim() != 2:
         return False
-    if not (weight.dtype == output_dtype == tokens.dtype) or experts.numel() > _EXPERT_GEMM_MAX_ROWS:
+    if not (weight.dtype == output_dtype == tokens.dtype):
         return False
     from halo.kernels import inkling2_expert_gemm as expert_gemm  # noqa: PLC0415
 
-    return experts.numel() <= expert_gemm.FWD_MAX_ROWS and expert_gemm.covers(tokens, weight)
+    if not expert_gemm.covers(tokens, weight):
+        return False
+    if experts.numel() <= min(expert_gemm.FWD_MAX_ROWS, _EXPERT_GEMM_MAX_ROWS):
+        return True
+    # Above it only a split sort's gate/up GEMM reads in place (inkling2_expert_gemm.SPLIT_READS_IN_PLACE).
+    return expert_gemm.SPLIT_READS_IN_PLACE and _splits_gemm(layer, tokens, experts, output_dtype, recv_counts)
+
+
+def _splits_gemm(layer, tokens: torch.Tensor, experts: torch.Tensor, output_dtype, recv_counts) -> bool:
+    """Whether the call's routed rows are sorted in the split order (large experts first) for its grouped GEMMs:
+    one process, the fused [gate | up] layout over frozen bf16 banks with no expert LoRA or low-precision path, so
+    every grouped GEMM of the call is ``_expert_base_proj``'s hook or the frozen tail, which know the order."""
+    if not inkling2_fused_enabled():
+        return False
+    if recv_counts is not None or getattr(layer, "ep_size", 1) > 1 or not getattr(layer, "_use_grouped_mm", False):
+        return False
+    if getattr(layer, "_lowp", None) is not None or not getattr(layer, "_stores_fused_glu", False):
+        return False
+    if getattr(layer, "_expert_adapters_enabled", False) and getattr(layer, "_expert_lora_attrs", None):
+        return False
+    if tokens.dtype != output_dtype or type(layer)._expert_base_proj is not _EXPERT_BASE_PROJ[0]:
+        return False
+    from halo.kernels import inkling2_expert_gemm as expert_gemm  # noqa: PLC0415
+
+    banks = [getattr(layer, "gate_up_proj", None), getattr(layer, "down_proj", None)]
+    return expert_gemm.splits(tokens, experts.numel(), banks)
+
+
+# ``_expert_base_proj`` as _install_expert_gemm left it: a subclass that overrides it keeps the plain sort.
+_EXPERT_BASE_PROJ: list = [None]
 
 
 def _install_moe_tail(ep_cls) -> None:
@@ -1554,7 +1583,7 @@ def _install_moe_tail(ep_cls) -> None:
 
     @functools.wraps(upstream)
     def _compute_experts_grouped(self, tokens, experts, weights, output_dtype, *, recv_counts):
-        from halo.kernels import moe_permute  # noqa: PLC0415
+        from halo.kernels import moe_permute, moe_route_sort  # noqa: PLC0415
 
         # The tokens have two readers, the router's logits and the sort's gather, and both nodes run in every
         # backward (the experts' output needs the routed rows and the routing weights): the first leaves its
@@ -1567,9 +1596,15 @@ def _install_moe_tail(ep_cls) -> None:
         defer = _gathers_in_gemm(self, tokens, experts, output_dtype, recv_counts)
         # ``defer``: the sort's gather leaves its output unwritten, the [gate | up] GEMM reads the rows in place.
         moe_permute.DEFER_GATHER[0] = defer
+        if _splits_gemm(self, tokens, experts, output_dtype, recv_counts):
+            from halo.kernels.inkling2_expert_gemm import SPLIT_BELOW  # noqa: PLC0415
+
+            # The sort puts the large experts first: see inkling2_expert_gemm.SPLIT_BELOW.
+            moe_route_sort.SPLIT_BELOW[0] = SPLIT_BELOW
         try:
             out = _grouped(self, tokens, experts, weights, output_dtype, recv_counts)
         finally:
+            moe_route_sort.SPLIT_BELOW[0] = 0
             moe_permute.DEFER_GATHER[0] = False
             if defer:
                 moe_permute.materialize_gather(None)
@@ -1639,11 +1674,19 @@ def _install_expert_gemm(ep_cls) -> None:
 
     @functools.wraps(upstream)
     def _expert_base_proj(self, x, weight_attr, offs, out_dtype):
-        from halo.kernels import moe_permute  # noqa: PLC0415
+        from halo.kernels import moe_permute, moe_route_sort  # noqa: PLC0415
 
         weight = getattr(self, weight_attr, None)
         # The routed rows of a deferred gather (see _gathers_in_gemm): read in place by the kernel.
         source = moe_permute.deferred_gather(x)
+        if offs is not None and getattr(offs, moe_route_sort.SMALL_ENDS_ATTR, None) is not None:
+            # A split sort (see _splits_gemm, which checked the bank): only this module's GEMMs know its order.
+            from halo.kernels import inkling2_expert_gemm as expert_gemm  # noqa: PLC0415
+
+            out = expert_gemm.frozen_grouped_mm(x, weight, offs, source)
+            if source is not None:
+                moe_permute.materialize_gather(None)
+            return out
         if _expert_gemm_covers(self, x, weight, offs, out_dtype):
             from halo.kernels import inkling2_expert_gemm as expert_gemm  # noqa: PLC0415
 
@@ -1658,6 +1701,7 @@ def _install_expert_gemm(ep_cls) -> None:
 
     setattr(_expert_base_proj, _MARK, True)
     ep_cls._expert_base_proj = _expert_base_proj
+    _EXPERT_BASE_PROJ[0] = _expert_base_proj
 
 
 # Rows from which the router's top-k runs in Halo's kernel (0.106 -> 0.016 ms at 16,384 rows, 0.030 -> 0.017 at
@@ -1849,6 +1893,7 @@ def _release_graphs() -> None:
         torch.cuda.reset_peak_memory_stats()
 
 
+
 def _graphed_stack(model, input_ids, kwargs):
     """A graphed ``input_ids -> last hidden state`` for this batch, or None for the eager forward. Only for a shape
     whose checkpoint plan keeps every decoder call (no checkpoint to replay), a step bound by the host (few tokens),
@@ -1964,12 +2009,13 @@ def _head_forward(upstream):
         shift_labels = kwargs.pop("shift_labels", None)
         num_items_in_batch = kwargs.pop("num_items_in_batch", None)
         padded_head = shift_labels is None and num_items_in_batch is None and inkling2_padded_head_enabled()
-        targets = None
+        targets = count = None
         if padded_head:
-            from halo.kernels.inkling2_padded_head import head_targets  # noqa: PLC0415
+            from halo.kernels.inkling2_padded_head import head_count, head_targets  # noqa: PLC0415
 
-            # Its host read-back happens before the decoder is queued, not between the decoder and the head.
-            targets = head_targets(labels)
+            # Its host read-back happens before the decoder is queued, not between the decoder and the head; what
+            # else the targets take is queued behind the decoder's launch.
+            count = head_count(labels)
         graphed = _graphed_stack(self, input_ids, kwargs) if pixel_values is None else None
         if graphed is not None:
             hidden = graphed(input_ids)
@@ -1986,6 +2032,7 @@ def _head_forward(upstream):
         if padded_head:
             from halo.kernels.inkling2_padded_head import padded_head_cross_entropy  # noqa: PLC0415
 
+            targets = head_targets(labels, count=count)
             loss, token_accuracy = padded_head_cross_entropy(
                 hidden,
                 self.lm_head.weight,

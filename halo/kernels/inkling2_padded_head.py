@@ -264,13 +264,20 @@ class _PaddedHeadCrossEntropy(torch.autograd.Function):
         return grad_input.mul_(grad_loss), None, None, None, None, None, None
 
 
-def head_targets(labels: torch.Tensor, ignore_index: int = -100) -> tuple:
+def head_count(labels: torch.Tensor, ignore_index: int = -100) -> int:
+    """How many next-token targets of ``labels`` are trained, read back to the host: the one read-back the head needs.
+    Called before the decoder's forward is queued (two small launches on a drained device), so that the rest of
+    :func:`head_targets` can be queued behind the forward."""
+    return int((labels[..., 1:] != ignore_index).sum().item())
+
+
+def head_targets(labels: torch.Tensor, ignore_index: int = -100, count: int | None = None) -> tuple:
     """The head's ``(target, trained count, trained rows or None)`` for ``labels`` (shifted as ``LigerForCausalLMLoss``
-    shifts them). The count is read back to the host here: called before the decoder's forward is queued, so the head
-    and the backward that follow it can be queued while the forward runs, with no read-back between them."""
+    shifts them). The count is read back to the host here unless ``count`` (:func:`head_count` of the same labels)
+    is given: with it this queues work only, so it can follow the decoder's launch."""
     target = torch.nn.functional.pad(labels, (0, 1), value=ignore_index)[..., 1:].contiguous().view(-1)
     trained = target != ignore_index
-    n_non_ignore = int(trained.sum().item())
+    n_non_ignore = int(trained.sum().item()) if count is None else int(count)
     selected = None
     if target.numel() > TRAINED_ROWS_MIN_ROWS and 0 < n_non_ignore < target.numel():
         selected = torch.nonzero_static(trained, size=n_non_ignore).squeeze(1)

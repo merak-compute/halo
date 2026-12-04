@@ -15,12 +15,20 @@ import triton.language as tl
 
 
 @triton.jit
-def _row_tile(Offs, t, E: tl.constexpr, BM: tl.constexpr):
+def _row_tile(Offs, t, E: tl.constexpr, BM: tl.constexpr, BASED: tl.constexpr):
     """``(expert, first row, end row)`` of the ``t``-th row tile over all experts (``BM`` rows of one expert); the
-    expert is ``E`` past the last tile."""
+    expert is ``E`` past the last tile. ``BASED`` 1: ``Offs`` holds the first group's first row ahead of the ends;
+    2: every group's first row, then every group's end (groups in any order of rows)."""
     ex = tl.arange(0, E)
-    ends = tl.load(Offs + ex)
-    starts = tl.load(Offs + ex - 1, mask=ex > 0, other=0)
+    if BASED == 2:
+        ends = tl.load(Offs + ex + E)
+        starts = tl.load(Offs + ex)
+    elif BASED == 1:
+        ends = tl.load(Offs + ex + 1)
+        starts = tl.load(Offs + ex)
+    else:
+        ends = tl.load(Offs + ex)
+        starts = tl.load(Offs + ex - 1, mask=ex > 0, other=0)
     tiles = (ends - starts + BM - 1) // BM
     cum = tl.cumsum(tiles, 0)
     e = tl.sum((cum <= t).to(tl.int32), 0)
@@ -33,12 +41,12 @@ def _row_tile(Offs, t, E: tl.constexpr, BM: tl.constexpr):
 # K and N are runtime values (Mini's gate/up and down shapes share one binary per kernel).
 @triton.jit
 def _gmm_kernel(X, W, Offs, Y, Idx, N, K, E: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
-                CHUNK: tl.constexpr, GATHER: tl.constexpr):
+                CHUNK: tl.constexpr, GATHER: tl.constexpr, BASED: tl.constexpr):
     """``Y[rows of e] = X[rows of e] @ W[e]``: ``X`` ``[rows, K]``, ``W`` ``[E, K, N]``, ``Y`` ``[rows, N]``; a
     program takes up to ``CHUNK`` row tiles of one expert in turn (the later ones read the weight tile from L2).
     ``GATHER``: row ``r`` of the product is row ``Idx[r]`` of ``X`` (the routed rows read where they are, with no
     permuted copy)."""
-    e, m_first, end = _row_tile(Offs, tl.program_id(1), E, BM * CHUNK)
+    e, m_first, end = _row_tile(Offs, tl.program_id(1), E, BM * CHUNK, BASED)
     if e < E:
         w_base = W + e.to(tl.int64) * K * N
         cols = tl.program_id(0) * BN + tl.arange(0, BN)
@@ -61,9 +69,9 @@ def _gmm_kernel(X, W, Offs, Y, Idx, N, K, E: tl.constexpr, BM: tl.constexpr, BN:
 
 @triton.jit
 def _gmm_t_kernel(X, W, Offs, Y, N, K, E: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr, BN: tl.constexpr,
-                  CHUNK: tl.constexpr):
+                  CHUNK: tl.constexpr, BASED: tl.constexpr):
     """``Y[rows of e] = X[rows of e] @ W[e].T``: ``X`` ``[rows, N]``, ``W`` ``[E, K, N]``, ``Y`` ``[rows, K]``."""
-    e, m_first, end = _row_tile(Offs, tl.program_id(1), E, BM * CHUNK)
+    e, m_first, end = _row_tile(Offs, tl.program_id(1), E, BM * CHUNK, BASED)
     if e < E:
         w_base = W + e.to(tl.int64) * K * N
         cols = tl.program_id(0) * BK + tl.arange(0, BK)
@@ -112,33 +120,46 @@ def covers(x: torch.Tensor, weight: torch.Tensor) -> bool:
     return n % FWD_CONFIG[1] == 0 and k % FWD_CONFIG[2] == 0 and k % BWD_CONFIG[1] == 0 and n % BWD_CONFIG[2] == 0
 
 
-def gmm(x: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor, config=None, index=None) -> torch.Tensor:
+def _row_tiles(rows: int, experts: int, tile: int, small: bool) -> int:
+    """An upper bound of the row tiles (programs past the last one return at once): every expert's last tile may be
+    partial; a split sort's small experts each hold fewer than ``SPLIT_BELOW`` rows."""
+    tiles = triton.cdiv(rows, tile) + experts
+    return min(tiles, experts * triton.cdiv(SPLIT_BELOW - 1, tile)) if small else tiles
+
+
+def gmm(
+    x: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor, config=None, index=None, out=None, pairs=False
+) -> torch.Tensor:
     """``F.grouped_mm(x, weight, offs=offs)`` for ``x`` ``[rows, K]``, ``weight`` ``[E, K, N]``, int32 ``offs``; with
-    ``index`` (int64 ``[rows]``), ``F.grouped_mm(x[index], weight, offs=offs)`` without the gathered copy."""
+    ``index`` (int64 ``[rows]``), ``F.grouped_mm(x[index], weight, offs=offs)`` without the gathered copy. With
+    ``out`` (``[rows, N]``), ``offs`` is a split sort's small ends (moe_route_sort.SMALL_ENDS_ATTR) and only the
+    small experts' rows of ``out`` are written. With ``pairs``, ``offs`` is every group's first row, then every
+    group's end (``[2 * E]``, a split sort's): all rows, both parts."""
     bm, bn, bk, warps, stages, chunk = config or FWD_CONFIG
     experts, k, n = weight.shape
     x = x.contiguous()
     rows = x.shape[0] if index is None else index.shape[0]
-    y = torch.empty((rows, n), device=x.device, dtype=x.dtype)
+    y = torch.empty((rows, n), device=x.device, dtype=x.dtype) if out is None else out
     if rows:
         # Column tiles fastest: the programs running together read whole rows of one expert's weight.
-        grid = (n // bn, triton.cdiv(rows, bm * chunk) + experts)
+        grid = (n // bn, _row_tiles(rows, experts, bm * chunk, out is not None))
         _gmm_kernel[grid](x, weight, offs, y, index.contiguous() if index is not None else offs, n, k, E=experts,
-                          BM=bm, BN=bn, BK=bk, CHUNK=chunk, GATHER=index is not None, num_warps=warps,
-                          num_stages=stages)
+                          BM=bm, BN=bn, BK=bk, CHUNK=chunk, GATHER=index is not None,
+                          BASED=2 if pairs else int(out is not None), num_warps=warps, num_stages=stages)
     return y
 
 
-def gmm_t(x: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor, config=None) -> torch.Tensor:
-    """``F.grouped_mm(x, weight.transpose(-2, -1), offs=offs)`` for ``x`` ``[rows, N]``, ``weight`` ``[E, K, N]``."""
+def gmm_t(x: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor, config=None, out=None) -> torch.Tensor:
+    """``F.grouped_mm(x, weight.transpose(-2, -1), offs=offs)`` for ``x`` ``[rows, N]``, ``weight`` ``[E, K, N]``;
+    ``out`` as in :func:`gmm`."""
     bm, bk, bn, warps, stages, chunk = config or BWD_CONFIG
     experts, k, n = weight.shape
     x = x.contiguous()
-    y = torch.empty((x.shape[0], k), device=x.device, dtype=x.dtype)
+    y = torch.empty((x.shape[0], k), device=x.device, dtype=x.dtype) if out is None else out
     if x.shape[0]:
-        grid = (k // bk, triton.cdiv(x.shape[0], bm * chunk) + experts)
-        _gmm_t_kernel[grid](x, weight, offs, y, n, k, E=experts, BM=bm, BK=bk, BN=bn, CHUNK=chunk, num_warps=warps,
-                            num_stages=stages)
+        grid = (k // bk, _row_tiles(x.shape[0], experts, bm * chunk, out is not None))
+        _gmm_t_kernel[grid](x, weight, offs, y, n, k, E=experts, BM=bm, BK=bk, BN=bn, CHUNK=chunk,
+                            BASED=int(out is not None), num_warps=warps, num_stages=stages)
     return y
 
 
@@ -148,10 +169,58 @@ def _enabled() -> bool:
     return inkling2_fused_enabled() and inkling2_expert_gemm_enabled()
 
 
-def forward_mm(x: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor, source=None) -> torch.Tensor:
+# Above FWD_MAX_ROWS routed rows torch's grouped GEMM takes the experts with at least this many rows and the kernels
+# here the others, over a sort in that order (moe_route_sort.SPLIT_BELOW): torch's spends ~1.3 us on a group of a
+# few rows, and a third of Mini's experts hold 2.5% of a 16,384-token call's rows. Per call at 16,384 tokens (gate/up
+# forward, transposed, down forward, transposed; medians of alternating rounds, sbx/gmm8.py): 2.475 -> 2.436, 2.468
+# -> 2.438, 1.288 -> 1.276, 1.393 -> 1.350 ms; 3-4% at 8,192 tokens. Each row's product is the one it was.
+SPLIT_BELOW = 256
+# Whether the one GEMM that reads the routed rows (gate/up, forward) of a split sort runs wholly in the kernel here,
+# reading them in place through the sort's index (see forward_mm), instead of over a gathered copy. Per call, gather
+# included (sbx/gathmm.py): 16,384 tokens 2.648 -> 2.576 ms in the plain order (2.615 as two launches over the split
+# order's parts), 8,192 tokens 1.525 -> 1.370 (1.397), 20,480 tokens no change. Same bits.
+SPLIT_READS_IN_PLACE = True
+
+
+def small_ends(offs: torch.Tensor):
+    """The small experts' ends of a split sort's ``offs`` (see moe_route_sort.SMALL_ENDS_ATTR), else None."""
+    from halo.kernels.moe_route_sort import SMALL_ENDS_ATTR  # noqa: PLC0415
+
+    return getattr(offs, SMALL_ENDS_ATTR, None)
+
+
+def splits(tokens: torch.Tensor, slots: int, weights) -> bool:
+    """Whether a call routing ``slots`` rows of ``tokens`` through these frozen banks sorts them in the split order:
+    every grouped GEMM of the call must be one of this module's (the caller sees to it)."""
+    from halo.env import inkling2_split_expert_gemm_enabled  # noqa: PLC0415
+
+    return (
+        slots > FWD_MAX_ROWS
+        and _enabled()
+        and inkling2_split_expert_gemm_enabled()
+        and tokens.is_cuda
+        and tokens.dim() == 2
+        and tokens.dtype == torch.bfloat16
+        and all(
+            isinstance(weight, torch.Tensor) and not weight.requires_grad and covers(tokens, weight)
+            for weight in weights
+        )
+    )
+
+
+def forward_mm(x: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor, source=None, small=None) -> torch.Tensor:
     """``F.grouped_mm(x, weight, offs=offs)``, here where it is faster. ``source`` (``(rows, index)``): ``x`` is the
     unwritten ``rows[index]`` of a deferred gather (halo.kernels.moe_permute), read in place by the kernel here and
-    written first for torch's."""
+    written first for torch's. ``small``: the small ends of a split sort, whose large groups ``offs`` ends."""
+    if small is not None:
+        if SPLIT_READS_IN_PLACE and source is not None and source[0].dim() == 2 and source[0].dtype == x.dtype:
+            # Both parts in one launch of the kernel here, each row tile read where the routed rows are: no
+            # gathered copy.
+            return gmm(source[0], weight, small[weight.shape[0] + 1 :], index=source[1], pairs=True)
+        if source is not None:
+            _write_gather(x, source)
+        y = torch.nn.functional.grouped_mm(x, weight, offs=offs)
+        return gmm(x, weight, small, out=y)
     if x.shape[0] <= FWD_MAX_ROWS and _enabled() and covers(x, weight):
         if source is not None and source[0].dim() == 2 and source[0].dtype == x.dtype:
             return gmm(source[0], weight, offs, index=source[1])
@@ -169,8 +238,14 @@ def _write_gather(x: torch.Tensor, source) -> None:
     gather_rows(source[0], source[1], out=x)
 
 
-def backward_mm(grad: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
-    """``F.grouped_mm(grad, weight.transpose(-2, -1), offs=offs)``, here where it is faster."""
+def backward_mm(grad: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor, small=None) -> torch.Tensor:
+    """``F.grouped_mm(grad, weight.transpose(-2, -1), offs=offs)``, here where it is faster; ``small`` as in
+    :func:`forward_mm`."""
+    if small is not None:
+        grad = grad.contiguous()
+        y = torch.nn.functional.grouped_mm(grad, weight.transpose(-2, -1), offs=offs)
+        config = BWD_CONFIG_WIDE if weight.shape[1] % BWD_CONFIG_WIDE[1] == 0 else BWD_CONFIG_SMALL
+        return gmm_t(grad, weight, small, config, out=y)
     if grad.shape[0] * weight.shape[1] <= BWD_MAX_WORK and _enabled() and covers(grad, weight):
         config = None
         if grad.shape[0] <= BWD_WIDE_MAX_ROWS:
@@ -183,16 +258,17 @@ class _FrozenGroupedMM(torch.autograd.Function):
     """``x @ weight[expert]`` with a frozen ``weight``: no weight gradient, nothing but ``offs`` held."""
 
     @staticmethod
-    def forward(ctx, x, weight, offs, source):
+    def forward(ctx, x, weight, offs, source, small):
         ctx.save_for_backward(weight, offs)
-        return forward_mm(x, weight, offs, source)
+        ctx.small = small
+        return forward_mm(x, weight, offs, source, small)
 
     @staticmethod
     def backward(ctx, grad):
         weight, offs = ctx.saved_tensors
-        return backward_mm(grad, weight, offs), None, None, None
+        return backward_mm(grad, weight, offs, ctx.small), None, None, None, None
 
 
 def frozen_grouped_mm(x: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor, source=None) -> torch.Tensor:
-    """``source``: see :func:`forward_mm`."""
-    return _FrozenGroupedMM.apply(x, weight, offs.to(torch.int32), source)
+    """``source``: see :func:`forward_mm`. A split sort's ``offs`` carries its small ends."""
+    return _FrozenGroupedMM.apply(x, weight, offs.to(torch.int32), source, small_ends(offs))
