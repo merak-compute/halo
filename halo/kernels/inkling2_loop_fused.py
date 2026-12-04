@@ -375,6 +375,7 @@ def _br_bwd_kernel(
     BLOCK_H: tl.constexpr,
     SPLIT_D: tl.constexpr = False,
     PADD: tl.constexpr = False,
+    BACC: tl.constexpr = False,
 ):
     t = tl.program_id(0).to(tl.int64)
     rb = tl.arange(0, MAXB)
@@ -455,13 +456,18 @@ def _br_bwd_kernel(
         xb = tl.load(blk_row + h[None, :], mask=bmask, other=0.0).to(tl.float32)
         dy_b = tl.sum(w_b[:, :, None] * d[None, :, :], axis=1) + scale * tl.sum(dS_b[:, :, None] * q[None, :, :], axis=1)
         dx_b = r_b[:, None] * dy_b - xb * (r_b * r_b * m_b)[:, None]
+        if BACC:
+            # Onto the block states' gradient so far (their earlier readers'), as autograd's in-place sum adds it.
+            previous = tl.load(dblk_row + h[None, :], mask=bmask, other=0.0).to(tl.float32)
+            dx_b = dx_b.to(dblk_ptr.dtype.element_ty).to(tl.float32) + previous
         tl.store(dblk_row + h[None, :], dx_b.to(dblk_ptr.dtype.element_ty), mask=bmask)
         xp = tl.load(par_row + h, mask=hm, other=0.0).to(tl.float32)
         dy_p = tl.sum(w_p[:, None] * d, axis=0) + scale * tl.sum(dS_p[:, None] * q, axis=0)
         dx_p = r_p * dy_p - xp * (r_p * r_p * m_p)
         if PADD:
             # The partial state's other gradient (its second consumer's), as autograd would add the two.
-            dx_p = dx_p.to(dpar_ptr.dtype.element_ty) + tl.load(padd_ptr + t * H + h, mask=hm, other=0.0).to(tl.float32)
+            other = tl.load(padd_ptr + t * H + h, mask=hm, other=0.0).to(tl.float32)
+            dx_p = dx_p.to(dpar_ptr.dtype.element_ty).to(tl.float32) + other
         tl.store(dpar_ptr + t * H + h, dx_p.to(dpar_ptr.dtype.element_ty), mask=hm)
         if HAS_EXT:
             xe = tl.load(ext_row + h, mask=hm, other=0.0).to(tl.float32)
@@ -521,7 +527,8 @@ class _BlockResidual(torch.autograd.Function):
     backward reads as they come, where ``unbind`` would stack them into one ``[*lead, K, H]`` gradient first."""
 
     @staticmethod
-    def forward(ctx, blocks, extra, partial, query, eps, link, split):
+    def forward(ctx, blocks, extra, partial, query, eps, link, split, sink):
+        ctx.sink = sink
         H = partial.shape[-1]
         lead = partial.shape[:-1]
         tokens = partial.numel() // H
@@ -586,7 +593,12 @@ class _BlockResidual(torch.autograd.Function):
         douts = [dout.contiguous() for dout in douts]
         douts += [douts[0]] * (4 - len(douts))
         device = douts[0].device
-        dblk = torch.empty((*blocks_shape[:-2], n, H), device=device, dtype=blocks_dtype) if n else None
+        sink, ctx.sink = ctx.sink if n else None, None
+        accumulate = sink is not None and sink.buffer is not None
+        if accumulate:
+            dblk = sink.buffer
+        else:
+            dblk = torch.empty((*blocks_shape[:-2], n, H), device=device, dtype=blocks_dtype) if n else None
         dpar = torch.empty(partial_shape, device=device, dtype=par.dtype)
         dext = torch.empty(extra_meta[0], device=device, dtype=extra_meta[1]) if has_ext else None
         block_h, warps = BR_BWD_CONFIG if k == 1 else BR_BWD_MULTI_CONFIG
@@ -618,11 +630,34 @@ class _BlockResidual(torch.autograd.Function):
                 BLOCK_H=block_h,
                 SPLIT_D=ctx.split,
                 PADD=padd is not None,
+                BACC=accumulate,
                 num_warps=warps,
             )
         if dblk is None:
             dblk = torch.zeros(blocks_shape, device=device, dtype=blocks_dtype)
-        return dblk, dext, dpar, None, None, None, None
+        if sink is not None:
+            # The block states' gradient goes on with their last reader to run; the others return none.
+            sink.buffer, sink.uses = dblk, sink.uses - 1
+            if sink.uses > 0:
+                dblk = None
+            else:
+                sink.buffer = None
+        return dblk, dext, dpar, None, None, None, None, None
+
+
+class GradSink:
+    """The gradient of a tensor several :func:`block_residual` nodes read as their block states, summed by their
+    backward kernels as they run instead of by autograd (a pass per reader over ``[tokens, n, H]``): ``uses`` counts
+    the nodes still to run, ``buffer`` the sum so far. Its other readers' gradients reach autograd as they did, so
+    the order of the whole sum is not the plain one."""
+
+    def __init__(self):
+        self.uses = 0
+        self.buffer = None
+
+    def register(self) -> "GradSink":
+        self.uses += 1
+        return self
 
 
 def block_residual(
@@ -633,13 +668,15 @@ def block_residual(
     eps: float = 1e-6,
     link: list | None = None,
     split: bool = False,
+    sink: "GradSink | None" = None,
 ):
     """``[*lead, K, H]`` fp32: each of ``query``'s ``K`` rows attends, softmax over the stack, to the unweighted-RMS-
     normalized fp32 stack ``[blocks..., extra, partial]`` (``blocks`` ``[*lead, n, H]``, ``extra`` and ``partial``
     ``[*lead, H]``), with logits scaled by ``H ** -0.5``. ``query`` is frozen. ``split`` (for 2 to 4 queries): a tuple
-    of the ``K`` rows ``[*lead, H]`` instead. ``link``: see :class:`_BlockResidual`."""
+    of the ``K`` rows ``[*lead, H]`` instead. ``link``: see :class:`_BlockResidual`. ``sink``: ``blocks``'
+    :class:`GradSink`, registered for this node."""
     query = query.reshape(-1, partial.shape[-1])
-    return _BlockResidual.apply(blocks, extra, partial, query, float(eps), link, split)
+    return _BlockResidual.apply(blocks, extra, partial, query, float(eps), link, split, sink)
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -768,7 +805,8 @@ class _ConvResidualFp32(torch.autograd.Function):
     """``block_residual.float() + ShortConvolution(x).float()`` (or the latter alone), fp32."""
 
     @staticmethod
-    def forward(ctx, x, weight, add):
+    def forward(ctx, x, weight, add, link):
+        ctx.link = link
         b, seq, c = x.shape
         x2 = x.reshape(-1, c)
         if not x2.is_contiguous():
@@ -808,8 +846,13 @@ class _ConvResidualFp32(torch.autograd.Function):
         if not g.is_contiguous():
             g = g.contiguous()
         dx, gb = _conv_backward(g, weight, seq, True, has_add, x_dtype)
+        link, ctx.link = ctx.link, None
+        if link is not None and has_add and add_dtype == x_dtype:
+            # As in _ConvResidualOut: the added state's other reader adds this gradient in its backward kernel.
+            link.append(gb)
+            return dx.view(b, seq, c), None, None, None
         dadd = gb.view(b, seq, c).to(add_dtype) if has_add else None
-        return dx.view(b, seq, c), None, dadd
+        return dx.view(b, seq, c), None, dadd, None
 
 
 class _ConvResidualOut(torch.autograd.Function):
@@ -864,10 +907,13 @@ class _ConvResidualOut(torch.autograd.Function):
         return dx.view(b, seq, c), None, g.view(b, seq, c).to(r_dtype), None
 
 
-def conv_residual_fp32(x: torch.Tensor, weight: torch.Tensor, add: torch.Tensor | None) -> torch.Tensor:
+def conv_residual_fp32(
+    x: torch.Tensor, weight: torch.Tensor, add: torch.Tensor | None, link: list | None = None
+) -> torch.Tensor:
     """``x`` ``[B, S, C]``, ``weight`` ``[C, K]`` (frozen): fp32 ``add.float() + y.float()`` where ``y`` is the short
-    convolution's output at ``x``'s dtype, ``((conv(x) + x) / sqrt(K + 1))``; ``y.float()`` alone without ``add``."""
-    return _ConvResidualFp32.apply(x, weight, add)
+    convolution's output at ``x``'s dtype, ``((conv(x) + x) / sqrt(K + 1))``; ``y.float()`` alone without ``add``.
+    ``link``: as :func:`conv_residual_out`'s, for ``add`` (the partial state of the attention input's residual)."""
+    return _ConvResidualFp32.apply(x, weight, add, link)
 
 
 def conv_residual_out(

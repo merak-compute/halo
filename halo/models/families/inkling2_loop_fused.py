@@ -57,12 +57,22 @@ _PLAIN_PARAMS = ("hidden_states", "block_states", "attention_mask", "relative_di
 _WARM_UP: list[threading.Thread] = []
 
 
+def finish_inkling2_loop_fused_warm_up() -> None:
+    """Wait for the warm-up threads. Called before the trainer builds its accelerator, which writes ``os.environ``:
+    a C-level ``getenv`` on another thread racing that write can read freed memory (three slow-tier launches
+    segfaulted so, on the autograd thread the warm-up's backwards then ran on)."""
+    current = threading.current_thread()
+    for thread in _WARM_UP:
+        if thread.is_alive() and thread is not current:
+            thread.join()
+
+
 def _kernels():
     from halo.kernels import inkling2_loop_fused  # noqa: PLC0415 - Triton loads with the first fused call
 
-    if _WARM_UP and _WARM_UP[0].is_alive() and threading.current_thread() is not _WARM_UP[0]:
+    if _WARM_UP and threading.current_thread() not in _WARM_UP:
         # The first fused call waits for the warm-up rather than compile a kernel it is half way through.
-        _WARM_UP[0].join()
+        finish_inkling2_loop_fused_warm_up()
     return inkling2_loop_fused
 
 
@@ -84,7 +94,10 @@ def _warm_jobs(text, device: torch.device) -> list:
         return torch.zeros(shape, device=device, dtype=dtype, requires_grad=grad)
 
     def run(out, inputs):
-        torch.autograd.grad(out, inputs, torch.zeros_like(out))
+        # The node's own backward, on this thread: its kernels are all the warm-up is after, the autograd engine
+        # would run it on its device thread (one for every warm-up thread), and no backward of the warm-up then
+        # runs there while the main thread sets the run up.
+        out.grad_fn.apply(torch.zeros_like(out))
 
     def swiglu():
         gu = z(tokens, 2 * width)
@@ -113,6 +126,7 @@ def _warm_jobs(text, device: torch.device) -> list:
         run(k.conv_residual_out(x, weight, residual), [x, residual])
         normed = z(1, tokens, hidden, dtype=fp32)
         run(k.rms_norm_cast(normed, z(hidden, grad=False), 1e-6, bf16), [normed])
+        run(k.rms_norm_cast(normed, z(hidden, grad=False), 1e-6, bf16, "out"), [normed])
 
     def head_norms():
         position_scale = torch.ones(tokens, device=device, dtype=fp32)
@@ -140,6 +154,10 @@ def _warm_jobs(text, device: torch.device) -> list:
         projected = z(1, tokens, 2 * hidden)
         out = k.message_combine(projected, hidden_states, messages.select(-2, 1))
         run(out, [projected, hidden_states, messages])
+        # The one-node gate the layers run (its fused backward kernel).
+        down, stacked = z(64, 2 * hidden, grad=False), z(2 * hidden, 64, grad=False)
+        weight = z(hidden, grad=False)
+        run(k.message_gate_norm(hidden_states, messages.select(-2, 1), down, stacked, weight, 1e-6, 1e-6, bf16), [])
 
     def band():
         if not inkling2_band_attention_enabled():
@@ -187,6 +205,8 @@ def _warm_jobs(text, device: torch.device) -> list:
         offs = torch.arange(1, experts + 1, device=device, dtype=torch.int32)
         eg.gmm(torch.zeros((experts, 128), device=device, dtype=bf16), weight, offs)
         eg.gmm_t(torch.zeros((experts, 256), device=device, dtype=bf16), weight, offs)
+        wide = torch.zeros((experts, 256, 256), device=device, dtype=bf16)
+        eg.gmm_t(torch.zeros((experts, 256), device=device, dtype=bf16), wide, offs, eg.BWD_CONFIG_WIDE)
 
     def head():
         if not inkling2_fused_head_enabled():
@@ -197,14 +217,55 @@ def _warm_jobs(text, device: torch.device) -> list:
         grad = torch.zeros(tokens, hidden, device=device, dtype=bf16)
         flce.fused_linear_cross_entropy_backward(torch.ones((), device=device), grad, None, None)
 
-    return [expert_gemm, swiglu, residuals, convolutions, head_norms, gates, band, moe_tail, head]
+    def relaxed_read(queries, n, extra, partial_dtype, added, summed):
+        """One block-residual backward variant of the steps above _EXACT_MAX_TOKENS: split rows for several queries,
+        a linked gradient ``added`` in the kernel, the block states' gradient ``summed`` onto a sink's."""
+        ext = z(1, tokens, hidden) if extra else None
+        link = [torch.zeros(tokens, hidden, device=device, dtype=bf16)] if added else None
+        sink = k.GradSink().register()
+        if summed:
+            sink.register().buffer = torch.zeros(1, tokens, n, hidden, device=device, dtype=bf16)
+        partial = z(1, tokens, hidden, dtype=partial_dtype)
+        query = z(queries, hidden, grad=False)
+        out = k.block_residual(z(1, tokens, n, hidden), ext, partial, query, 1e-6, link, queries > 1, sink)
+        rows = out if queries > 1 else (out,)
+        rows[0].grad_fn.apply(*[torch.zeros_like(row) for row in rows])
+
+    def relaxed_inputs():
+        # The attention input's reads: one query (sliding) with and without the linked hidden-state gradient, three
+        # (full); and the message reads' four.
+        for n in (2, 4):
+            for summed in (False, True):
+                relaxed_read(1, n, False, bf16, False, summed)
+                relaxed_read(1, n, False, bf16, True, summed)
+                relaxed_read(3, n, False, bf16, True, summed)
+        for summed in (False, True):
+            relaxed_read(4, 2, False, bf16, False, summed)
+
+    def relaxed_mlp():
+        # The MLP input's reads, with the linked residual gradient.
+        for n in (2, 4):
+            for extra in (False, True):
+                for summed in (False, True):
+                    relaxed_read(1, n, extra, fp32, True, summed)
+
+    # One group a thread. The jobs of a group share kernel functions; of the groups only the first and the last two
+    # do (other variants of the block-residual backward kernel). Timed with three threads running together: residuals
+    # 11.7 s, band 5.8, convolutions 4.6, head_norms 4.0, the rest ~1 each; the weights load in ~18 s.
+    return [
+        [residuals],
+        [convolutions, head_norms, gates],
+        [band, expert_gemm, swiglu, moe_tail, head],
+        [relaxed_inputs],
+        [relaxed_mlp],
+    ]
 
 
-def _warm(text, device: torch.device) -> None:
+def _warm(jobs: list, device: torch.device) -> None:
     started = time.perf_counter()
     try:
         with torch.cuda.device(device):
-            for job in _warm_jobs(text, device):
+            for job in jobs:
                 try:
                     job()
                 except Exception as error:  # noqa: BLE001 - a failed warm-up leaves the compile to the first call
@@ -213,21 +274,23 @@ def _warm(text, device: torch.device) -> None:
     except Exception as error:  # noqa: BLE001 - as above
         logger.info(f"Inkling-2-Mini fused warm-up skipped: {type(error).__name__}: {error}")
         return
-    logger.info(f"Inkling-2-Mini fused kernels compiled in {time.perf_counter() - started:.1f} s")
+    names = ", ".join(job.__name__ for job in jobs)
+    logger.info(f"Inkling-2-Mini fused kernels ({names}) compiled in {time.perf_counter() - started:.1f} s")
 
 
 def start_inkling2_loop_fused_warm_up(config) -> None:
-    """Compile the fused kernels on a side thread while the weights load, once per process, for an Inkling-2-Mini
-    config on CUDA."""
+    """Compile the fused kernels on side threads while the weights load, once per process, for an Inkling-2-Mini
+    config on CUDA. Three threads (one took 24 s, 6 s longer than the load, and the first step waited for it)."""
     if _WARM_UP or not inkling2_fused_enabled() or not torch.cuda.is_available():
         return
     text = config.get_text_config() if hasattr(config, "get_text_config") else config
     if getattr(text, "model_type", None) != "inkling2_loop_text":
         return
     device = torch.device("cuda", torch.cuda.current_device())
-    thread = threading.Thread(target=_warm, args=(text, device), daemon=True, name="inkling2-fused-warm-up")
-    _WARM_UP.append(thread)
-    thread.start()
+    for jobs in _warm_jobs(text, device):
+        thread = threading.Thread(target=_warm, args=(jobs, device), daemon=True, name="inkling2-fused-warm-up")
+        _WARM_UP.append(thread)
+        thread.start()
 
 
 def _frozen(module: torch.nn.Module, params) -> bool:
@@ -695,6 +758,21 @@ def _gate_norm(
     return _norm_cast(norm, _message_gate(gate, hidden, message), dtype)
 
 
+_SINK_ATTR = "_halo_grad_sink"
+
+
+def _block_sink(blocks: torch.Tensor, relaxed: bool):
+    """``blocks``' gradient sink (see the kernels' ``GradSink``), registered for one more block-residual node; None
+    in the exact steps, without a graph, or for an empty stack."""
+    if not relaxed or blocks.shape[-2] == 0 or not blocks.requires_grad or not torch.is_grad_enabled():
+        return None
+    sink = getattr(blocks, _SINK_ATTR, None)
+    if sink is None:
+        sink = _kernels().GradSink()
+        setattr(blocks, _SINK_ATTR, sink)
+    return sink.register()
+
+
 def _only_row(residual: torch.Tensor) -> torch.Tensor:
     """Row 0 of a one-query residual read as a view both ways: ``select``'s backward zero-fills a ``[.., 1, H]``
     gradient and copies the row into it (two passes over an fp32 hidden state per read), ``squeeze``'s reshapes."""
@@ -710,7 +788,7 @@ def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, p
     # A lean call (see _LEAN) rebuilds its fp32 residual reads in the backward from the residuals' own inputs.
     lean = _LEAN[0]
     relaxed = hidden_states.shape[0] * hidden_states.shape[1] > _EXACT_MAX_TOKENS
-    message_lazy = mixed_lazy = mlp_lazy = None
+    message_lazy = mixed_lazy = mlp_lazy = hidden_link = None
     if has_messages:
         # The residual's own row tensors where it handed them over (their gradients then reach its backward as they
         # are; unbind's backward would first stack them into one [B, S, 4, H] fp32 gradient).
@@ -730,12 +808,17 @@ def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, p
         mixed_args = (block_states, None, hidden_states, attention_input.query, attention_input.norm.eps)
         if lean:
             mixed_lazy = k.LazyResidual(*mixed_args)
+        # Above the exact steps, autograd's own passes go into this node's backward kernel: the hidden state's
+        # other gradient (from the convolution after the attention, which adds it back) and the block states' sum.
+        if relaxed and not layer.is_block_boundary:
+            hidden_link = []
+        links = {"link": hidden_link, "sink": _block_sink(block_states, relaxed)}
         if full and relaxed and attention_input.query.numel() == 3 * hidden_states.shape[-1]:
-            q_h, k_h, v_h = k.block_residual(*mixed_args, split=True)
+            q_h, k_h, v_h = k.block_residual(*mixed_args, split=True, **links)
         elif full:
-            q_h, k_h, v_h = k.block_residual(*mixed_args).unbind(-2)
+            q_h, k_h, v_h = k.block_residual(*mixed_args, **links).unbind(-2)
         else:
-            q_h = k_h = v_h = _only_row(k.block_residual(*mixed_args))
+            q_h = k_h = v_h = _only_row(k.block_residual(*mixed_args, **links))
     q_row, k_row, v_row = (0, 1, 2) if full else (0, 0, 0)
     if full:
         if has_messages:
@@ -774,14 +857,14 @@ def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, p
         residual = k.conv_residual_fp32(attn_out, post_attention, None)
         extra_block = block_residual
     else:
-        residual = k.conv_residual_fp32(attn_out, post_attention, block_residual)
+        residual = k.conv_residual_fp32(attn_out, post_attention, block_residual, hidden_link)
         extra_block = None
     mlp_input = layer.mlp_input
     mlp_args = (block_states, extra_block, residual, mlp_input.query, mlp_input.norm.eps)
     # The residual has two readers, this block residual (as its partial state) and the layer's last node: the latter
     # leaves its gradient in ``link`` and the former's backward kernel adds it, instead of a cast and an add by autograd.
     link = [] if relaxed else None
-    mlp_h = _only_row(k.block_residual(*mlp_args, link=link))
+    mlp_h = _only_row(k.block_residual(*mlp_args, link=link, sink=_block_sink(block_states, relaxed)))
     if lean:
         mlp_lazy = k.LazyResidual(*mlp_args)
     if has_messages:
@@ -1154,7 +1237,7 @@ def _message_residual_forward(upstream):
         if torch.is_grad_enabled() and query.dim() == 2 and 1 < query.shape[0] <= 4 and count > _EXACT_MAX_TOKENS:
             # The rows as tensors of their own for the fused layer (the only reader of the messages); ``out`` is the
             # same buffer as ``[.., K, H]`` and carries no graph: _real_messages restacks the rows for any other path.
-            rows = _kernels().block_residual(*args, split=True)
+            rows = _kernels().block_residual(*args, split=True, sink=_block_sink(block_states, True))
             first = rows[0]
             out = torch.empty(0, device=first.device, dtype=first.dtype)
             out = out.set_(first.untyped_storage(), first.storage_offset(), (len(rows), *first.shape)).movedim(0, -2)
