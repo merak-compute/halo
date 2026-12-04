@@ -123,6 +123,26 @@ def weight_sync_gather_ahead() -> int:
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
 
 
+def ep_defer_weight_grads() -> bool:
+    """Whether an EP run computes its experts' weight gradients after the backward instead of inside it, where every
+    rank waits at each MoE layer for the rank routing loaded most (``halo/kernels/grouped_mm.py``);
+    ``HALO_EP_DEFER_WEIGHT_GRADS=0`` keeps them inside."""
+    return env_flag("HALO_EP_DEFER_WEIGHT_GRADS", True)
+
+
+def ep_defer_reserve() -> bool:
+    """Whether the deferred weight gradients' byte budget is reserved in the device allocator once, at the first step
+    that defers (``halo/trainers/distributed_trainer.py``); ``HALO_EP_DEFER_RESERVE=0`` lets the pool grow as steps
+    need it."""
+    return env_flag("HALO_EP_DEFER_RESERVE", True)
+
+
+def gc_freeze_after_first_step() -> bool:
+    """Whether a distributed trainer freezes the objects alive after its first step out of the garbage collector's
+    walks (``halo/trainers/distributed_trainer.py``); ``HALO_GC_FREEZE_AFTER_FIRST_STEP=0`` leaves them in."""
+    return env_flag("HALO_GC_FREEZE_AFTER_FIRST_STEP", True)
+
+
 def watchdog_bounded_seconds() -> float:
     """Longest a rank may block in one rollout call, since every peer waits at the next collective."""
     return nccl_timeout().total_seconds() * WATCHDOG_WARN_FRACTION

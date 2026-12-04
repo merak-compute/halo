@@ -212,7 +212,23 @@ class GradientSyncMixin:
     def _classify_deferred_params(self, ep_cfg) -> tuple[list[nn.Parameter], list[nn.Parameter], list[nn.Parameter]]:
         """``(expert, world, replica)``: expert FFN shards (SUM over replicas, then the DP divide), router / replicated
         EP / plain non-expert params (AVG over the DP scope), and non-expert FSDP shards within the EP group
-        (``is_deferred_dp``: replica-group AVG)."""
+        (``is_deferred_dp``: replica-group AVG). Memoized per model, EP config and trainable set: the walk reads
+        ``param.data`` of every parameter, a DTensor wrapper per FSDP2 shard, host time on every step."""
+        # Keyed on the wrapper object itself: unwrapping walks every module, which is what the cache saves.
+        cached = getattr(self, "_deferred_param_classes", None)
+        if cached is not None and cached[0] is self.model and cached[1] is ep_cfg:
+            params, trainable, classes = cached[2], cached[3], cached[4]
+            if tuple(param.requires_grad for param in params) == trainable:
+                return classes
+        params = list(self._top_level_model().parameters())
+        classes = self._classify_deferred_params_uncached(ep_cfg)
+        trainable = tuple(param.requires_grad for param in params)
+        self._deferred_param_classes = (self.model, ep_cfg, params, trainable, classes)
+        return classes
+
+    def _classify_deferred_params_uncached(
+        self, ep_cfg
+    ) -> tuple[list[nn.Parameter], list[nn.Parameter], list[nn.Parameter]]:
         expert_ids = self._get_sharded_expert_param_ids()
         ep_ids = self._get_ep_param_ids()
         expert_params: list[nn.Parameter] = []

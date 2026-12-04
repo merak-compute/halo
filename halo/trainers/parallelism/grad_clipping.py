@@ -4,6 +4,7 @@ EP/TP/FSDP/PP shards, and the primitives every clip path shares."""
 from __future__ import annotations
 
 import math
+import types
 from collections.abc import Callable
 
 import torch
@@ -128,7 +129,7 @@ class GradientClippingMixin:
 
         def clip_grad_norm_(parameters, max_norm, norm_type=2) -> torch.Tensor:
             require_l2(norm_type, path)
-            params = trainable_clip_params(parameters)
+            params = self._clip_params(parameters)
             # Structural, never grad-presence: the sync and the norm issue collectives.
             if not params:
                 return torch.tensor(0.0, device=current_device())
@@ -145,6 +146,24 @@ class GradientClippingMixin:
             return global_norm
 
         return clip_grad_norm_
+
+    def _clip_params(self, parameters) -> list[nn.Parameter]:
+        """:func:`trainable_clip_params` of ``parameters``. HF hands the clip ``model.parameters()``, a generator whose
+        walk over every module costs host time each step; a generator is taken as that and served from a list
+        memoized per model object, rechecked against each parameter's ``requires_grad``. A list or tuple is used as
+        given."""
+        if not isinstance(parameters, types.GeneratorType):
+            return trainable_clip_params(parameters)
+        cached = getattr(self, "_clip_params_cache", None)
+        if cached is not None and cached[0] is self.model:
+            every, trainable, flags = cached[1], cached[2], cached[3]
+            if tuple(param.requires_grad for param in every) == flags:
+                return trainable
+        every = list(self.model.parameters())
+        flags = tuple(param.requires_grad for param in every)
+        trainable = [param for param, flag in zip(every, flags, strict=True) if flag]
+        self._clip_params_cache = (self.model, every, trainable, flags)
+        return trainable
 
     def _grad_scale_deferring_optimizer(self, params: list):
         """Only an optimizer exposing ``defer_grad_scale`` (AdamWBF16) whose parameters with gradients are exactly the
@@ -172,19 +191,7 @@ class GradientClippingMixin:
                 norm_sq["tp1d"], norm_sq["tp2d"], norm_sq["dp"]
             )
         elif self._fsdp_wrapped:
-            # Off the first non-expert DTensor *parameter*, which exists in identical order on every rank
-            # (unlike the first non-None grad); without one, the stage group, never a cross-stage reduce.
-            expert_ids = self._get_sharded_expert_param_ids()
-            sharded = next(
-                (
-                    p
-                    for p in self._top_level_model().parameters()
-                    if id(p) not in expert_ids and isinstance(p, DTensor)
-                ),
-                None,
-            )
-            group = self._pp_stage_group if sharded is None else self._fsdp_shard_group(sharded.device_mesh)
-            dist.all_reduce(norm_sq["fsdp_full"], op=dist.ReduceOp.SUM, group=group)
+            dist.all_reduce(norm_sq["fsdp_full"], op=dist.ReduceOp.SUM, group=self._fsdp_norm_group())
             total_norm_sq = total_norm_sq + norm_sq["fsdp_full"]
 
         # The EP config holds the expert groups; a dense TP run has none and no expert bucket.
@@ -200,6 +207,22 @@ class GradientClippingMixin:
         if self._pp_chain_group is not None:
             dist.all_reduce(total_norm_sq, op=dist.ReduceOp.SUM, group=self._pp_chain_group)
         return total_norm_sq.sqrt()
+
+    def _fsdp_norm_group(self):
+        """The group the ``fsdp_full`` bucket reduces over: off the first non-expert DTensor *parameter*, which exists
+        in identical order on every rank (unlike the first non-None grad); without one, the stage group, never a
+        cross-stage reduce. Memoized per model object, as finding it unwraps the model, a walk over every module."""
+        cached = getattr(self, "_fsdp_norm_group_cache", None)
+        if cached is not None and cached[0] is self.model:
+            return cached[1]
+        expert_ids = self._get_sharded_expert_param_ids()
+        sharded = next(
+            (p for p in self._top_level_model().parameters() if id(p) not in expert_ids and isinstance(p, DTensor)),
+            None,
+        )
+        group = self._pp_stage_group if sharded is None else self._fsdp_shard_group(sharded.device_mesh)
+        self._fsdp_norm_group_cache = (self.model, group)
+        return group
 
     def _bucket_grad_shards(self, params: list[nn.Parameter]) -> dict[str, list[torch.Tensor]]:
         """Every bucket is declared so an empty one still joins its reduce: ``expert`` (EP/ETP-distributed shards),

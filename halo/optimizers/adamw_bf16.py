@@ -14,6 +14,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from halo.env import env_flag
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -56,13 +57,20 @@ _ROW_ONE_MINUS_BETA1 = tl.constexpr(6)
 _ROW_ONE_MINUS_BETA2 = tl.constexpr(7)
 # Each program binary-searches its launch's first-program row, one probe per halving: 8 probes at this cap.
 _MAX_TENSORS_PER_LAUNCH = 256
-# B200 and B300, where the multi-tensor launch is measured. Elsewhere each launch steps one tensor at TABLE_SIZE 1,
-# which compiles to a lone tensor's per-element code.
-_MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(10, 0), (10, 3)})
+# H100/H200, B200 and B300, where the multi-tensor launch is measured. Elsewhere each launch steps one tensor at
+# TABLE_SIZE 1, which compiles to a lone tensor's per-element code. On Hopper a lone launch per tensor costs the host
+# its tables, two pinned copies and a Triton launch for each of the 435 trainable tensors of a gpt-oss-20b EP8 rank,
+# about 100 ms a step (cProfile, 8x H200) against ~25 ms of GPU work; the multi-tensor launch steps each tensor with
+# its lone launch's per-element code.
+_MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(9, 0), (10, 0), (10, 3)})
 # A program's lookup and table reads run once for all its blocks (the two 1 - beta reads run per block), so a block
 # costs about what a lone launch's program does; more would leave a launch of small tensors too few programs to fill
 # the GPU.
 _BLOCKS_PER_PROGRAM = 16
+# A launch still short of its tensor count goes out once it holds this many elements, so the device works on a model's
+# large tensors while the host walks the rest of its parameters; a group of few large tensors (an EP rank's experts)
+# would otherwise wait for the walk to end.
+_EARLY_LAUNCH_ELEMENTS = 1 << 30
 # 64K registers over 2,048 threads, a lone tensor's launch's count. Uncapped, the per-tensor scalars a program holds
 # across its blocks take 48, and an SM fits 5 programs instead of 8.
 _ADAM_MAX_REGISTERS = 32
@@ -245,13 +253,21 @@ def _specialization(divisible: Iterable[tuple[bool, ...]]) -> dict[str, bool]:
     return dict(zip(_DIVISIBILITY_FLAGS, distinct.pop(), strict=True))
 
 
-def _fused_update(p: Tensor, name: str, state: dict, group: dict) -> _FusedUpdate:
+def _fused_update(
+    p: Tensor, name: str, state: dict, group: dict, hparams_by_step: dict[int, tuple] | None = None
+) -> _FusedUpdate:
+    """``hparams_by_step`` keeps the group's scalars per step count over one optimizer step, whose parameters nearly
+    all share it: each is two powers and a root."""
     tensors = (to_local(p), to_local(p.grad), to_local(state["exp_avg"]), to_local(state["exp_avg_sq"]))
     step = state["step"]
     # The kernel derives both noise streams from the first seed.
     seed = sr_seed_pair(_SR_KEY, step, sr_param_index(name))[0]
-    beta1, beta2 = group["betas"]
-    hparams = (*_step_hparams(group, step), 1.0 - beta1, 1.0 - beta2)
+    hparams = None if hparams_by_step is None else hparams_by_step.get(step)
+    if hparams is None:
+        beta1, beta2 = group["betas"]
+        hparams = (*_step_hparams(group, step), 1.0 - beta1, 1.0 - beta2)
+        if hparams_by_step is not None:
+            hparams_by_step[step] = hparams
     return _FusedUpdate(p, tensors, hparams, seed, _divisibility(tensors))
 
 
@@ -324,7 +340,10 @@ def _launch_fused(
 
 @functools.cache
 def _tensors_per_launch(device: torch.device) -> int:
-    if torch.cuda.get_device_capability(device) in _MULTI_TENSOR_LAUNCH_CAPABILITIES:
+    capability = torch.cuda.get_device_capability(device)
+    if capability == (9, 0) and not env_flag("HALO_ADAMW_BF16_HOPPER_MULTI_TENSOR", True):
+        return 1
+    if capability in _MULTI_TENSOR_LAUNCH_CAPABILITIES:
         return _MAX_TENSORS_PER_LAUNCH
     return 1
 
@@ -434,10 +453,12 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         skip = self._take_step_skip(self.param_groups)
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
+        pending_elements: dict[tuple, int] = defaultdict(int)
         fused_params = []
         for group in self.param_groups:
             # They carry the group's hyperparameters, so they live per group (and dtype).
             flagged_operands: dict[torch.dtype, tuple[Tensor, ...]] = {}
+            hparams_by_step: dict[int, tuple] = {}
             for p, name in zip(group["params"], group["param_names"], strict=True):
                 # A param with no grad counts too, so replicas whose grad presence differs agree on its seed's step.
                 state = self.state[p]
@@ -451,14 +472,20 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
                 if p.dtype == torch.bfloat16 and self._use_triton and p.is_cuda:
                     fused_params.append(p)
-                    update = _fused_update(p, name, state, group)
+                    update = _fused_update(p, name, state, group, hparams_by_step)
                     if not update.tensors[0].numel():
                         continue
-                    launch = pending[update.group_key]
+                    key = update.group_key
+                    launch = pending[key]
                     launch.append(update)
-                    if len(launch) == _tensors_per_launch(update.tensors[0].device):
+                    pending_elements[key] += update.tensors[0].numel()
+                    if (
+                        len(launch) == _tensors_per_launch(update.tensors[0].device)
+                        or pending_elements[key] >= _EARLY_LAUNCH_ELEMENTS
+                    ):
                         _fused_adam_bf16_step(launch, grad_scale, skip)
                         launch.clear()
+                        pending_elements[key] = 0
                     continue
                 beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, state["step"])
                 if p.dtype == torch.bfloat16:
