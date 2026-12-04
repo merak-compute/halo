@@ -54,24 +54,34 @@ _LOOP_PARAMS = (
 _PLAIN_PARAMS = ("hidden_states", "block_states", "attention_mask", "relative_distance", "conv_mask", "cache")
 
 
-_WARM_UP: list[threading.Thread] = []
+# The (text config, device) whose kernels are still to be compiled, and whether a warm-up was noted in this process.
+_WARM_PENDING: list[tuple] = []
+_WARM_NOTED: list[bool] = []
 
 
 def finish_inkling2_loop_fused_warm_up() -> None:
-    """Wait for the warm-up threads. Called before the trainer builds its accelerator, which writes ``os.environ``:
-    a C-level ``getenv`` on another thread racing that write can read freed memory (three slow-tier launches
-    segfaulted so, on the autograd thread the warm-up's backwards then ran on)."""
-    current = threading.current_thread()
-    for thread in _WARM_UP:
-        if thread.is_alive() and thread is not current:
-            thread.join()
+    """Compile the fused kernels now, on threads this one starts and waits for. The compiles must not overlap a
+    write to ``os.environ`` by the main thread (a C-level ``getenv`` racing it reads freed memory: three slow-tier
+    launches segfaulted so), and the model load and the accelerator's set-up both write it; with the main thread
+    waiting here, nothing does. Called before the trainer builds its accelerator, and by the first fused call. The
+    time before the measured steps is not scored, so nothing is gained by overlapping the load."""
+    if not _WARM_PENDING:
+        return
+    text, device = _WARM_PENDING.pop()
+    threads = [
+        threading.Thread(target=_warm, args=(jobs, device), daemon=True, name="inkling2-fused-warm-up")
+        for jobs in _warm_jobs(text, device)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
 
 
 def _kernels():
     from halo.kernels import inkling2_loop_fused  # noqa: PLC0415 - Triton loads with the first fused call
 
-    if _WARM_UP and threading.current_thread() not in _WARM_UP:
-        # The first fused call waits for the warm-up rather than compile a kernel it is half way through.
+    if _WARM_PENDING and threading.current_thread() is threading.main_thread():
         finish_inkling2_loop_fused_warm_up()
     return inkling2_loop_fused
 
@@ -279,18 +289,15 @@ def _warm(jobs: list, device: torch.device) -> None:
 
 
 def start_inkling2_loop_fused_warm_up(config) -> None:
-    """Compile the fused kernels on side threads while the weights load, once per process, for an Inkling-2-Mini
-    config on CUDA. Three threads (one took 24 s, 6 s longer than the load, and the first step waited for it)."""
-    if _WARM_UP or not inkling2_fused_enabled() or not torch.cuda.is_available():
+    """Note an Inkling-2-Mini config on CUDA whose fused kernels to compile, once per process;
+    :func:`finish_inkling2_loop_fused_warm_up` compiles them (five threads, ~13 s; one thread took 24 s)."""
+    if _WARM_NOTED or not inkling2_fused_enabled() or not torch.cuda.is_available():
         return
     text = config.get_text_config() if hasattr(config, "get_text_config") else config
     if getattr(text, "model_type", None) != "inkling2_loop_text":
         return
-    device = torch.device("cuda", torch.cuda.current_device())
-    for jobs in _warm_jobs(text, device):
-        thread = threading.Thread(target=_warm, args=(jobs, device), daemon=True, name="inkling2-fused-warm-up")
-        _WARM_UP.append(thread)
-        thread.start()
+    _WARM_NOTED.append(True)
+    _WARM_PENDING.append((text, torch.device("cuda", torch.cuda.current_device())))
 
 
 def _frozen(module: torch.nn.Module, params) -> bool:
@@ -524,16 +531,24 @@ class _ProjectionGroup(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, parts, *lora_weights):
         flat = x.reshape(-1, x.shape[-1])
+        # Above the exact steps, the adapters' A sides as one stacked GEMM each way (each is a pass over the input,
+        # and in the backward over the input gradient: ~9 passes of 75 MB a call at 16,384 tokens with four adapters).
+        adapters = [part[1] for part in parts if part[1] is not None]
+        merged = len(adapters) > 1 and flat.shape[0] > _EXACT_MAX_TOKENS
+        if merged:
+            low_all = torch.mm(flat, torch.cat(adapters, dim=0).t())
+            merged_lows = iter(low_all.split([a.shape[0] for a in adapters], dim=1))
         outs, lows = [], []
         for weight, lora_a, lora_b, scaling in parts:
             out = torch.mm(flat, weight.t())
             if lora_a is not None:
-                low = torch.mm(flat, lora_a.t())
+                low = next(merged_lows) if merged else torch.mm(flat, lora_a.t())
                 out.addmm_(low, lora_b.t(), alpha=scaling)
                 lows.append(low)
             outs.append(out.view(*x.shape[:-1], weight.shape[0]))
-        ctx.save_for_backward(flat, *lows)
+        ctx.save_for_backward(flat, *([low_all] if merged else lows))
         ctx.parts = parts
+        ctx.merged = merged
         ctx.x_shape = x.shape
         return tuple(outs)
 
@@ -541,8 +556,12 @@ class _ProjectionGroup(torch.autograd.Function):
     def backward(ctx, *grads):
         flat, *lows = ctx.saved_tensors
         parts = ctx.parts
+        merged = ctx.merged
+        if merged:
+            lows = lows[0].split([part[1].shape[0] for part in parts if part[1] is not None], dim=1)
         d_x = None
         lora_grads = []
+        pending = []  # (position of the adapter's A gradient, d_low, A), merged
         lows_iter = iter(lows)
         for (weight, lora_a, lora_b, scaling), grad in zip(parts, grads, strict=True):
             low = next(lows_iter) if lora_a is not None else None
@@ -558,9 +577,21 @@ class _ProjectionGroup(torch.autograd.Function):
             if lora_a is not None:
                 d_low = torch.mm(g, lora_b).mul_(scaling)
                 d_b = torch.mm(g.t(), low).mul_(scaling)
-                d_a = torch.mm(d_low.t(), flat)
-                d_x.addmm_(d_low, lora_a)
-                lora_grads += [d_a, d_b]
+                if merged:
+                    pending.append((len(lora_grads), d_low, lora_a))
+                    lora_grads += [None, d_b]
+                else:
+                    d_a = torch.mm(d_low.t(), flat)
+                    d_x.addmm_(d_low, lora_a)
+                    lora_grads += [d_a, d_b]
+        if pending:
+            d_low_all = torch.cat([d_low for _, d_low, _ in pending], dim=1)
+            d_a_all = torch.mm(d_low_all.t(), flat)
+            d_x.addmm_(d_low_all, torch.cat([lora_a for _, _, lora_a in pending], dim=0))
+            start = 0
+            for position, _, lora_a in pending:
+                lora_grads[position] = d_a_all[start : start + lora_a.shape[0]]
+                start += lora_a.shape[0]
         if d_x is not None:
             d_x = d_x.view(ctx.x_shape)
         return (d_x, None, *lora_grads)
@@ -631,13 +662,19 @@ def _attention(attn, q_in, k_in, v_in, attention_mask, position_ids, extra, hold
             threshold=rel.norm.l2_clip.threshold,
         )
     else:
-        query = k.head_norm(q_lin, attn.num_heads, k.NORM_L2_CLIP, scale=q_norm.scale, threshold=q_norm.threshold)
+        # A lean call's norms do not hold their inputs (the projections' outputs, 7.6 kB a token that nothing else
+        # holds): their backward works from the outputs the attention holds anyway.
+        lean = _LEAN[0]
+        query = k.head_norm(
+            q_lin, attn.num_heads, k.NORM_L2_CLIP, scale=q_norm.scale, threshold=q_norm.threshold, from_out=lean
+        )
         key_states = k.head_norm(
             k_lin if k_lin is not None else attn.k_proj.linear(k_in),
             attn.num_key_value_heads,
             k.NORM_L2_CLIP,
             conv_weight=_conv_weight(attn.k_proj.sconv),
             threshold=attn.k_proj.norm.threshold,
+            from_out=lean,
         ).transpose(1, 2)
         value_states = k.head_norm(
             v_lin if v_lin is not None else attn.v_proj.linear(v_in),
@@ -645,9 +682,10 @@ def _attention(attn, q_in, k_in, v_in, attention_mask, position_ids, extra, hold
             k.NORM_RMS,
             conv_weight=_conv_weight(attn.v_proj.sconv),
             eps=attn.v_proj.norm.eps,
+            from_out=lean,
         ).transpose(1, 2)
         rel_states = k.head_norm(
-            rel_lin, rel.num_heads, k.NORM_L2_CLIP, scale=rel.norm.scale, threshold=rel.norm.threshold
+            rel_lin, rel.num_heads, k.NORM_L2_CLIP, scale=rel.norm.scale, threshold=rel.norm.threshold, from_out=lean
         )
     if _band_covers(attn, query, attention_mask, rel.proj.shape[-1]):
         from halo.kernels.inkling2_band_attention import band_attention  # noqa: PLC0415
@@ -789,6 +827,10 @@ def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, p
     lean = _LEAN[0]
     relaxed = hidden_states.shape[0] * hidden_states.shape[1] > _EXACT_MAX_TOKENS
     message_lazy = mixed_lazy = mlp_lazy = hidden_link = None
+    # What the plan's spare room pays for in a lean call (see _CheckpointPlan.extras).
+    norm_out, hold_reads, hold = _PLAN.extras(layer, hidden_states) if lean else (False, False, None)
+    # Whether this call's residual reads are rebuilt in the backward rather than held.
+    lazy_reads = lean and not (has_messages and hold_reads)
     if has_messages:
         # The residual's own row tensors where it handed them over (their gradients then reach its backward as they
         # are; unbind's backward would first stack them into one [B, S, 4, H] fp32 gradient).
@@ -806,7 +848,7 @@ def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, p
     else:
         attention_input = layer.attention_input
         mixed_args = (block_states, None, hidden_states, attention_input.query, attention_input.norm.eps)
-        if lean:
+        if lazy_reads:
             mixed_lazy = k.LazyResidual(*mixed_args)
         # Above the exact steps, autograd's own passes go into this node's backward kernel: the hidden state's
         # other gradient (from the convolution after the attention, which adds it back) and the block states' sum.
@@ -842,15 +884,6 @@ def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, p
         v_in = _gate_norm(layer.v_message_gate, v_h, v_msg, norm, dtype, row(mixed_lazy, 0), row(message_lazy, 2))
     else:
         q_in = k_in = v_in = _norm_cast(layer.input_layernorm, q_h, dtype, row(mixed_lazy, 0))
-    # What the settled plan's spare room pays for in a lean call, the cheaper first: the MLP input norm's output held
-    # for its backward (nothing else holds it: 75 MB per call at 16,384 tokens), then the relative logits.
-    norm_out, hold = False, None
-    if lean:
-        attn = layer.self_attn
-        count = hidden_states.shape[0] * hidden_states.shape[1]
-        norm_cost = (_PLAN.total // 2) * count * hidden_states.shape[-1] * 2
-        bias_cost = _PLAN.total * count * attn.num_heads * (attn.relative_position_bias.proj.shape[-1] + 128) * 2
-        norm_out, hold = _PLAN.extras(norm_cost, bias_cost)
     attn_out = _attention(layer.self_attn, q_in, k_in, v_in, attention_mask, position_ids, extra, hold)
     post_attention = _conv_weight(layer.post_attention_convolution)
     if layer.is_block_boundary:
@@ -865,7 +898,7 @@ def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, p
     # leaves its gradient in ``link`` and the former's backward kernel adds it, instead of a cast and an add by autograd.
     link = [] if relaxed else None
     mlp_h = _only_row(k.block_residual(*mlp_args, link=link, sink=_block_sink(block_states, relaxed)))
-    if lean:
+    if lazy_reads:
         mlp_lazy = k.LazyResidual(*mlp_args)
     if has_messages:
         moe_in = _gate_norm(
@@ -1107,9 +1140,9 @@ class _CheckpointPlan:
                 self.details[tokens] = ("refined", self.plans[tokens], int(unit), peak, budget)
                 return
         # The measured step already spent the estimate's room on these: they are in its peak.
-        norm, hold = self._extras(tokens)
-        norm_cost, bias_cost = self.costs.get(tokens, (0, 0))
-        self.spare[tokens] = int(budget - peak + norm * norm_cost + hold * bias_cost)
+        norm, reads, hold = self._extras(tokens)
+        norm_cost, reads_cost, bias_cost = self.costs.get(tokens, (0, 0, 0))
+        self.spare[tokens] = int(budget - peak + norm * norm_cost + reads * reads_cost + hold * bias_cost)
         self.settled.add(tokens)
         # With room for everything the lean calls rebuild (and a fifth more), they hold it instead: per token and
         # call, in hidden-size bytes, the fp32 residual reads (4 per row), and with messages their 16 and the four
@@ -1119,14 +1152,23 @@ class _CheckpointPlan:
             if self.spare[tokens] >= 1.2 * units * self.hidden * tokens[0] * tokens[1]:
                 self.full.add(tokens)
 
-    def _extras(self, tokens) -> tuple[bool, bool]:
-        spare, (norm_cost, bias_cost) = self.spare.get(tokens, 0), self.costs.get(tokens, (0, 0))
-        return spare >= 1.2 * norm_cost, spare >= 1.2 * (norm_cost + bias_cost)
+    def _extras(self, tokens) -> tuple[bool, bool, bool]:
+        spare, costs = self.spare.get(tokens, 0), self.costs.get(tokens, (0, 0, 0))
+        return tuple(spare >= 1.2 * sum(costs[: count + 1]) for count in range(3))
 
-    def extras(self, norm_cost: int, bias_cost: int) -> tuple[bool, bool]:
-        """What the running shape's plan left room for (and a fifth more) in its lean calls, the cheaper first: the
-        MLP input norm's output held for its backward (``norm_cost`` bytes a step), then the relative logits."""
-        self.costs[self.tokens] = (norm_cost, bias_cost)
+    def extras(self, layer, hidden: torch.Tensor) -> tuple[bool, bool, bool]:
+        """What the running shape's plan left room for (and a fifth more) in its lean calls, the cheapest per
+        millisecond first: the MLP input norm's output held for its backward (nothing else holds it; the calls
+        without messages), the fp32 residual reads of the calls with messages held instead of rebuilt (4 hidden-size
+        bytes a row a token), the relative logits held from forward to backward."""
+        if self.tokens not in self.costs:
+            attn = layer.self_attn
+            count = hidden.shape[0] * hidden.shape[1]
+            width = count * hidden.shape[-1]
+            plain = sum(1 for _, messages in self.kinds if not messages)
+            reads = sum(16 if full else 8 for full, messages in self.kinds if messages)
+            logits = self.total * count * attn.num_heads * (attn.relative_position_bias.proj.shape[-1] + 128) * 2
+            self.costs[self.tokens] = (plain * width * 2, reads * width, logits)
         return self._extras(self.tokens)
 
 
