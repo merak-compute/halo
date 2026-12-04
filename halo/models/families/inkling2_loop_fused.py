@@ -709,9 +709,13 @@ def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, p
     has_messages = messages is not None
     # A lean call (see _LEAN) rebuilds its fp32 residual reads in the backward from the residuals' own inputs.
     lean = _LEAN[0]
+    relaxed = hidden_states.shape[0] * hidden_states.shape[1] > _EXACT_MAX_TOKENS
     message_lazy = mixed_lazy = mlp_lazy = None
     if has_messages:
-        q_msg, k_msg, v_msg, mlp_msg = messages.unbind(-2)
+        # The residual's own row tensors where it handed them over (their gradients then reach its backward as they
+        # are; unbind's backward would first stack them into one [B, S, 4, H] fp32 gradient).
+        rows = getattr(messages, _MESSAGE_ROWS_ATTR, None)
+        q_msg, k_msg, v_msg, mlp_msg = rows if rows is not None else messages.unbind(-2)
         source = getattr(messages, _MESSAGE_SOURCE_ATTR, None) if lean else None
         if source is not None:
             message_lazy = k.LazyResidual(*source)
@@ -724,13 +728,14 @@ def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, p
     else:
         attention_input = layer.attention_input
         mixed_args = (block_states, None, hidden_states, attention_input.query, attention_input.norm.eps)
-        mixed = k.block_residual(*mixed_args)
         if lean:
             mixed_lazy = k.LazyResidual(*mixed_args)
-        if full:
-            q_h, k_h, v_h = mixed.unbind(-2)
+        if full and relaxed and attention_input.query.numel() == 3 * hidden_states.shape[-1]:
+            q_h, k_h, v_h = k.block_residual(*mixed_args, split=True)
+        elif full:
+            q_h, k_h, v_h = k.block_residual(*mixed_args).unbind(-2)
         else:
-            q_h = k_h = v_h = _only_row(mixed)
+            q_h = k_h = v_h = _only_row(k.block_residual(*mixed_args))
     q_row, k_row, v_row = (0, 1, 2) if full else (0, 0, 0)
     if full:
         if has_messages:
@@ -773,7 +778,10 @@ def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, p
         extra_block = None
     mlp_input = layer.mlp_input
     mlp_args = (block_states, extra_block, residual, mlp_input.query, mlp_input.norm.eps)
-    mlp_h = _only_row(k.block_residual(*mlp_args))
+    # The residual has two readers, this block residual (as its partial state) and the layer's last node: the latter
+    # leaves its gradient in ``link`` and the former's backward kernel adds it, instead of a cast and an add by autograd.
+    link = [] if relaxed else None
+    mlp_h = _only_row(k.block_residual(*mlp_args, link=link))
     if lean:
         mlp_lazy = k.LazyResidual(*mlp_args)
     if has_messages:
@@ -789,7 +797,7 @@ def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, p
     else:
         moe_in = _norm_cast(layer.post_attention_layernorm, mlp_h, dtype, row(mlp_lazy, 0), norm_out)
     moe_out = layer.mlp(moe_in)
-    return k.conv_residual_out(moe_out, _conv_weight(layer.post_mlp_convolution), residual)
+    return k.conv_residual_out(moe_out, _conv_weight(layer.post_mlp_convolution), residual, link)
 
 
 def _bind(params: tuple[str, ...], args: tuple, kwargs: dict) -> dict | None:
@@ -829,6 +837,7 @@ def _layer_forward(upstream, params: tuple[str, ...]):
     def forward(self, *args, **kwargs):
         bound = _bind(params, args, kwargs) if inkling2_fused_enabled() else None
         if bound is None or not _covers(self, bound):
+            args, kwargs = _real_messages(args, kwargs)
             return upstream(self, *args, **kwargs)
         extra = dict(bound["extra"])
         position_ids = extra.pop("position_ids")
@@ -889,6 +898,9 @@ class _CheckpointPlan:
         self.spare: dict[tuple[int, int], int] = {}
         self.settled: set[tuple[int, int]] = set()
         self.costs: dict[tuple[int, int], tuple] = {}
+        # Shapes above the lean threshold whose kept calls are not lean after all (see _settle).
+        self.full: set[tuple[int, int]] = set()
+        self.hidden = 0
 
     def begin(self, layer, hidden: torch.Tensor) -> None:
         config = layer.self_attn.config
@@ -896,6 +908,7 @@ class _CheckpointPlan:
         self.total = config.num_hidden_layers + loop * (config.loop_num_passes - 1)
         self.calls = 0
         self.tokens = (hidden.shape[0], hidden.shape[1])
+        self.hidden = hidden.shape[-1]
         self.measure = None
         if not inkling2_checkpoint_plan_enabled():
             self.keep = 0
@@ -1015,6 +1028,13 @@ class _CheckpointPlan:
         norm_cost, bias_cost = self.costs.get(tokens, (0, 0))
         self.spare[tokens] = int(budget - peak + norm * norm_cost + hold * bias_cost)
         self.settled.add(tokens)
+        # With room for everything the lean calls rebuild (and a fifth more), they hold it instead: per token and
+        # call, in hidden-size bytes, the fp32 residual reads (4 per row), and with messages their 16 and the four
+        # gates' 32 of logits. 8192x1 has it (28 of 45 GiB spare); no 16,384-token shape does.
+        if keep == self.total and len(self.kinds) >= self.total:
+            units = sum((16 if full else 8) + (48 if messages else 0) for full, messages in self.kinds)
+            if self.spare[tokens] >= 1.2 * units * self.hidden * tokens[0] * tokens[1]:
+                self.full.add(tokens)
 
     def _extras(self, tokens) -> tuple[bool, bool]:
         spare, (norm_cost, bias_cost) = self.spare.get(tokens, 0), self.costs.get(tokens, (0, 0))
@@ -1035,6 +1055,25 @@ _PLAN = _CheckpointPlan()
 _LEAN = [False]
 _LEAN_MIN_TOKENS = 4096
 _MESSAGE_SOURCE_ATTR = "_halo_message_source"
+_MESSAGE_ROWS_ATTR = "_halo_message_rows"
+# Tokens per step up to which every node keeps the exact arithmetic of the tree before it: 1024x1 is reproducible to
+# the bit (losses 1.27838 1.09037 0.94943 0.84384 0.61560) and any last-bit change re-rolls its trajectory against a
+# 0.5% band. The split residual rows and the in-kernel residual gradient add are not bit-identical there (the
+# backward kernel's products contract differently around the row select and the extra add), so they run above it.
+_EXACT_MAX_TOKENS = 1024
+
+
+def _real_messages(args: tuple, kwargs: dict) -> tuple[tuple, dict]:
+    """``args`` / ``kwargs`` of a looped layer with the messages as a tensor in the autograd graph: the message
+    residual's split rows stacked (the tensor it returned beside them carries their values but no graph)."""
+    messages = args[2] if len(args) > 2 else kwargs.get("messages")
+    rows = getattr(messages, _MESSAGE_ROWS_ATTR, None) if isinstance(messages, torch.Tensor) else None
+    if rows is None:
+        return args, kwargs
+    stacked = torch.stack(rows, dim=-2)
+    if len(args) > 2:
+        return (*args[:2], stacked, *args[3:]), kwargs
+    return args, {**kwargs, "messages": stacked}
 
 
 def _planned_forward(inner):
@@ -1060,6 +1099,7 @@ def _planned_forward(inner):
                 and isinstance(hidden, torch.Tensor)
                 and hidden.dim() == 3
                 and hidden.shape[0] * hidden.shape[1] > _LEAN_MIN_TOKENS
+                and _PLAN.tokens not in _PLAN.full
             )
             previous, _LEAN[0] = _LEAN[0], lean
             try:
@@ -1067,6 +1107,7 @@ def _planned_forward(inner):
             finally:
                 _LEAN[0] = previous
         else:
+            args, kwargs = _real_messages(args, kwargs)
             out = self._gradient_checkpointing_func(functools.partial(inner, self, **kwargs), *args)
         if measuring:
             _PLAN.record(index, torch.cuda.memory_allocated() - before)
@@ -1108,9 +1149,20 @@ def _message_residual_forward(upstream):
         if not _residual_covers(self, block_states, partial_block_states):
             return upstream(self, block_states, partial_block_states, loop_layer_idx)
         query = self.query[loop_layer_idx]
-        out = _kernels().block_residual(block_states, None, partial_block_states, query, self.norm.eps)
+        args = (block_states, None, partial_block_states, query, self.norm.eps)
+        count = partial_block_states.numel() // partial_block_states.shape[-1]
+        if torch.is_grad_enabled() and query.dim() == 2 and 1 < query.shape[0] <= 4 and count > _EXACT_MAX_TOKENS:
+            # The rows as tensors of their own for the fused layer (the only reader of the messages); ``out`` is the
+            # same buffer as ``[.., K, H]`` and carries no graph: _real_messages restacks the rows for any other path.
+            rows = _kernels().block_residual(*args, split=True)
+            first = rows[0]
+            out = torch.empty(0, device=first.device, dtype=first.dtype)
+            out = out.set_(first.untyped_storage(), first.storage_offset(), (len(rows), *first.shape)).movedim(0, -2)
+            setattr(out, _MESSAGE_ROWS_ATTR, rows)
+        else:
+            out = _kernels().block_residual(*args)
         # What a lean decoder call rebuilds these messages from in its backward, instead of holding them.
-        setattr(out, _MESSAGE_SOURCE_ATTR, (block_states, None, partial_block_states, query, self.norm.eps))
+        setattr(out, _MESSAGE_SOURCE_ATTR, args)
         return out
 
     setattr(forward, _MARK, True)

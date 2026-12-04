@@ -243,7 +243,7 @@ def frozen_moe_tail(gate_up, down, offs, weights, sorted_token_idx, inv_map, gat
 # ----------------------------------------------------------------------------------------------------------------------
 
 
-@triton.jit(do_not_specialize=["n_blocks"])
+@triton.jit(do_not_specialize=["n_blocks", "out_st", "out_sk"])
 def _br_fwd_kernel(
     blk_ptr,
     stride_bt,
@@ -255,6 +255,8 @@ def _br_fwd_kernel(
     stride_pt,
     q_ptr,
     out_ptr,
+    out_st,
+    out_sk,
     H,
     eps,
     scale,
@@ -311,7 +313,8 @@ def _br_fwd_kernel(
         c_e = e_e / den * r_e
     c_b = e_b / den[None, :] * r_b[:, None]
     c_p = e_p / den * r_p
-    out_row = out_ptr + t * (K * H)
+    # Token stride and row stride of the output: [tokens, K, H], or [K, tokens, H] (each row a tensor of its own).
+    out_row = out_ptr + t * out_st
     for h0 in range(0, H, BLOCK_H):
         h = h0 + hh
         hm = h < H
@@ -321,7 +324,26 @@ def _br_fwd_kernel(
         if HAS_EXT:
             xe = tl.load(ext_row + h, mask=hm, other=0.0).to(tl.float32)
             o += c_e[:, None] * xe[None, :]
-        tl.store(out_row + kk[:, None] * H + h[None, :], o, mask=km[:, None] & hm[None, :])
+        tl.store(out_row + kk[:, None].to(tl.int64) * out_sk + h[None, :], o, mask=km[:, None] & hm[None, :])
+
+
+@triton.jit
+def _br_dout(
+    dout_ptr, d1_ptr, d2_ptr, d3_ptr, t, kk, h, hm, m2, H, K: tl.constexpr, SPLIT_D: tl.constexpr
+):
+    """The output gradient's ``[K, BLOCK_H]`` tile of token ``t``: from one ``[tokens, K, H]`` tensor, or
+    (``SPLIT_D``) from one ``[tokens, H]`` tensor per row (at most four), selected row by row."""
+    if SPLIT_D:
+        d = tl.where(kk[:, None] == 0, tl.load(dout_ptr + t * H + h, mask=hm, other=0.0).to(tl.float32)[None, :], 0.0)
+        if K > 1:
+            d = tl.where(kk[:, None] == 1, tl.load(d1_ptr + t * H + h, mask=hm, other=0.0).to(tl.float32)[None, :], d)
+        if K > 2:
+            d = tl.where(kk[:, None] == 2, tl.load(d2_ptr + t * H + h, mask=hm, other=0.0).to(tl.float32)[None, :], d)
+        if K > 3:
+            d = tl.where(kk[:, None] == 3, tl.load(d3_ptr + t * H + h, mask=hm, other=0.0).to(tl.float32)[None, :], d)
+    else:
+        d = tl.load(dout_ptr + t * (K * H) + kk[:, None] * H + h[None, :], mask=m2, other=0.0).to(tl.float32)
+    return d
 
 
 @triton.jit(do_not_specialize=["n_blocks"])
@@ -336,6 +358,10 @@ def _br_bwd_kernel(
     stride_pt,
     q_ptr,
     dout_ptr,
+    d1_ptr,
+    d2_ptr,
+    d3_ptr,
+    padd_ptr,
     dblk_ptr,
     dext_ptr,
     dpar_ptr,
@@ -347,6 +373,8 @@ def _br_bwd_kernel(
     K: tl.constexpr,
     KP: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    SPLIT_D: tl.constexpr = False,
+    PADD: tl.constexpr = False,
 ):
     t = tl.program_id(0).to(tl.int64)
     rb = tl.arange(0, MAXB)
@@ -357,7 +385,6 @@ def _br_bwd_kernel(
     blk_row = blk_ptr + t * stride_bt + rb[:, None] * stride_bn
     par_row = par_ptr + t * stride_pt
     ext_row = ext_ptr + t * stride_et
-    dout_row = dout_ptr + t * (K * H)
     ss_b = tl.zeros([MAXB], tl.float32)
     dq_b = tl.zeros([MAXB, KP], tl.float32)
     dw_b = tl.zeros([MAXB, KP], tl.float32)
@@ -372,7 +399,7 @@ def _br_bwd_kernel(
         hm = h < H
         m2 = km[:, None] & hm[None, :]
         q = tl.load(q_ptr + kk[:, None] * H + h[None, :], mask=m2, other=0.0).to(tl.float32)
-        d = tl.load(dout_row + kk[:, None] * H + h[None, :], mask=m2, other=0.0).to(tl.float32)
+        d = _br_dout(dout_ptr, d1_ptr, d2_ptr, d3_ptr, t, kk, h, hm, m2, H, K, SPLIT_D)
         xb = tl.load(blk_row + h[None, :], mask=bm[:, None] & hm[None, :], other=0.0).to(tl.float32)
         ss_b += tl.sum(xb * xb, axis=1)
         dq_b += tl.sum(xb[:, None, :] * q[None, :, :], axis=2)
@@ -423,7 +450,7 @@ def _br_bwd_kernel(
         hm = h < H
         m2 = km[:, None] & hm[None, :]
         q = tl.load(q_ptr + kk[:, None] * H + h[None, :], mask=m2, other=0.0).to(tl.float32)
-        d = tl.load(dout_row + kk[:, None] * H + h[None, :], mask=m2, other=0.0).to(tl.float32)
+        d = _br_dout(dout_ptr, d1_ptr, d2_ptr, d3_ptr, t, kk, h, hm, m2, H, K, SPLIT_D)
         bmask = bm[:, None] & hm[None, :]
         xb = tl.load(blk_row + h[None, :], mask=bmask, other=0.0).to(tl.float32)
         dy_b = tl.sum(w_b[:, :, None] * d[None, :, :], axis=1) + scale * tl.sum(dS_b[:, :, None] * q[None, :, :], axis=1)
@@ -432,6 +459,9 @@ def _br_bwd_kernel(
         xp = tl.load(par_row + h, mask=hm, other=0.0).to(tl.float32)
         dy_p = tl.sum(w_p[:, None] * d, axis=0) + scale * tl.sum(dS_p[:, None] * q, axis=0)
         dx_p = r_p * dy_p - xp * (r_p * r_p * m_p)
+        if PADD:
+            # The partial state's other gradient (its second consumer's), as autograd would add the two.
+            dx_p = dx_p.to(dpar_ptr.dtype.element_ty) + tl.load(padd_ptr + t * H + h, mask=hm, other=0.0).to(tl.float32)
         tl.store(dpar_ptr + t * H + h, dx_p.to(dpar_ptr.dtype.element_ty), mask=hm)
         if HAS_EXT:
             xe = tl.load(ext_row + h, mask=hm, other=0.0).to(tl.float32)
@@ -485,8 +515,13 @@ def _pow2(n: int, floor: int = 2) -> int:
 
 
 class _BlockResidual(torch.autograd.Function):
+    """``link`` (a list): the node that also reads ``partial`` leaves its gradient there instead of returning it, and
+    this backward adds it in the kernel (where autograd would cast it and add the two in passes of their own).
+    ``split``: the ``K`` rows as ``K`` tensors ``[*lead, H]`` (one ``[K, *lead, H]`` buffer), whose gradients the
+    backward reads as they come, where ``unbind`` would stack them into one ``[*lead, K, H]`` gradient first."""
+
     @staticmethod
-    def forward(ctx, blocks, extra, partial, query, eps):
+    def forward(ctx, blocks, extra, partial, query, eps, link, split):
         H = partial.shape[-1]
         lead = partial.shape[:-1]
         tokens = partial.numel() // H
@@ -503,7 +538,9 @@ class _BlockResidual(torch.autograd.Function):
             # Never read; at the blocks' dtype, so the kernel compiles one variant for both.
             blk, stride_bt, stride_bn = (ext if extra is not None and ext.dtype == blocks.dtype else blocks), 0, 0
         q = query.contiguous()
-        out = torch.empty((*lead, k, H), device=partial.device, dtype=torch.float32)
+        split = bool(split) and 1 < k <= 4 and tokens > 0
+        shape = (k, *lead, H) if split else (*lead, k, H)
+        out = torch.empty(shape, device=partial.device, dtype=torch.float32)
         if tokens:
             _br_fwd_kernel[(tokens,)](
                 blk,
@@ -516,6 +553,8 @@ class _BlockResidual(torch.autograd.Function):
                 stride_p,
                 q,
                 out,
+                H if split else k * H,
+                tokens * H if split else H,
                 H,
                 eps,
                 H**-0.5,
@@ -529,19 +568,30 @@ class _BlockResidual(torch.autograd.Function):
         ctx.save_for_backward(blk, ext, par, q)
         ctx.meta = (n, k, H, tokens, eps, stride_bt, stride_bn, stride_e, stride_p, extra is not None)
         ctx.shapes = (blocks.shape, blocks.dtype, None if extra is None else (extra.shape, extra.dtype), partial.shape)
+        ctx.link, ctx.split = link, split
+        if split:
+            # Tensors of their own on the one buffer (not views of it: nothing ties a row's gradient to the others').
+            storage, row = out.untyped_storage(), tokens * H
+            return tuple(
+                torch.empty(0, device=out.device, dtype=out.dtype).set_(storage, index * row, (*lead, H))
+                for index in range(k)
+            )
         return out
 
     @staticmethod
-    def backward(ctx, dout):
+    def backward(ctx, *douts):
         blk, ext, par, q = ctx.saved_tensors
         n, k, H, tokens, eps, stride_bt, stride_bn, stride_e, stride_p, has_ext = ctx.meta
         blocks_shape, blocks_dtype, extra_meta, partial_shape = ctx.shapes
-        dout = dout.contiguous()
-        device = dout.device
+        douts = [dout.contiguous() for dout in douts]
+        douts += [douts[0]] * (4 - len(douts))
+        device = douts[0].device
         dblk = torch.empty((*blocks_shape[:-2], n, H), device=device, dtype=blocks_dtype) if n else None
         dpar = torch.empty(partial_shape, device=device, dtype=par.dtype)
         dext = torch.empty(extra_meta[0], device=device, dtype=extra_meta[1]) if has_ext else None
         block_h, warps = BR_BWD_CONFIG if k == 1 else BR_BWD_MULTI_CONFIG
+        link, ctx.link = ctx.link, None
+        padd = link.pop() if link else None
         if tokens:
             _br_bwd_kernel[(tokens,)](
                 blk,
@@ -553,7 +603,8 @@ class _BlockResidual(torch.autograd.Function):
                 par,
                 stride_p,
                 q,
-                dout,
+                *douts[:4],
+                padd if padd is not None else dpar,
                 dblk if dblk is not None else (dext if dext is not None else dpar),
                 dext if dext is not None else dpar,
                 dpar,
@@ -565,11 +616,13 @@ class _BlockResidual(torch.autograd.Function):
                 K=k,
                 KP=_pow2(k),
                 BLOCK_H=block_h,
+                SPLIT_D=ctx.split,
+                PADD=padd is not None,
                 num_warps=warps,
             )
         if dblk is None:
             dblk = torch.zeros(blocks_shape, device=device, dtype=blocks_dtype)
-        return dblk, dext, dpar, None, None
+        return dblk, dext, dpar, None, None, None, None
 
 
 def block_residual(
@@ -578,12 +631,15 @@ def block_residual(
     partial: torch.Tensor,
     query: torch.Tensor,
     eps: float = 1e-6,
-) -> torch.Tensor:
+    link: list | None = None,
+    split: bool = False,
+):
     """``[*lead, K, H]`` fp32: each of ``query``'s ``K`` rows attends, softmax over the stack, to the unweighted-RMS-
     normalized fp32 stack ``[blocks..., extra, partial]`` (``blocks`` ``[*lead, n, H]``, ``extra`` and ``partial``
-    ``[*lead, H]``), with logits scaled by ``H ** -0.5``. ``query`` is frozen."""
+    ``[*lead, H]``), with logits scaled by ``H ** -0.5``. ``query`` is frozen. ``split`` (for 2 to 4 queries): a tuple
+    of the ``K`` rows ``[*lead, H]`` instead. ``link``: see :class:`_BlockResidual`."""
     query = query.reshape(-1, partial.shape[-1])
-    return _BlockResidual.apply(blocks, extra, partial, query, float(eps))
+    return _BlockResidual.apply(blocks, extra, partial, query, float(eps), link, split)
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -760,7 +816,8 @@ class _ConvResidualOut(torch.autograd.Function):
     """``(residual + ShortConvolution(x).float()).to(x.dtype)``."""
 
     @staticmethod
-    def forward(ctx, x, weight, residual):
+    def forward(ctx, x, weight, residual, link):
+        ctx.link = link
         b, seq, c = x.shape
         x2 = x.reshape(-1, c)
         if not x2.is_contiguous():
@@ -798,7 +855,13 @@ class _ConvResidualOut(torch.autograd.Function):
         if not g.is_contiguous():
             g = g.contiguous()
         dx, _ = _conv_backward(g, weight, seq, False, False, x_dtype)
-        return dx.view(b, seq, c), None, g.view(b, seq, c).to(r_dtype)
+        link, ctx.link = ctx.link, None
+        if link is not None:
+            # The residual's gradient is this node's own, uncast: left for the residual's other reader (the MLP
+            # input's block residual, whose backward runs after this one) to add in its kernel.
+            link.append(g)
+            return dx.view(b, seq, c), None, None, None
+        return dx.view(b, seq, c), None, g.view(b, seq, c).to(r_dtype), None
 
 
 def conv_residual_fp32(x: torch.Tensor, weight: torch.Tensor, add: torch.Tensor | None) -> torch.Tensor:
@@ -807,9 +870,13 @@ def conv_residual_fp32(x: torch.Tensor, weight: torch.Tensor, add: torch.Tensor 
     return _ConvResidualFp32.apply(x, weight, add)
 
 
-def conv_residual_out(x: torch.Tensor, weight: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
-    """``(residual + y.float()).to(x.dtype)`` for the short convolution's output ``y`` at ``x``."""
-    return _ConvResidualOut.apply(x, weight, residual)
+def conv_residual_out(
+    x: torch.Tensor, weight: torch.Tensor, residual: torch.Tensor, link: list | None = None
+) -> torch.Tensor:
+    """``(residual + y.float()).to(x.dtype)`` for the short convolution's output ``y`` at ``x``. ``link``: the list
+    also given to the :func:`block_residual` that reads ``residual`` as its partial state, which then carries the
+    residual's whole gradient (this node returns none for it)."""
+    return _ConvResidualOut.apply(x, weight, residual, link)
 
 
 # ----------------------------------------------------------------------------------------------------------------------
