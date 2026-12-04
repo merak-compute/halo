@@ -90,8 +90,11 @@ class _PaddedHeadCrossEntropy(torch.autograd.Function):
                 predicted_tokens_ptr=None,
                 predicted_tokens_stride=0,
                 n_cols=vocab,
-                n_non_ignore=n_non_ignore,
-                sum_non_ignore_weight=n_non_ignore,
+                # As floats: Triton compiles a kernel again for an integer argument that is 1 or a multiple of 16, and
+                # the trained-token count is one batch in sixteen (step 8 of 8192x1 took 1.12 s for 0.62: the compile).
+                # The kernel only divides by them, as fp32 either way.
+                n_non_ignore=float(n_non_ignore),
+                sum_non_ignore_weight=float(n_non_ignore),
                 weight_sum=0.0,
                 ignore_index=ignore_index,
                 lse_square_scale=0.0,

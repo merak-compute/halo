@@ -12,6 +12,7 @@ from __future__ import annotations
 import functools
 import gc
 import logging
+import math
 import sys
 import threading
 import time
@@ -540,6 +541,10 @@ def _dynamic_key_value(proj, x: torch.Tensor, norm: int):
     return out.transpose(1, 2)
 
 
+def _power_of_two(value: float) -> bool:
+    return value > 0 and math.frexp(value)[0] == 0.5
+
+
 class _ProjectionGroup(torch.autograd.Function):
     """``[x @ W.T (+ (x @ A.T) @ B.T * scaling)]`` for frozen weights ``W`` and LoRA ``A``/``B`` (or none) reading one
     input: the LoRA term accumulated into the frozen projection's output by the GEMM itself, and in the backward every
@@ -593,8 +598,14 @@ class _ProjectionGroup(torch.autograd.Function):
             else:
                 d_x.addmm_(g, weight)
             if lora_a is not None:
-                d_low = torch.mm(g, lora_b).mul_(scaling)
-                d_b = torch.mm(g.t(), low).mul_(scaling)
+                if _power_of_two(scaling):
+                    # The GEMM scales by a power of two exactly, before it rounds: the bits of the product scaled
+                    # after it, in one launch instead of two (sbx/lorab.py).
+                    d_low = g.new_empty((g.shape[0], lora_b.shape[1])).addmm_(g, lora_b, beta=0.0, alpha=scaling)
+                    d_b = g.new_empty((g.shape[1], low.shape[1])).addmm_(g.t(), low, beta=0.0, alpha=scaling)
+                else:
+                    d_low = torch.mm(g, lora_b).mul_(scaling)
+                    d_b = torch.mm(g.t(), low).mul_(scaling)
                 if merged:
                     pending.append((len(lora_grads), d_low, lora_a))
                     lora_grads += [None, d_b]
@@ -1134,6 +1145,18 @@ class _CheckpointPlan:
                 band = sys.modules.get("halo.kernels.inkling2_band_attention")
                 idle = band.idle_logits_bytes() if band is not None and tokens[0] * tokens[1] > _GRAPH_MAX_TOKENS else 0
                 self.spare[tokens] = int(max(room, 0)) + idle
+            # The next step holds more than any before it (the added calls, the extras): have the allocator take that
+            # memory from the device now, in a step that is still settling, not in the first step of the final plan
+            # (2048x8: 1.134 s for that step against 1.112 for the ones after it).
+            norm, reads, hold = self._extras(tokens)
+            norm_cost, reads_cost, bias_cost = self.costs.get(tokens, (0, 0, 0))
+            more = (keep - self.keep) * fallback + norm * norm_cost + reads * reads_cost + hold * bias_cost
+            grow = min(peak + more, budget) - torch.cuda.memory_reserved()
+            if grow > (256 << 20):
+                try:
+                    torch.empty(int(grow), dtype=torch.uint8, device="cuda")
+                except RuntimeError:  # no such block to be had: the step allocates as it goes
+                    pass
             self.peaks[tokens] = (self.keep, peak, fallback)
             self.details[tokens] = ("final", keep, fallback, peak, budget)
         logger.info(
@@ -1178,7 +1201,9 @@ class _CheckpointPlan:
 
     def _extras(self, tokens) -> tuple[bool, bool, bool]:
         spare, costs = self.spare.get(tokens, 0), self.costs.get(tokens, (0, 0, 0))
-        return tuple(spare >= 1.2 * sum(costs[: count + 1]) for count in range(3))
+        # (1.15: the third step's estimated room at 16,384 tokens is 11.0 to 11.3 GiB for the first two's 9.4, and
+        # the step after it measures 11.9.)
+        return tuple(spare >= 1.15 * sum(costs[: count + 1]) for count in range(3))
 
     def extras(self, layer, hidden: torch.Tensor) -> tuple[bool, bool, bool]:
         """What the running shape's plan left room for (and a fifth more) in its lean calls, the cheapest per
