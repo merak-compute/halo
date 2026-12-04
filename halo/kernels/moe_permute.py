@@ -42,7 +42,8 @@ def _gather_reduce_kernel(
 
 
 # ``weight_grad`` is a runtime branch, so the one binary the EP warm-up compiles serves both cases.
-@triton.jit(do_not_specialize=["grad_out_stride", "weight_grad"])
+# (``grad_out_stride`` is specialized: its divisibility by 16 lets the gradient rows load as vectors.)
+@triton.jit(do_not_specialize=["weight_grad"])
 def _weighted_unpermute_bwd_kernel(
     grad_out_ptr,
     expert_out_ptr,
@@ -70,6 +71,61 @@ def _weighted_unpermute_bwd_kernel(
             dot += grad * y
     if weight_grad:
         tl.store(grad_weight_ptr + row, tl.sum(dot, axis=0))
+
+
+# ``hidden`` stays specialized: only with its divisibility by 16 known are a row's loads and stores vector ones (the
+# unspecialized kernel took 0.34 ms where this takes 0.20).
+@triton.jit(do_not_specialize=["n_rows"])
+def _gather_rows_kernel(
+    src_ptr,
+    idx_ptr,
+    weight_ptr,
+    out_ptr,
+    n_rows,
+    hidden,
+    WEIGHTED: tl.constexpr,
+    ROWS: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+    row_ok = rows < n_rows
+    cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    mask = row_ok[:, None] & (cols < hidden)[None, :]
+    src_rows = tl.load(idx_ptr + rows, mask=row_ok, other=0).to(tl.int64)
+    values = tl.load(src_ptr + src_rows[:, None] * hidden + cols[None, :], mask=mask, other=0.0)
+    if WEIGHTED:
+        weight = tl.load(weight_ptr + rows, mask=row_ok, other=0.0).to(tl.float32)
+        values = (values.to(tl.float32) * weight[:, None]).to(out_ptr.dtype.element_ty)
+    tl.store(out_ptr + rows[:, None] * hidden + cols[None, :], values, mask=mask)
+
+
+# Rows a program and columns a tile of the row gather: at 131,072 rows of 2,304 bf16 values, 0.197 ms (32, 128) and
+# 0.203 (16, 256) against 0.359 for index_select and 0.321 for one row a program in 1,024-column tiles.
+_GATHER_ROWS = 16
+_GATHER_BLOCK_H = 256
+
+
+def gather_rows(src: torch.Tensor, index: torch.Tensor, weight: torch.Tensor | None = None) -> torch.Tensor:
+    """``src.index_select(0, index)`` for a 2-D CUDA ``src``, or with ``weight`` (one per output row)
+    ``(src[index].float() * weight.float())`` rounded to ``src``'s dtype: the same values, in a tiled kernel."""
+    hidden = src.shape[-1]
+    n_rows = index.shape[0]
+    out = torch.empty((n_rows, hidden), device=src.device, dtype=src.dtype)
+    if n_rows and hidden:
+        grid = (triton.cdiv(n_rows, _GATHER_ROWS), triton.cdiv(hidden, _GATHER_BLOCK_H))
+        _gather_rows_kernel[grid](
+            src.contiguous(),
+            index.contiguous(),
+            weight.contiguous() if weight is not None else src,
+            out,
+            n_rows,
+            hidden,
+            WEIGHTED=weight is not None,
+            ROWS=_GATHER_ROWS,
+            BLOCK_H=_GATHER_BLOCK_H,
+            num_warps=4,
+        )
+    return out
 
 
 def build_inv_map(sorted_token_idx: torch.Tensor, recv_N: int, width: int) -> torch.Tensor:
@@ -133,6 +189,8 @@ class MoEGatherPermute(torch.autograd.Function):
     @staticmethod
     def forward(ctx, tokens: torch.Tensor, sorted_token_idx: torch.Tensor, inv_map: torch.Tensor):
         ctx.save_for_backward(inv_map)
+        if tokens.is_cuda and tokens.dim() == 2 and tokens.is_floating_point() and sorted_token_idx.dtype == torch.long:
+            return gather_rows(tokens, sorted_token_idx)
         return tokens.index_select(0, sorted_token_idx)
 
     @staticmethod

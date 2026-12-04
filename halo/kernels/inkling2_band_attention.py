@@ -263,7 +263,9 @@ def _band_dq_from_ds_kernel(
 FWD_CONFIG_LARGE = (128, 64, 8, 3)
 DQ_FROM_DS_CONFIG = (64, 64, 4, 3)
 DKDV_CONFIG_LARGE = (64, 64, 4, 2)  # BM (queries), BN (keys); the dK/dV pass stores dS too
-DKDV_SMALL_TOKENS = 2048
+# Up to this many tokens the dK/dV pass takes half-width key blocks. Backward of one call, full / half width (same
+# bits): 1x1024 0.196 / 0.183 ms, 1x2048 0.272 / 0.383, 1x4096 0.537 / 0.744 (so not at 2,048, where it was before).
+DKDV_SMALL_TOKENS = 1024
 
 
 def _strides(t: torch.Tensor) -> tuple[int, int, int]:

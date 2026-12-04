@@ -203,6 +203,7 @@ class _FrozenMoETail(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out):
         from halo.kernels.inkling2_expert_gemm import backward_mm  # noqa: PLC0415
+        from halo.kernels.moe_permute import gather_rows  # noqa: PLC0415
 
         gate_up, down, offs, weights, sorted_token_idx = ctx.saved_tensors
         gate_cap, up_cap = ctx.caps
@@ -213,11 +214,14 @@ class _FrozenMoETail(torch.autograd.Function):
             # Each routed row's gradient weighted and rounded as the weighted unpermute's backward writes it, then the
             # transposed down projection as the grouped GEMM's backward runs it: the SwiGLU sees the same gradient.
             grad_out = grad_out.contiguous()
-            hidden = grad_out.shape[-1]
-            weighted = torch.empty((rows, hidden), device=grad_out.device, dtype=down.dtype)
-            _weighted_gather_kernel[(rows, triton.cdiv(hidden, 1024))](
-                grad_out, sorted_token_idx, weights, weighted, rows, H=hidden, BLOCK=1024, num_warps=4
-            )
+            if grad_out.dtype == down.dtype and sorted_token_idx.dtype == torch.long:
+                weighted = gather_rows(grad_out, sorted_token_idx, weights)
+            else:
+                hidden = grad_out.shape[-1]
+                weighted = torch.empty((rows, hidden), device=grad_out.device, dtype=down.dtype)
+                _weighted_gather_kernel[(rows, triton.cdiv(hidden, 1024))](
+                    grad_out, sorted_token_idx, weights, weighted, rows, H=hidden, BLOCK=1024, num_warps=4
+                )
             grad_activation = backward_mm(weighted, down, offs)
             del weighted
             _moe_tail_bwd_kernel[(triton.cdiv(rows, 8),)](
@@ -243,7 +247,8 @@ def frozen_moe_tail(gate_up, down, offs, weights, sorted_token_idx, inv_map, gat
 # ----------------------------------------------------------------------------------------------------------------------
 
 
-@triton.jit(do_not_specialize=["n_blocks", "out_st", "out_sk"])
+# (out_st and out_sk stay specialized: the stores vectorize only with their divisibility by 16 known.)
+@triton.jit(do_not_specialize=["n_blocks"])
 def _br_fwd_kernel(
     blk_ptr,
     stride_bt,
@@ -1614,8 +1619,10 @@ class _MessageGateNorm(torch.autograd.Function):
     [forget | message] logits: the combined fp32 state the norm reads is recomputed in the backward instead of held,
     and each input's two gradients (through the norms and through the combine) are summed in the norm kernel.
 
-    ``lean``: the logits are not held either but recomputed in the backward (two rank-``r`` GEMMs); ``h_lazy`` /
-    ``m_lazy`` (``(LazyResidual, row)``): that input is not held but rebuilt. Bit for bit either way."""
+    ``lean``: the logits are not held either but expanded again in the backward from their rank-``r`` bottleneck (one
+    GEMM; holding the bottleneck, 128 B a token, instead of rebuilding it saves the norm kernel and the [2H] -> r
+    GEMM: ~0.15 ms a gate at 16,384 tokens); ``h_lazy`` / ``m_lazy`` (``(LazyResidual, row)``): that input is not held
+    but rebuilt. Bit for bit either way."""
 
     @staticmethod
     def forward(ctx, h, m, down, stacked, weight, gate_eps, norm_eps, out_dtype, lean, h_lazy, m_lazy):
@@ -1626,19 +1633,22 @@ class _MessageGateNorm(torch.autograd.Function):
         block = triton.next_power_of_2(H)
         combined = torch.empty((tokens, H), device=h.device, dtype=torch.float32)
         out = torch.empty((*h.shape[:-1], H), device=h.device, dtype=out_dtype)
-        fg = _gate_logits(h2, sh, m2, sm, H, tokens, down, stacked, gate_eps)
+        low = _gate_low(h2, sh, m2, sm, H, tokens, down, gate_eps)
+        fg = _gate_logits(low, stacked)
         if tokens:
             grid = (tokens, triton.cdiv(H, _COMBINE_BLOCK))
             _msg_combine_fwd_kernel[grid](fg, h2, sh, m2, sm, combined, H, BLOCK_H=_COMBINE_BLOCK, num_warps=4)
             _rms_cast_fwd_kernel[(tokens,)](combined, H, weight, out, H, norm_eps, out, BLOCK_H=block, num_warps=4)
+        # Lean: the rank-r bottleneck (r values per token) stands in for the [2H] logits it expands to.
         ctx.save_for_backward(
             h2 if h_lazy is None else None,
             m2 if m_lazy is None else None,
-            None if lean else fg,
+            low if lean else fg,
             down,
             stacked,
             weight,
         )
+        ctx.lean = lean
         ctx.lazy = (h_lazy, m_lazy)
         ctx.meta = (sh, sm, H, tokens, gate_eps, norm_eps, h.shape, h.dtype, m.dtype)
         return out
@@ -1653,8 +1663,8 @@ class _MessageGateNorm(torch.autograd.Function):
             h2, sh = _lazy_rows(h_lazy, tokens)
         if m_lazy is not None:
             m2, sm = _lazy_rows(m_lazy, tokens)
-        if fg is None:
-            fg = _gate_logits(h2, sh, m2, sm, H, tokens, down, stacked, gate_eps)
+        if ctx.lean:
+            fg = _gate_logits(fg, stacked)
         dout = dout.contiguous()
         block = triton.next_power_of_2(H)
         dh = torch.empty(shape, device=dout.device, dtype=torch.float32)
@@ -1672,8 +1682,8 @@ class _MessageGateNorm(torch.autograd.Function):
         return dh.to(h_dtype), dm.to(m_dtype), None, None, None, None, None, None, None, None, None
 
 
-def _gate_logits(h2, sh, m2, sm, H, tokens, down, stacked, gate_eps):
-    """``F.linear(F.linear(message_norm_cat(h, m), down), stacked)``, ``[tokens, 2H]``."""
+def _gate_low(h2, sh, m2, sm, H, tokens, down, gate_eps):
+    """``F.linear(message_norm_cat(h, m), down)``, the gate's ``[tokens, r]`` bottleneck."""
     import torch.nn.functional as F  # noqa: PLC0415
 
     gate_in = torch.empty((tokens, 2 * H), device=h2.device, dtype=down.dtype)
@@ -1681,7 +1691,14 @@ def _gate_logits(h2, sh, m2, sm, H, tokens, down, stacked, gate_eps):
         _msg_normcat_fwd_kernel[(tokens,)](
             h2, sh, m2, sm, gate_in, H, gate_eps, BLOCK_H=triton.next_power_of_2(H), num_warps=8
         )
-    return F.linear(F.linear(gate_in, down).to(stacked.dtype), stacked)
+    return F.linear(gate_in, down)
+
+
+def _gate_logits(low, stacked):
+    """The ``[tokens, 2H]`` [forget | message] logits of a gate's bottleneck: ``F.linear(low, stacked)``."""
+    import torch.nn.functional as F  # noqa: PLC0415
+
+    return F.linear(low.to(stacked.dtype), stacked)
 
 
 def message_gate_norm(
