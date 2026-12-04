@@ -254,8 +254,19 @@ class DeepEPBackend(ABC):
         """Combine → ``combined_x``."""
 
     @abstractmethod
-    def combine_backward(self, grad_combined_x, handle):
-        """A combine's backward, a dispatch reusing the routing layout ``handle`` carries → ``grad_x``."""
+    def combine_backward(self, grad_combined_x, handle, *, keep_wire_width: bool = False):
+        """A combine's backward, a dispatch reusing the routing layout ``handle`` carries → ``grad_x``, at the wire's
+        row width under ``keep_wire_width`` (the combine was handed rows of that width)."""
+
+    @property
+    def wire_hidden(self) -> int:
+        """The row width this backend moves; rows of another width are repacked on the way in."""
+        return self._d.hidden_dim
+
+    def wire_rows_of(self, t: torch.Tensor) -> torch.Tensor | None:
+        """``t`` widened to the wire's rows where it is the leading columns of rows already laid out at that stride,
+        else None."""
+        return None
 
     def destroy(self, *, free_buffer: bool) -> None:
         arena, self._arena = self._arena, None
@@ -385,16 +396,33 @@ class _ElasticBackend(DeepEPBackend):
         )
         return self._slice(combined_x)
 
-    def combine_backward(self, grad_combined_x, handle):
+    def combine_backward(self, grad_combined_x, handle, *, keep_wire_width: bool = False):
         # num_sms must be explicit here: a handle-reuse dispatch resolves it too late, so 0 raises NoneType % int.
         grad_x, _, _, _, _ = self.buffer.dispatch(
             self._pad(grad_combined_x), handle=handle, num_sms=self._resolved_num_sms, num_qps=DEEPEP_NUM_QPS
         )
-        return self._slice(grad_x)
+        return grad_x if keep_wire_width else self._slice(grad_x)
+
+    @property
+    def wire_hidden(self) -> int:
+        return self._padded_hidden
+
+    def wire_rows_of(self, t: torch.Tensor) -> torch.Tensor | None:
+        """The padding columns of such rows travel and are dropped on the far side like any other's, whatever they
+        hold: dispatch copies whole rows and combine sums them column by column."""
+        padded, hidden = self._padded_hidden, self._d.hidden_dim
+        if not self._needs_pad or t.dim() != 2 or t.shape[0] == 0 or t.shape[1] != hidden:
+            return None
+        if t.stride() != (padded, 1):
+            return None
+        if t.untyped_storage().nbytes() < (t.storage_offset() + t.shape[0] * padded) * t.element_size():
+            return None
+        return t.as_strided((t.shape[0], padded), (padded, 1))
 
     def _pad(self, t: torch.Tensor) -> torch.Tensor:
-        """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two)."""
-        if not self._needs_pad:
+        """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two); rows already at the wire width
+        pass as they are."""
+        if not self._needs_pad or t.shape[-1] == self._padded_hidden:
             return t
         hidden = self._d.hidden_dim
         out = t.new_empty((*t.shape[:-1], self._padded_hidden))
@@ -492,7 +520,7 @@ class _LegacyBackend(DeepEPBackend):
         combined_x, _, _ = self.buffer.combine(x, handle=handle, topk_weights=topk_weights)
         return combined_x
 
-    def combine_backward(self, grad_combined_x, handle):
+    def combine_backward(self, grad_combined_x, handle, *, keep_wire_width: bool = False):
         grad_x, _, _, _, _, _ = self.buffer.dispatch(grad_combined_x, handle=handle)
         return grad_x
 

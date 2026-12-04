@@ -7,8 +7,16 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+from halo.env import env_flag, ep_defer_weight_grads, gptoss_fused_expert_ffn
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
+from halo.kernels.gptoss_expert_ffn import (
+    EXPERT_GRAD_QUEUE,
+    ExpertFFNPlan,
+    gptoss_expert_ffn,
+    gptoss_expert_ffn_supported,
+)
 from halo.kernels.moe_permute import MoEExpertBiasGather
+from halo.kernels.moe_route_sort import sort_routing_by_expert
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.models.moe.expert_layout import split_interleaved_gate_up
 from halo.models.moe.family_specs import GPT_OSS
@@ -132,6 +140,109 @@ class EPGptOssMoELayer(EPMoELayerBase):
         out = self._expert_proj_single(idx, x, weight_attr)
         bias = getattr(self, f"{weight_attr}_bias", None)
         return out if bias is None else out + bias[idx]
+
+    def _fused_ffn_params(self) -> tuple[torch.Tensor | None, ...]:
+        return tuple(
+            getattr(self, name, None)
+            for name in (
+                "gate_proj_gmm",
+                "up_proj_gmm",
+                "down_proj",
+                "gate_proj_gmm_bias",
+                "up_proj_gmm_bias",
+                "down_proj_bias",
+            )
+        )
+
+    def _fused_ffn_serves(self, tokens: torch.Tensor, output_dtype: torch.dtype) -> bool:
+        """Whether the grouped path's experts run as one fused node: the plain bf16 layout with every expert bias, no
+        expert TP, adapters, low-precision format or fp32 masters."""
+        return (
+            gptoss_fused_expert_ffn()
+            and fused_glu_enabled()
+            and self.expert_tp_size == 1
+            and not self.fp32_experts
+            and not self._expert_lora_attrs
+            and (self._lowp is None or not self._lowp.enabled)
+            and output_dtype == torch.bfloat16
+            and gptoss_expert_ffn_supported(tokens, *self._fused_ffn_params())
+        )
+
+    def _compute_experts_grouped(
+        self,
+        tokens: torch.Tensor,
+        experts: torch.Tensor,
+        weights: torch.Tensor,
+        output_dtype: torch.dtype,
+        *,
+        recv_counts: tuple[int, ...] | None,
+    ) -> torch.Tensor:
+        """The base's sort, then (where :meth:`_fused_ffn_serves`) the permute, FFN and weighted unpermute as one node
+        that writes the combine's wire-width rows and leaves its weight gradients to the expert-gradient queue."""
+        if not self._fused_ffn_serves(tokens, output_dtype):
+            return super()._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
+        counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
+        token_idx, sorted_weights, expert_ids, offs, inv_map = sort_routing_by_expert(
+            experts, weights, self.experts_per_rank, counts
+        )
+        per_expert = counts is not None and env_flag("HALO_GPTOSS_FFN_PER_EXPERT", True)
+        wire = self.dispatcher.wire_hidden if env_flag("HALO_GPTOSS_FFN_WIRE", True) else tokens.shape[-1]
+        plan = ExpertFFNPlan(
+            alpha=self._gptoss_glu.alpha,
+            limit=self._gptoss_glu.limit,
+            counts=counts if per_expert else None,
+            out_stride=wire,
+            grad_stride=wire,
+            queue=EXPERT_GRAD_QUEUE if ep_defer_weight_grads() else None,
+        )
+        return gptoss_expert_ffn(
+            tokens,
+            sorted_weights.to(output_dtype),
+            *self._fused_ffn_params(),
+            token_idx,
+            expert_ids,
+            offs,
+            inv_map,
+            plan,
+        )
+
+    def _warm_expert_kernels(self, device: torch.device, dtype: torch.dtype, hidden: int, top_k: int) -> None:
+        """The base's warm-up, then the fused FFN's own kernels, forward and backward, on both GEMM layouts: a first
+        launch compiles them, and inside the dispatch/combine span that stalls every peer in DeepEP's barrier."""
+        first = not self._expert_kernels_warmed
+        super()._warm_expert_kernels(device, dtype, hidden, top_k)
+        if not (first and self._expert_kernels_warmed and self._use_grouped_mm and device.type == "cuda"):
+            return
+        tokens = torch.zeros((16, hidden), device=device, dtype=dtype)
+        if not self._fused_ffn_serves(tokens, dtype):
+            return
+        params = self._fused_ffn_params()
+        num_experts = self.experts_per_rank
+        slots = torch.arange(16 * top_k) % num_experts
+        counts = tuple(torch.bincount(slots, minlength=num_experts).tolist())
+        experts = slots.reshape(16, top_k).to(device)
+        wire = self.dispatcher.wire_hidden
+        # Identity saved-tensor hooks, as the base's warm-up installs them around its own backward.
+        hooks = torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t)
+        with torch.inference_mode(False), torch.enable_grad(), hooks:
+            for per_expert in (False, True):
+                tokens = torch.zeros((16, hidden), device=device, dtype=dtype, requires_grad=True)
+                weights = torch.zeros((16, top_k), device=device, dtype=torch.float32, requires_grad=True)
+                token_idx, sorted_weights, expert_ids, offs, inv_map = sort_routing_by_expert(
+                    experts, weights, num_experts, counts
+                )
+                plan = ExpertFFNPlan(
+                    alpha=self._gptoss_glu.alpha,
+                    limit=self._gptoss_glu.limit,
+                    counts=counts if per_expert else None,
+                    out_stride=wire,
+                    grad_stride=wire,
+                    queue=None,
+                )
+                out = gptoss_expert_ffn(
+                    tokens, sorted_weights.to(dtype), *params, token_idx, expert_ids, offs, inv_map, plan
+                )
+                torch.autograd.grad(out.float().sum(), [tokens, weights, *params], allow_unused=True)
 
     def _deinterleaved_gate_up_attrs(self) -> tuple[str, str]:
         return ("gate_proj_gmm", "up_proj_gmm") if hasattr(self, "gate_proj_gmm") else ("gate_proj", "up_proj")

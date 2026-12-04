@@ -22,8 +22,15 @@ from halo.distributed.parallelism_rules import (
     reject_custom_parallelism_under_accelerate,
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
-from halo.env import env_flag, ep_defer_reserve, ep_defer_weight_grads, gc_freeze_after_first_step
-from halo.kernels.grouped_mm import deferring_weight_grads
+from halo.distributed.expert_parallel.moe_layer.grad_sync import batched_router_grad_reduce
+from halo.env import (
+    env_flag,
+    ep_batch_router_grad_reduce,
+    ep_defer_budget_bytes,
+    ep_defer_weight_grads,
+    ep_slack_fill,
+)
+from halo.kernels.gptoss_expert_ffn import expert_grad_scope
 from halo.model_loading.liger.dispatch import (
     sanitize_liger_config,
     trl_reapplication_config,
@@ -111,10 +118,6 @@ logger = logging.getLogger(__name__)
 
 # Peak-allocated device fraction: a rank this close to full after the first optimizer step OOMs on a later backward.
 MEMORY_MARGIN_WARN_RATIO = 0.92
-# The operands a step may keep past its backward for the experts' deferred weight gradients: half of what the first
-# step's peak left free on the device less the margin, and never more than the cap.
-_DEFERRED_WEIGHT_GRADS_MARGIN_BYTES = 4 * 2**30
-_DEFERRED_WEIGHT_GRADS_MAX_BYTES = 32 * 2**30
 
 
 def thin_memory_margin_message(peak_bytes: int, total_bytes: int, rank: int) -> str | None:
@@ -310,8 +313,6 @@ class DistributedTrainerMixin(
         self._device_mesh = None
         self._fsdp_wrapped = False
         self._param_id_caches = {}
-        # The first step's peak allocation, which the deferred weight gradients' budget is taken from.
-        self._undeferred_peak_bytes: int | None = None
         self._window_modules = []
         self._window_end_armed = True
         self._warned_empty_labels = False
@@ -643,8 +644,10 @@ class DistributedTrainerMixin(
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
         try:
-            # The experts' weight gradients are computed as the scope exits, the backward done.
-            with deferring_weight_grads(*self._deferred_weight_grads()):
+            # The experts' weight gradients a backward queued are complete as the scope exits, ahead of the clip.
+            # The routers' gradients take their DP reduce in one collective as the inner scope exits.
+            batch_routers = self._ep_config is not None and ep_batch_router_grad_reduce()
+            with expert_grad_scope(*self._expert_grad_scope_args()), batched_router_grad_reduce(batch_routers):
                 loss = super().training_step(model, inputs, num_items_in_batch)
         except torch.OutOfMemoryError as e:
             # The peers die on launch failures in whatever kernel is on-stream (DeepEP combine, cuBLAS; Xid 43),
@@ -660,30 +663,18 @@ class DistributedTrainerMixin(
             free_retired_ep_buffers()
         return loss
 
-    def _deferred_weight_grads(self) -> tuple[int, frozenset[int] | set[int]]:
-        """This step's byte budget and parameters for :func:`deferring_weight_grads`: an EP run's experts, whose
-        gradients the post-backward sweep is the first to read, within half the device memory the first step's peak
-        left free, less a margin. Nothing in the first step (it measures that peak), under gradient checkpointing
-        (whose recompute holds what the budget counts as free), off CUDA or with ``HALO_EP_DEFER_WEIGHT_GRADS=0``."""
+    def _expert_grad_scope_args(self) -> tuple[int, float, frozenset[int] | set[int]]:
+        """This step's byte budget, fill factor and parameters for :func:`expert_grad_scope`: an EP run's experts, whose
+        gradients the post-backward sweep is the first to read. Nothing under gradient checkpointing (whose recompute
+        replays the expert compute inside the backward), off CUDA or with ``HALO_EP_DEFER_WEIGHT_GRADS=0``."""
         if (
             self._ep_config is None
             or not torch.cuda.is_available()
-            or self.state.global_step < 1
             or getattr(self.args, "gradient_checkpointing", False)
             or not ep_defer_weight_grads()
         ):
-            return 0, frozenset()
-        first = getattr(self, "_undeferred_peak_bytes", None) is None
-        if first:
-            self._undeferred_peak_bytes = torch.cuda.max_memory_allocated()
-        total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
-        budget = (total - self._undeferred_peak_bytes) // 2 - _DEFERRED_WEIGHT_GRADS_MARGIN_BYTES
-        budget = min(_DEFERRED_WEIGHT_GRADS_MAX_BYTES, budget)
-        if first and budget > 0 and ep_defer_reserve():
-            # Once, what the scope may keep alive: the caching allocator then holds it as one free block to carve
-            # from, where growing its pool at whichever later step keeps a record amount alive stalls that step.
-            torch.empty(budget, dtype=torch.uint8, device=torch.cuda.current_device())
-        return budget, self._get_sharded_expert_param_ids()
+            return 0, 0.0, frozenset()
+        return ep_defer_budget_bytes(), ep_slack_fill(), self._get_sharded_expert_param_ids()
 
     def _keep_parameter_table(self, model: nn.Module) -> None:
         """Keep ``model``'s :class:`ParameterTable` for the walk transformers makes of its parameters after every step,
@@ -699,25 +690,15 @@ class DistributedTrainerMixin(
         """Once, as the second step starts: collect, then move every object alive (the model, the trainer, the imported
         modules, the kernels the first step compiled) out of the garbage collector's reach. A full collection walks
         every tracked object of a rank, for a few hundred ms; each rank runs one whenever its own counters say so, and
-        every other rank waits for it at the next collective. Frozen objects are never walked again; what the steps
-        allocate from here on still is. ``HALO_GC_FREEZE_AFTER_FIRST_STEP=0`` leaves the collector as it is."""
-        if getattr(self, "_long_lived_frozen", False):
-            if getattr(self, "_gc_at_step_start", False):
-                # Every rank at the same point of its step: no young-generation pass lands mid-step on one rank
-                # while the others wait for it at the next collective.
-                gc.collect(1)
-                if self.state.global_step % 64 == 0:
-                    gc.collect()
-            return
-        if self.state.global_step < 1:
+        every other rank waits for it at the next collective (one step in ~10 at 1,024 tokens a rank on gpt-oss-20b
+        ep8 stalls 0.3-0.6 s). Frozen objects are never walked again; what the steps allocate from here on still is.
+        ``HALO_GC_FREEZE_AFTER_FIRST_STEP=0`` leaves the collector as it is."""
+        if getattr(self, "_long_lived_frozen", False) or self.state.global_step < 1:
             return
         self._long_lived_frozen = True
-        if gc_freeze_after_first_step():
+        if env_flag("HALO_GC_FREEZE_AFTER_FIRST_STEP", True):
             gc.collect()
             gc.freeze()
-            if env_flag("HALO_GC_AT_STEP_START", False):
-                gc.disable()
-                self._gc_at_step_start = True
 
     def _warn_once_on_thin_memory_margin(self):
         """After the first optimizer step, where weights, grads, optimizer state and a backward's activations first

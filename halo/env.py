@@ -123,24 +123,44 @@ def weight_sync_gather_ahead() -> int:
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
 
 
+def fused_head_loss_enabled() -> bool:
+    """Whether a labelled training forward of a plain-head causal LM scores its supervised rows through the fused head
+    loss (``halo/kernels/head_ce_loss.py``) instead of projecting every position to the vocabulary;
+    ``HALO_FUSED_HEAD_LOSS=0`` keeps the model's own head and loss."""
+    return env_flag("HALO_FUSED_HEAD_LOSS", True)
+
+
+def gptoss_fused_expert_ffn() -> bool:
+    """Whether a GptOss EP layer on the grouped path runs its routed experts through the fused FFN node
+    (``halo/kernels/gptoss_expert_ffn.py``); ``HALO_GPTOSS_FUSED_FFN=0`` keeps the eager chain of grouped GEMMs, bias
+    gathers and adds."""
+    return env_flag("HALO_GPTOSS_FUSED_FFN", True)
+
+
 def ep_defer_weight_grads() -> bool:
-    """Whether an EP run computes its experts' weight gradients after the backward instead of inside it, where every
-    rank waits at each MoE layer for the rank routing loaded most (``halo/kernels/grouped_mm.py``);
-    ``HALO_EP_DEFER_WEIGHT_GRADS=0`` keeps them inside."""
+    """Whether the fused expert FFN leaves its experts' weight gradients to the trainer's expert-gradient queue, off
+    the path every rank waits on at each MoE layer; ``HALO_EP_DEFER_WEIGHT_GRADS=0`` computes them inside the node."""
     return env_flag("HALO_EP_DEFER_WEIGHT_GRADS", True)
 
 
-def ep_defer_reserve() -> bool:
-    """Whether the deferred weight gradients' byte budget is reserved in the device allocator once, at the first step
-    that defers (``halo/trainers/distributed_trainer.py``); ``HALO_EP_DEFER_RESERVE=0`` lets the pool grow as steps
-    need it."""
-    return env_flag("HALO_EP_DEFER_RESERVE", True)
+def ep_slack_fill() -> float:
+    """The share of a layer's measured forward combine wait a rank spends on queued expert weight gradients before the
+    layer's backward combine; ``HALO_EP_SLACK_FILL=0`` leaves them all to the end of the backward."""
+    value = env_float("HALO_EP_SLACK_FILL", 1.0)
+    return max(0.0, value)
 
 
-def gc_freeze_after_first_step() -> bool:
-    """Whether a distributed trainer freezes the objects alive after its first step out of the garbage collector's
-    walks (``halo/trainers/distributed_trainer.py``); ``HALO_GC_FREEZE_AFTER_FIRST_STEP=0`` leaves them in."""
-    return env_flag("HALO_GC_FREEZE_AFTER_FIRST_STEP", True)
+def ep_batch_router_grad_reduce() -> bool:
+    """Whether a trainer step reduces its EP routers' gradients in one bucketed collective after the backward instead
+    of one per router parameter inside it (``halo/distributed/expert_parallel/moe_layer/grad_sync.py``);
+    ``HALO_EP_BATCH_ROUTER_GRAD_REDUCE=0`` keeps the in-backward reduces."""
+    return env_flag("HALO_EP_BATCH_ROUTER_GRAD_REDUCE", True)
+
+
+def ep_defer_budget_bytes() -> int:
+    """Bytes of operands the expert-gradient queue may keep alive past their backward nodes
+    (``HALO_EP_DEFER_BUDGET_GIB``, 24 by default); past it the oldest queued gradients run at once."""
+    return env_non_negative_int("HALO_EP_DEFER_BUDGET_GIB", 24) * 2**30
 
 
 def watchdog_bounded_seconds() -> float:
