@@ -11,7 +11,12 @@ import torch
 from torch.autograd.function import once_differentiable
 
 from halo.env import env_flag
-from halo.kernels.attention_backward import NO_WINDOW, attention_softmax_backward, causal_softmax_grad_
+from halo.kernels.attention_backward import (
+    NO_WINDOW,
+    attention_softmax_backward,
+    causal_softmax_forward,
+    causal_softmax_grad_,
+)
 from halo.kernels.fp32_matmul import GEMM_ALIGNMENT, bmm_fp32, to_autocast_dtype, wide_dtype
 
 # fp32 scores a tile's backward holds (entries x rows x keys): 0.5 GiB, beside the upstream products of the same size
@@ -72,10 +77,47 @@ class _EfficientAttentionMatmulBackward(torch.autograd.Function):
     ``is_causal``, None. Returns ``[B, Q, H, D]``."""
 
     @staticmethod
-    def forward(ctx, query, key, value, mask, scale: float, is_causal: bool, window: int, flash_backward: bool):
+    def _matmul_forward(query, key, value, scale: float):
+        """The causal forward on the tensor cores, tile by tile as the backward takes them: fp32 scores of a tile's
+        queries against the keys up to its end, one launch for the weights and the log-sum-exp, and the weights'
+        product with the values. Returns ``[B, Q, H, D]`` and the log-sum-exp ``[B, H, Q]``. Not the stock kernel's
+        rounding."""
+        batch, heads, q_len, dim = query.shape
+        kv_heads, kv_len = key.shape[1], key.shape[2]
+        group = heads // kv_heads
+        query5 = query.reshape(batch, kv_heads, group, q_len, dim)
+        out = torch.empty((batch, q_len, kv_heads, group, dim), dtype=query.dtype, device=query.device)
+        lse = torch.empty((batch, kv_heads, group, q_len), dtype=torch.float32, device=query.device)
+        for rows, queries in _plan_tiles(batch, heads, q_len, kv_len):
+            entries = (rows.stop - rows.start) * kv_heads
+            n_queries = queries.stop - queries.start
+            n_keys = min(kv_len, -(-queries.stop // GEMM_ALIGNMENT) * GEMM_ALIGNMENT)
+            q = query5[rows, :, :, queries].reshape(entries, group * n_queries, dim)
+            k = key[rows, :, :n_keys].reshape(entries, n_keys, dim)
+            v = value[rows, :, :n_keys].reshape(entries, n_keys, dim)
+            probs, tile_lse = causal_softmax_forward(
+                bmm_fp32(q, k.transpose(1, 2)), scale, query.dtype, n_queries=n_queries, q_start=queries.start, k_start=0
+            )
+            out[rows, queries] = (
+                torch.bmm(probs, v).view(-1, kv_heads, group, n_queries, dim).permute(0, 3, 1, 2, 4)
+            )
+            lse[rows, :, :, queries] = tile_lse.view(-1, kv_heads, group, n_queries)
+            del probs
+        return out.view(batch, q_len, heads, dim), lse.view(batch, heads, q_len)
+
+    @staticmethod
+    def forward(
+        ctx, query, key, value, mask, scale: float, is_causal: bool, window: int, flash_backward: bool, tiled: bool
+    ):
         batch, heads, q_len, _ = query.shape
         group = heads // key.shape[1]
         records_grad = any(ctx.needs_input_grad[:3])
+        if tiled:
+            out, lse = _EfficientAttentionMatmulBackward._matmul_forward(query, key, value, scale)
+            if records_grad:
+                ctx.save_for_backward(query, key, value, mask, out, lse)
+                ctx.scale, ctx.window, ctx.flash_backward = scale, window, False
+            return out
         bias = None if mask is None else _additive_bias(mask, query.dtype).expand(batch, heads, -1, -1)
         out, lse, seed, offset = torch._scaled_dot_product_efficient_attention(
             query, _repeat_kv(key, group), _repeat_kv(value, group), bias, records_grad, 0.0, is_causal, scale=scale
@@ -117,7 +159,7 @@ class _EfficientAttentionMatmulBackward(torch.autograd.Function):
             window_size_left=-1,
             window_size_right=0,
         )
-        return d_query.transpose(1, 2), d_key.transpose(1, 2), d_value.transpose(1, 2), None, None, None, None, None
+        return (d_query.transpose(1, 2), d_key.transpose(1, 2), d_value.transpose(1, 2), *(None,) * 6)
 
     @staticmethod
     @once_differentiable
@@ -194,11 +236,7 @@ class _EfficientAttentionMatmulBackward(torch.autograd.Function):
             None if d_query is None else d_query.view(batch, q_len, heads, dim).transpose(1, 2),
             None if d_key is None else d_key.to(key.dtype),
             None if d_value is None else d_value.to(value.dtype),
-            None,
-            None,
-            None,
-            None,
-            None,
+            *(None,) * 6,
         )
 
 
@@ -505,15 +543,19 @@ def efficient_attention_matmul_backward(
     scale: float,
     is_causal: bool,
     window: int | None = None,
+    tiled_forward: bool = False,
 ) -> torch.Tensor | None:
     """The stock mem-efficient attention over ``[B, H, Q, D]`` queries and ``[B, KV, K, D]`` keys and values, with the
-    closed-form backward. ``window`` crops a causal tile's keys and is read only without a mask. Returns ``[B, Q, H,
-    D]``, or None where the operands, once at the autocast dtype, are not of one half dtype."""
+    closed-form backward. ``window`` crops a causal tile's keys and is read only without a mask. With
+    ``tiled_forward`` (a causal call with no mask and no window) the forward runs on the tensor cores too, tile by
+    tile like the backward, in place of the stock kernel and with other rounding. Returns ``[B, Q, H, D]``, or None
+    where the operands, once at the autocast dtype, are not of one half dtype."""
     query, key, value = to_autocast_dtype(query, key, value)
     if not (query.dtype == key.dtype == value.dtype and query.dtype in _HALF_DTYPES):
         return None
     causal = attention_mask is None and is_causal
-    flash_backward = _flash_backward_serves(query, attention_mask, causal)
+    tiled = bool(tiled_forward and causal and not window)
+    flash_backward = not tiled and _flash_backward_serves(query, attention_mask, causal)
     with torch.autocast(query.device.type, enabled=False):
         # As they lie (the model's transposed views), which is how the stock call hands them to the kernel.
         return _EfficientAttentionMatmulBackward.apply(
@@ -525,7 +567,22 @@ def efficient_attention_matmul_backward(
             causal,
             int(window) if window else NO_WINDOW,
             flash_backward,
+            tiled,
         )
+
+
+def tiled_forward_enabled() -> bool:
+    """``HALO_ATTN_TILED_FORWARD=1`` runs a wide head's plain causal call of :data:`TILED_FORWARD_MIN_SCORES` scores
+    or more on tensor-core GEMMs forward as well as backward (the fleet's j000117 wide-head attention), in place of
+    the eager matmul chain within its budget and of mem-efficient SDPA past it; off, those forwards and their bits
+    stay."""
+    return env_flag("HALO_ATTN_TILED_FORWARD", False)
+
+
+# Scores (batch x heads x queries x keys) from which the tiled forward takes a wide head's causal call. Per Gemma 4
+# global layer on an H200, forward and backward: agent-1 measured 4.5 ms against the eager chain's 9.3 at 1x4,096 and
+# 7.5 against 11.7 at 5x2,048; under that the eager forward with the fused backward is the faster (3.8 ms at 8x1,024).
+TILED_FORWARD_MIN_SCORES = 200_000_000
 
 
 def warm_matmul_backward_kernels(dtype: torch.dtype, device: torch.device) -> None:
@@ -546,6 +603,13 @@ def warm_matmul_backward_kernels(dtype: torch.dtype, device: torch.device) -> No
             ]
             out = efficient_attention_matmul_backward(*operands, attention_mask, 1.0, True)
             torch.autograd.grad(out.float().sum(), operands)
+    # The tiled forward's launch, at the wide head's width.
+    operands = [
+        torch.zeros((1, count, length, 2 * _FLASH_MAX_HEAD_DIM), device=device, dtype=dtype, requires_grad=True)
+        for count in (heads, kv_heads, kv_heads)
+    ]
+    out = efficient_attention_matmul_backward(*operands, None, 1.0, True, tiled_forward=True)
+    torch.autograd.grad(out.float().sum(), operands)
     # The causal matmul attention's launch, at a scale that takes the multiply.
     operands = [
         torch.zeros((1, count, length, _FLASH_MAX_HEAD_DIM), device=device, dtype=dtype, requires_grad=True)

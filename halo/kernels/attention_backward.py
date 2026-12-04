@@ -126,6 +126,52 @@ def causal_softmax_grad_(probs: torch.Tensor, grad: torch.Tensor, n_queries: int
     return grad
 
 
+@triton.jit(
+    do_not_specialize=["n_queries", "n_keys", "q_start", "k_start", "scale"],
+    do_not_specialize_on_alignment=["scores_ptr", "probs_ptr", "lse_ptr"],
+)
+def _causal_softmax_forward_kernel(
+    scores_ptr, probs_ptr, lse_ptr, n_queries, n_keys, q_start, k_start, scale, BLOCK_KEYS: tl.constexpr
+):
+    # One program per row of ``[.., rows, keys]``: the row's query is its index modulo the tile's queries, and it
+    # weighs the tile's keys up to its own position. int64, as rows * n_keys can exceed 2**31.
+    row = tl.program_id(0).to(tl.int64)
+    base = row * n_keys
+    reach = (row % n_queries + q_start - k_start).to(tl.int32) + 1
+    top = tl.full((1,), float("-inf"), dtype=tl.float32)
+    total = tl.zeros((1,), dtype=tl.float32)
+    for start in range(0, reach, BLOCK_KEYS):
+        keys = start + tl.arange(0, BLOCK_KEYS)
+        scaled = tl.load(scores_ptr + base + keys, mask=keys < reach, other=float("-inf")) * scale
+        new_top = tl.maximum(top, tl.max(scaled, axis=0))
+        total = total * tl.exp(top - new_top) + tl.sum(tl.exp(scaled - new_top), axis=0)
+        top = new_top
+    lse = top + tl.log(total)
+    tl.store(lse_ptr + row, tl.sum(lse, axis=0))
+    for start in range(0, n_keys, BLOCK_KEYS):
+        keys = start + tl.arange(0, BLOCK_KEYS)
+        scaled = tl.load(scores_ptr + base + keys, mask=keys < reach, other=float("-inf")) * scale
+        probs = tl.exp(scaled - lse)
+        tl.store(probs_ptr + base + keys, probs.to(probs_ptr.dtype.element_ty), mask=keys < n_keys)
+
+
+def causal_softmax_forward(
+    scores: torch.Tensor, scale: float, dtype: torch.dtype, *, n_queries: int, q_start: int, k_start: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``softmax(scores * scale)`` under the causal mask as ``[N, R, K]`` weights in ``dtype`` and each row's fp32
+    log-sum-exp ``[N, R]``, for a tile's contiguous fp32 ``scores`` ``[N, R, K]``: ``R / n_queries`` heads of the
+    tile's ``n_queries`` queries, which start at position ``q_start``, over keys that start at ``k_start``; a query
+    weighs the keys up to its own position. The log-sum-exp is what :func:`attention_softmax_backward` reads."""
+    entries, rows, keys = scores.shape
+    probs = torch.empty(scores.shape, dtype=dtype, device=scores.device)
+    lse = torch.empty((entries, rows), dtype=torch.float32, device=scores.device)
+    if scores.numel():
+        _causal_softmax_forward_kernel[(entries * rows,)](
+            scores, probs, lse, n_queries, keys, q_start, k_start, float(scale), BLOCK_KEYS=_BLOCK_KEYS
+        )
+    return probs, lse
+
+
 def attention_softmax_backward(
     scores: torch.Tensor,
     upstream: torch.Tensor,

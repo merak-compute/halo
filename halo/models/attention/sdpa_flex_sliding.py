@@ -18,6 +18,7 @@ from halo.log import warn_once
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
 from halo.models.attention.layout import AttentionCall, attention_call, attention_calls, has_sliding_window_layers
 from halo.models.attention.matmul_backward import (
+    TILED_FORWARD_MIN_SCORES,
     causal_matmul_attention,
     causal_matmul_attention_serves,
     efficient_attention_matmul_backward,
@@ -28,6 +29,7 @@ from halo.models.attention.matmul_backward import (
     is_plain_causal_mask,
     matmul_backward_enabled,
     matmul_backward_serves,
+    tiled_forward_enabled,
     warm_matmul_backward_kernels,
 )
 from halo.models.attention.selection import (
@@ -244,6 +246,23 @@ def _is_causal_window(attention_mask: torch.Tensor, window: int) -> bool:
                 cached = window
         setattr(attention_mask, _CAUSAL_WINDOW_ATTR, cached)
     return cached == window
+
+
+def _tiled_forward_serves(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, attention_mask: torch.Tensor | None, causal: bool
+) -> bool:
+    """Whether a wide head's call is the long plain causal one the tiled forward takes
+    (:func:`efficient_attention_matmul_backward` with ``tiled_forward``): switched on, of
+    :data:`TILED_FORWARD_MIN_SCORES` scores or more, and causal with no mask or with a mask that is the causal
+    triangle on every row."""
+    if not (
+        tiled_forward_enabled()
+        and query.shape[:-1].numel() * key.shape[-2] >= TILED_FORWARD_MIN_SCORES
+        and matmul_backward_enabled()
+        and matmul_backward_serves(query, key, value, None, True)
+    ):
+        return False
+    return bool(causal) if attention_mask is None else is_plain_causal_mask(attention_mask)
 
 
 def _flash_forward_serves(
@@ -568,6 +587,13 @@ def flex_sliding_attention(
         and (query.shape[-1] > FLASH_MAX_HEAD_DIM or not torch.backends.cuda.flash_sdp_enabled())
     )
     scale = query.shape[-1] ** -0.5 if scaling is None else scaling
+    if mem_efficient_only and _tiled_forward_serves(
+        query, key, value, attention_mask, module.is_causal if is_causal is None else is_causal
+    ):
+        # A wide head's long plain causal call: tensor-core GEMMs forward and backward.
+        out = efficient_attention_matmul_backward(query, key, value, None, scale, True, tiled_forward=True)
+        if out is not None:
+            return out, None
     if (
         mem_efficient_only
         and query.shape[:-1].numel() * key.shape[-2] * _SAVED_BYTES_PER_SCORE <= MATMUL_GLOBAL_BUDGET_BYTES

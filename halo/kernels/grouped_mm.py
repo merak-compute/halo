@@ -36,6 +36,10 @@ class _DeferredWeightGrads:
     def __init__(self) -> None:
         self.budget = 0
         self.held = 0
+        # What the scope's parameters asked to keep alive, admitted or not, in the scope now open and at the most in
+        # any scope so far.
+        self.asked = 0
+        self.most_asked = 0
         self.eligible: frozenset[int] | set[int] = frozenset()
         self.pending: list[tuple] = []
 
@@ -43,17 +47,22 @@ class _DeferredWeightGrads:
         """One of the scope's parameters, a plain leaf nothing hooks, under a first-order backward, while the budget
         lasts: its gradient can then be written straight to ``.grad`` later with what ``AccumulateGrad`` would have
         left there."""
-        if not self.budget or id(weight) not in self.eligible or torch.is_grad_enabled():
+        if id(weight) not in self.eligible or torch.is_grad_enabled():
             return False
         if not (weight.is_leaf and weight.requires_grad and type(weight.grad) in (torch.Tensor, type(None))):
             return False
         if weight._backward_hooks or getattr(weight, "_post_accumulate_grad_hooks", None):
             return False
         size = mat_a.numel() * mat_a.element_size() + grad_output.numel() * grad_output.element_size()
+        self.asked += size
         if self.held + size > self.budget:
             return False
         self.held += size
         return True
+
+    def close(self) -> None:
+        self.most_asked = max(self.most_asked, self.asked)
+        self.asked = 0
 
     def flush(self) -> None:
         pending, self.pending, self.held = self.pending, [], 0
@@ -86,7 +95,8 @@ def deferring_weight_grads(budget_bytes: int, parameter_ids):
     rank's total over the 30 layers is within a few percent of the mean), so with the weight GEMMs inside the
     backward each layer waits for the busiest rank's; after it, each rank runs its own total, which is balanced.
     ``budget_bytes`` bounds the operands kept alive for it (1 GiB a layer at 65,536 pairs of width 2,816); past it a
-    node computes its weight gradient in place as outside the scope. An exception discards what is pending."""
+    node computes its weight gradient in place as outside the scope, and a budget of 0 only measures what the
+    parameters would keep alive (:func:`deferred_weight_grads_need`). An exception discards what is pending."""
     previous = _deferred.budget, _deferred.eligible
     _deferred.budget, _deferred.eligible = max(0, int(budget_bytes)), parameter_ids
     try:
@@ -97,7 +107,13 @@ def deferring_weight_grads(budget_bytes: int, parameter_ids):
     else:
         _deferred.flush()
     finally:
+        _deferred.close()
         _deferred.budget, _deferred.eligible = previous
+
+
+def deferred_weight_grads_need() -> int:
+    """The most bytes any :func:`deferring_weight_grads` scope so far was asked to keep alive, whatever its budget."""
+    return _deferred.most_asked
 
 
 class _GroupedMMFunction(Function):

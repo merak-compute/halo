@@ -72,9 +72,11 @@ def _apply_rotary_pos_emb(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
 
 
 def router_scale_gather_enabled() -> bool:
-    """``HALO_GEMMA4_ROUTER_SCALE_GATHER=1`` reads the router's per-expert scale through
-    :class:`_PerExpertScaleGather`; off, transformers' indexing, whose backward is an accumulating ``index_put_``."""
-    return env_flag("HALO_GEMMA4_ROUTER_SCALE_GATHER", False)
+    """Whether the router reads its per-expert scale through :class:`_PerExpertScaleGather` (merged from the fleet's
+    j000117: 708-710 ms a step against 720-721 at 8x1,024 tokens on 8x H200, 805 against 819 at 1x8,192);
+    ``HALO_GEMMA4_ROUTER_SCALE_GATHER=0`` keeps transformers' indexing, whose backward is an accumulating
+    ``index_put_``."""
+    return env_flag("HALO_GEMMA4_ROUTER_SCALE_GATHER", True)
 
 
 # Tokens a router call must carry for the gather's own backward: under it the sorted ``index_put_`` is as cheap and

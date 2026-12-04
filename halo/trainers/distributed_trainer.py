@@ -23,7 +23,7 @@ from halo.distributed.parallelism_rules import (
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
 from halo.env import ep_defer_reserve, ep_defer_weight_grads, gc_freeze_after_first_step
-from halo.kernels.grouped_mm import deferring_weight_grads
+from halo.kernels.grouped_mm import deferred_weight_grads_need, deferring_weight_grads
 from halo.model_loading.liger.dispatch import (
     sanitize_liger_config,
     trl_reapplication_config,
@@ -686,11 +686,13 @@ class DistributedTrainerMixin(
         if (
             self._ep_config is None
             or not torch.cuda.is_available()
-            or self.state.global_step < 1
             or getattr(self.args, "gradient_checkpointing", False)
             or not ep_defer_weight_grads()
         ):
             return 0, frozenset()
+        if self.state.global_step < 1:
+            # The first step defers nothing: it measures the peak the budget is taken from and what a step asks to keep.
+            return 0, self._get_sharded_expert_param_ids()
         first = getattr(self, "_undeferred_peak_bytes", None) is None
         if first:
             self._undeferred_peak_bytes = torch.cuda.max_memory_allocated()
@@ -698,10 +700,12 @@ class DistributedTrainerMixin(
         budget = (total - self._undeferred_peak_bytes) // 2 - _DEFERRED_WEIGHT_GRADS_MARGIN_BYTES
         budget = min(_DEFERRED_WEIGHT_GRADS_MAX_BYTES, budget)
         if first and budget > 0 and ep_defer_reserve():
-            # Once, what the scope may keep alive: the caching allocator then holds it as one free block to carve
-            # from, where growing its pool at whichever later step keeps a record amount alive stalls that step
-            # (150 to 400 ms, three times in 30 steps at 8,192 tokens a rank).
-            torch.empty(budget, dtype=torch.uint8, device=torch.cuda.current_device())
+            # Once, half again what the first step asked to keep alive: the caching allocator then holds it as one
+            # free block to carve from, where growing its pool at whichever later step keeps a record amount alive
+            # stalls that step (150 to 400 ms, three times in 30 steps at 8,192 tokens a rank).
+            reserve = min(budget, deferred_weight_grads_need() * 3 // 2)
+            if reserve > 0:
+                torch.empty(reserve, dtype=torch.uint8, device=torch.cuda.current_device())
         return budget, self._get_sharded_expert_param_ids()
 
     def _keep_parameter_table(self, model: nn.Module) -> None:
