@@ -34,6 +34,7 @@ from halo.env import (
     inkling2_expert_gemm_enabled,
     inkling2_fast_router_enabled,
     inkling2_padded_head_enabled,
+    inkling2_read_norm_enabled,
     inkling2_table_cross_entropy_enabled,
     inkling2_router_top_k_enabled,
     inkling2_sparse_router_enabled,
@@ -822,6 +823,20 @@ def _fused_norm_covers(norm, x: torch.Tensor, min_tokens: int) -> bool:
     )
 
 
+def _read_norm_covers(k, norm, blocks: torch.Tensor, partial: torch.Tensor, query: torch.Tensor, dtype) -> bool:
+    """Whether a one-query residual read and the family's weighted RMS norm after it (frozen weight, nothing else
+    reading the row) run as the kernels' one node."""
+    weight = getattr(norm, "weight", None)
+    return (
+        inkling2_read_norm_enabled()
+        and type(norm) is loop_modeling.Inkling2LoopRMSNorm
+        and isinstance(weight, torch.Tensor)
+        and getattr(norm, "variance_epsilon", None) is not None
+        and blocks.dim() == partial.dim() + 1
+        and k.block_residual_norm_covers(blocks, partial, query, weight, dtype)
+    )
+
+
 def _norm_cast(norm, x: torch.Tensor, dtype: torch.dtype, lazy=None, from_out: bool = True) -> torch.Tensor:
     """``norm(x).to(dtype)``; above the fused-path token count, for the family's weighted RMS norm with a frozen weight
     on an fp32 ``[B, S, H]`` input, one kernel each way. ``lazy`` (``(LazyResidual, row)``, a lean call): ``x`` is that
@@ -903,7 +918,7 @@ def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, p
     # A lean call (see _LEAN) rebuilds its fp32 residual reads in the backward from the residuals' own inputs.
     lean = _LEAN[0]
     relaxed = hidden_states.shape[0] * hidden_states.shape[1] > _EXACT_MAX_TOKENS
-    message_lazy = mixed_lazy = mlp_lazy = hidden_link = None
+    message_lazy = mixed_lazy = mlp_lazy = hidden_link = fused_in = None
     # What the plan's spare room pays for in a lean call (see _CheckpointPlan.extras).
     norm_out, hold_reads, hold = _PLAN.extras(layer, hidden_states) if lean else (False, False, _PLAN.holds_logits())
     # Whether this call's residual reads are rebuilt in the backward rather than held.
@@ -932,7 +947,20 @@ def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, p
         if relaxed and not layer.is_block_boundary:
             hidden_link = []
         links = {"link": hidden_link, "sink": _block_sink(block_states, relaxed), "relaxed": relaxed}
-        if full and relaxed and attention_input.query.numel() == 3 * hidden_states.shape[-1]:
+        if (
+            relaxed
+            and not full
+            and not has_messages
+            and _read_norm_covers(k, layer.input_layernorm, block_states, hidden_states, attention_input.query, dtype)
+        ):
+            # The read and the norm that alone reads it, as one node (see the kernels' _BlockResidualNorm).
+            norm = layer.input_layernorm
+            fused_in = k.block_residual_norm(
+                block_states, None, hidden_states, attention_input.query, norm.weight, norm.variance_epsilon, dtype,
+                attention_input.norm.eps, link=hidden_link, sink=links["sink"],
+            )
+            q_h = k_h = v_h = None
+        elif full and relaxed and attention_input.query.numel() == 3 * hidden_states.shape[-1]:
             q_h, k_h, v_h = k.block_residual(*mixed_args, split=True, **links)
         elif full:
             q_h, k_h, v_h = k.block_residual(*mixed_args, **links).unbind(-2)
@@ -961,6 +989,8 @@ def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, p
         q_in = _gate_norm(layer.q_message_gate, q_h, q_msg, norm, dtype, row(mixed_lazy, 0), row(message_lazy, 0), sink)
         k_in = _gate_norm(layer.k_message_gate, k_h, k_msg, norm, dtype, row(mixed_lazy, 0), row(message_lazy, 1), sink)
         v_in = _gate_norm(layer.v_message_gate, v_h, v_msg, norm, dtype, row(mixed_lazy, 0), row(message_lazy, 2), sink)
+    elif fused_in is not None:
+        q_in = k_in = v_in = fused_in
     else:
         q_in = k_in = v_in = _norm_cast(layer.input_layernorm, q_h, dtype, row(mixed_lazy, 0))
     attn_out = _attention(layer.self_attn, q_in, k_in, v_in, attention_mask, position_ids, extra, hold)
@@ -977,6 +1007,20 @@ def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, p
     # leaves its gradient in ``link`` and the former's backward kernel adds it, instead of a cast and an add by autograd.
     link = [] if relaxed else None
     mlp_sink = _block_sink(block_states, relaxed)
+    post_norm = layer.post_attention_layernorm
+    if (
+        relaxed
+        and not has_messages
+        and _read_norm_covers(k, post_norm, block_states, residual, mlp_input.query, dtype)
+    ):
+        # The MLP input's read and its norm as one node, with the read's linked residual gradient.
+        moe_in = k.block_residual_norm(
+            block_states, extra_block, residual, mlp_input.query, post_norm.weight, post_norm.variance_epsilon, dtype,
+            mlp_input.norm.eps, link=link, sink=mlp_sink,
+        )
+        _ROUTE_SHAPE[0] = (hidden_states.shape[0], hidden_states.shape[1])
+        moe_out = layer.mlp(moe_in)
+        return k.conv_residual_out(moe_out, _conv_weight(layer.post_mlp_convolution), residual, link)
     mlp_h = _only_row(k.block_residual(*mlp_args, link=link, sink=mlp_sink, relaxed=relaxed))
     if lazy_reads:
         mlp_lazy = k.LazyResidual(*mlp_args, relaxed=relaxed)
@@ -1303,6 +1347,9 @@ class _CheckpointPlan:
             plain = sum(1 for _, messages in self.kinds if not messages)
             reads = sum(16 if full else 8 for full, messages in self.kinds if messages)
             logits = self.total * count * attn.num_heads * (attn.relative_position_bias.proj.shape[-1] + 256) * 2
+            if inkling2_read_norm_enabled() and _kernels().read_norm_serves(hidden):
+                # Those calls' MLP read and norm are one node, which works from the read's inputs: nothing to hold.
+                plain = 0
             self.costs[self.tokens] = (plain * width * 2, reads * width, logits)
         return self._extras(self.tokens)
 

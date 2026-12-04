@@ -395,13 +395,15 @@ def _fp32_weight(weight: torch.Tensor) -> torch.Tensor:
     0.4 ms a step at 1024x1, where a launch costs 4 us whatever it moves)."""
     if weight.dtype == torch.float32:
         return weight
-    hit = _FP32_WEIGHTS.get(id(weight))
-    if hit is not None and hit[0] is weight and hit[1] == weight._version:
+    # By storage address: an entry holds the tensor it was made from, so the address stays that tensor's.
+    key = (weight.data_ptr(), tuple(weight.shape), weight.dtype)
+    hit = _FP32_WEIGHTS.get(key)
+    if hit is not None and hit[1] == weight._version:
         return hit[2]
     if len(_FP32_WEIGHTS) >= 256:
         _FP32_WEIGHTS.clear()
-    wide = weight.detach().float()
-    _FP32_WEIGHTS[id(weight)] = (weight, weight._version, wide)
+    wide = weight.detach().float().contiguous()
+    _FP32_WEIGHTS[key] = (weight, weight._version, wide)
     return wide
 
 
@@ -1003,6 +1005,165 @@ def block_residual(
     return _BlockResidual.apply(
         blocks, extra, partial, query, float(eps), link, split, sink, bool(relaxed),
         partial_sink.register() if partial_sink is not None else None,
+    )
+
+
+class _BlockResidualNorm(torch.autograd.Function):
+    """A one-query :func:`block_residual` read followed by :func:`rms_norm_cast`, as one node on the CUDA kernels of
+    ``inkling2_br_cuda``: the read's fp32 row and its gradient stay in shared memory (the two nodes write the row,
+    read it back, and write and read its gradient), and nothing but the read's inputs is held. ``link`` / ``sink`` /
+    ``partial_sink``: the read's (see :class:`_BlockResidual`). Where the library does not take a call, the two
+    nodes' Triton kernels run in its place."""
+
+    @staticmethod
+    def forward(ctx, blocks, extra, partial, query, eps, link, sink, partial_sink, weight, norm_eps, out_dtype):
+        ctx.sink = sink
+        ctx.partial_sink = partial_sink
+        H = partial.shape[-1]
+        lead = partial.shape[:-1]
+        tokens = partial.numel() // H
+        n = blocks.shape[-2]
+        par, stride_p = _token_rows(partial, tokens)
+        if extra is not None:
+            ext, stride_e = _token_rows(extra, tokens)
+        else:
+            ext, stride_e = par, 0
+        if n:
+            blk, stride_bt, stride_bn = _block_rows(blocks, tokens)
+        else:
+            blk, stride_bt, stride_bn = (ext if extra is not None and ext.dtype == blocks.dtype else blocks), 0, 0
+        q = query.contiguous()
+        wide = ctx.wide = _fp32_weight(weight)
+        out = torch.empty((*lead, H), device=partial.device, dtype=out_dtype)
+        done = tokens > 0 and _br_cuda.norm_forward(
+            blk, stride_bt, stride_bn, n, ext, stride_e, extra is not None, par, stride_p, q, wide, out, tokens, H, eps,
+            norm_eps,
+        )
+        if tokens and not done:
+            row = torch.empty((tokens, 1, H), device=partial.device, dtype=torch.float32)
+            _br_fwd_kernel[(tokens,)](
+                blk, stride_bt, stride_bn, n, ext, stride_e, par, stride_p, q, row, H, H, H, eps, H**-0.5,
+                MAXB=_pow2(n), HAS_EXT=extra is not None, K=1, KP=_pow2(1), BLOCK_H=BR_FWD_CONFIG[0],
+                num_warps=BR_FWD_CONFIG[1],
+            )
+            _rms_cast_fwd_kernel[(tokens,)](
+                row, H, weight, out, H, norm_eps, out, BLOCK_H=triton.next_power_of_2(H), STORE_R=False, num_warps=4
+            )
+        ctx.save_for_backward(blk, ext, par, q, weight)
+        ctx.meta = (n, H, tokens, eps, norm_eps, stride_bt, stride_bn, stride_e, stride_p, extra is not None)
+        ctx.shapes = (blocks.shape, blocks.dtype, None if extra is None else (extra.shape, extra.dtype), partial.shape)
+        ctx.link = link
+        return out
+
+    @staticmethod
+    def backward(ctx, dout):
+        blk, ext, par, q, weight = ctx.saved_tensors
+        n, H, tokens, eps, norm_eps, stride_bt, stride_bn, stride_e, stride_p, has_ext = ctx.meta
+        blocks_shape, blocks_dtype, extra_meta, partial_shape = ctx.shapes
+        dout = dout.contiguous()
+        device = dout.device
+        sink, ctx.sink = ctx.sink if n else None, None
+        accumulate = sink is not None and sink.buffer is not None
+        if accumulate:
+            dblk = sink.buffer
+        else:
+            dblk = torch.empty((*blocks_shape[:-2], n, H), device=device, dtype=blocks_dtype) if n else None
+        dpar = torch.empty(partial_shape, device=device, dtype=par.dtype)
+        dext = torch.empty(extra_meta[0], device=device, dtype=extra_meta[1]) if has_ext else None
+        link, ctx.link = ctx.link, None
+        padd = link.pop() if link else None
+        partial_sink = ctx.partial_sink if padd is None and tokens else None
+        if partial_sink is not None:
+            padd = partial_sink.take()
+            if padd is not None and (padd.shape != dpar.shape or padd.dtype != dpar.dtype):
+                padd = padd.to(dpar.dtype).reshape(dpar.shape)
+        if padd is not None:
+            padd = padd.contiguous()
+        wide, ctx.wide = ctx.wide, None
+        done = tokens > 0 and _br_cuda.norm_backward(
+            blk, stride_bt, stride_bn, n, ext, stride_e, has_ext, par, stride_p, q, wide, dout, padd, dblk, accumulate,
+            dext, dpar, tokens, H, eps, norm_eps,
+        )
+        if tokens and not done:
+            # The row again, the norm's backward from it, the read's backward.
+            row = torch.empty((tokens, 1, H), device=device, dtype=torch.float32)
+            _br_fwd_kernel[(tokens,)](
+                blk, stride_bt, stride_bn, n, ext, stride_e, par, stride_p, q, row, H, H, H, eps, H**-0.5,
+                MAXB=_pow2(n), HAS_EXT=has_ext, K=1, KP=_pow2(1), BLOCK_H=BR_FWD_CONFIG[0], num_warps=BR_FWD_CONFIG[1],
+            )
+            d = torch.empty((tokens, 1, H), device=device, dtype=torch.float32)
+            _rms_cast_bwd_kernel[(tokens,)](
+                row, H, weight, dout, d, H, norm_eps, BLOCK_H=triton.next_power_of_2(H), num_warps=4
+            )
+            _br_bwd_kernel[(tokens,)](
+                blk, stride_bt, stride_bn, n, ext, stride_e, par, stride_p, q, d, d, d, d,
+                padd if padd is not None else dpar,
+                dblk if dblk is not None else (dext if dext is not None else dpar),
+                dext if dext is not None else dpar,
+                dpar, H, eps, H**-0.5,
+                MAXB=_pow2(n), HAS_EXT=has_ext, K=1, KP=_pow2(1), BLOCK_H=BR_BWD_CONFIG[0], SPLIT_D=False,
+                PADD=padd is not None, BACC=accumulate, num_warps=BR_BWD_CONFIG[1],
+            )
+        if dblk is None:
+            dblk = torch.zeros(blocks_shape, device=device, dtype=blocks_dtype)
+        if sink is not None:
+            sink.buffer, sink.uses = dblk, sink.uses - 1
+            if sink.uses > 0:
+                dblk = None
+            else:
+                sink.buffer = None
+        if partial_sink is not None and partial_sink.leave(dpar):
+            dpar = None
+        return dblk, dext, dpar, None, None, None, None, None, None, None, None
+
+
+def block_residual_norm_covers(blocks: torch.Tensor, partial: torch.Tensor, query: torch.Tensor, weight: torch.Tensor,
+                               out_dtype: torch.dtype) -> bool:
+    """Whether :func:`block_residual_norm` serves this read and norm: the steps and rows the CUDA residuals take, one
+    query, a frozen ``[H]`` norm weight, a bf16 result."""
+    H = partial.shape[-1]
+    return (
+        partial.is_cuda
+        and partial.dim() >= 2
+        and partial.numel() // H > _br_cuda.MIN_TOKENS
+        and partial.shape[-2] >= _br_cuda.MIN_LENGTH
+        and query.numel() == H
+        and out_dtype == torch.bfloat16
+        and weight.numel() == H
+        and not weight.requires_grad
+        and _br_cuda.norm_ready(blocks.shape[-2])
+    )
+
+
+def read_norm_serves(hidden: torch.Tensor) -> bool:
+    """Whether steps of ``hidden``'s shape (``[B, S, H]``) run their one-query reads with a norm as one node."""
+    return (
+        hidden.dim() == 3
+        and hidden.shape[0] * hidden.shape[1] > _br_cuda.MIN_TOKENS
+        and hidden.shape[1] >= _br_cuda.MIN_LENGTH
+        and _br_cuda.norm_ready(2)
+    )
+
+
+def block_residual_norm(
+    blocks: torch.Tensor,
+    extra: torch.Tensor | None,
+    partial: torch.Tensor,
+    query: torch.Tensor,
+    weight: torch.Tensor,
+    norm_eps: float,
+    out_dtype: torch.dtype,
+    eps: float = 1e-6,
+    link: list | None = None,
+    sink: "GradSink | None" = None,
+    partial_sink: "RowSink | None" = None,
+) -> torch.Tensor:
+    """``rms_norm_cast(block_residual(blocks, extra, partial, query)[..., 0, :], weight, norm_eps, out_dtype)`` for one
+    query, as one node (see :class:`_BlockResidualNorm`); for the cases :func:`block_residual_norm_covers` admits."""
+    query = query.reshape(-1, partial.shape[-1])
+    return _BlockResidualNorm.apply(
+        blocks, extra, partial, query, float(eps), link, sink,
+        partial_sink.register() if partial_sink is not None else None, weight, float(norm_eps), out_dtype,
     )
 
 
