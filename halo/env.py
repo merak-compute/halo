@@ -185,7 +185,7 @@ def inkling2_fast_router_enabled() -> bool:
     """Whether, above 4096 tokens a step, Inkling-2-Mini's fp32 router logits run on the tensor cores (bf16 input
     times the fp32 weight split into two bf16 parts, fp32 accumulation) instead of the fp32 GEMM on the input's fp32
     copy (``halo/kernels/inkling2_loop_fused.py``)."""
-    return env_flag("HALO_INKLING2_FAST_ROUTER", True)
+    return env_flag("HALO_INKLING2_FAST_ROUTER", False)
 
 
 def inkling2_table_cross_entropy_enabled() -> bool:
