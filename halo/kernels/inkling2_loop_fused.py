@@ -25,6 +25,8 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from halo.kernels import inkling2_br_cuda as _br_cuda
+
 # ----------------------------------------------------------------------------------------------------------------------
 # Softcapped SwiGLU
 # ----------------------------------------------------------------------------------------------------------------------
@@ -341,8 +343,7 @@ ROUTER_BWD_CONFIG = (16, 256, 4)
 def _router_fwd_kernel(X, W, Y, M, K: tl.constexpr, N: tl.constexpr, PARTS: tl.constexpr, BM: tl.constexpr,
                        BN: tl.constexpr, BK: tl.constexpr):
     """``Y[M, N]`` fp32 = ``X[M, K]`` (bf16) times the sum of ``PARTS`` bf16 weights ``[N, K]`` transposed, on the
-    tensor cores with fp32 accumulation: each product of a bf16 input and a bf16 part is exact in fp32. (agent-1's
-    kernel, j000260.)"""
+    tensor cores with fp32 accumulation: each product of a bf16 input and a bf16 part is exact in fp32."""
     rows = (tl.program_id(0) * BM + tl.arange(0, BM)).to(tl.int64)
     ok = rows < M
     cols = tl.program_id(1) * BN + tl.arange(0, BN)
@@ -356,21 +357,22 @@ def _router_fwd_kernel(X, W, Y, M, K: tl.constexpr, N: tl.constexpr, PARTS: tl.c
     tl.store(Y + rows[:, None] * N + cols[None, :], acc, mask=ok[:, None])
 
 
-# Tokens per step above which the router logits run on the tensor cores (agent-1, j000260: [16384, 2304] x [128]:
-# the fp32 GEMM and the input's fp32 copy 0.305 ms, this 0.040; logits within ~7e-6 of the largest). At and below
-# it, the fp32 GEMM: 4096x1's five-step trajectory is as chaotic as 1024x1's, and with these logits its mean loss
-# left the band (0.9113 against the base's 0.9056).
+# Tokens per step above which the router logits run on the tensor cores (sbx/routerf.py, [16384, 2304] x [128]: the
+# fp32 GEMM and the input's fp32 copy 0.305 ms, this 0.040; logits within ~7e-6 of the largest, no top-8 change on
+# random data). At and below it, the fp32 GEMM: 4096x1's five-step trajectory is as chaotic as 1024x1's, and with these
+# logits its mean loss left the band (0.9113 against the base's 0.9056, j000257).
 ROUTER_FAST_MIN_TOKENS = 4096
 # The fp32 weight as a sum of this many bf16 parts (the residual after two: 2^-17 of each weight).
 ROUTER_PARTS = 2
-_ROUTER_PARTS_CACHE: dict = {}
+_ROUTER_PARTS_ATTR = "_halo_router_parts"
 
 
 def _router_parts(weight: torch.Tensor) -> torch.Tensor:
-    """``[ROUTER_PARTS, N, K]`` bf16 parts summing to ``weight`` (frozen), cached by identity and version."""
-    hit = _ROUTER_PARTS_CACHE.get(id(weight))
-    if hit is not None and hit[0] is weight and hit[1] == weight._version:
-        return hit[2]
+    """``[ROUTER_PARTS, N, K]`` bf16 parts summing to ``weight`` (frozen), kept on the weight (so they go with it)
+    by version."""
+    hit = getattr(weight, _ROUTER_PARTS_ATTR, None)
+    if hit is not None and hit[0] == weight._version:
+        return hit[1]
     with torch.no_grad():
         parts, rest = [], weight.detach().float()
         for _ in range(ROUTER_PARTS):
@@ -378,9 +380,7 @@ def _router_parts(weight: torch.Tensor) -> torch.Tensor:
             parts.append(part)
             rest = rest - part.float()
         stacked = torch.stack(parts).contiguous()
-    if len(_ROUTER_PARTS_CACHE) >= 256:
-        _ROUTER_PARTS_CACHE.clear()
-    _ROUTER_PARTS_CACHE[id(weight)] = (weight, weight._version, stacked)
+    setattr(weight, _ROUTER_PARTS_ATTR, (weight._version, stacked))
     return stacked
 
 
@@ -810,7 +810,16 @@ class _BlockResidual(torch.autograd.Function):
         shape = (k, *lead, H) if split else (*lead, k, H)
         out = torch.empty(shape, device=partial.device, dtype=torch.float32)
         block_h, warps = BR_FWD_CONFIG_LARGE if relaxed else BR_FWD_CONFIG
-        if tokens:
+        done = False
+        # Each token's rows read once (another reduction order; see inkling2_br_cuda). Not for short rows: 1024x16's
+        # trajectory moved by 1-2% with another reduction order in its router (j000337).
+        ctx.cuda = relaxed and tokens > _br_cuda.MIN_TOKENS and partial.dim() >= 2 and lead[-1] >= _br_cuda.MIN_LENGTH
+        if ctx.cuda:
+            done = _br_cuda.forward(
+                blk, stride_bt, stride_bn, n, ext, stride_e, extra is not None, par, stride_p, q, out,
+                H if split else k * H, tokens * H if split else H, tokens, H, eps,
+            )
+        if tokens and not done:
             _br_fwd_kernel[(tokens,)](
                 blk,
                 stride_bt,
@@ -875,7 +884,14 @@ class _BlockResidual(torch.autograd.Function):
             padd = partial_sink.take()
             if padd is not None and (padd.shape != dpar.shape or padd.dtype != dpar.dtype):
                 padd = padd.to(dpar.dtype).reshape(dpar.shape)
-        if tokens:
+        done = False
+        if ctx.cuda:
+            # Each token's rows and output gradients read once (another reduction order; see inkling2_br_cuda).
+            done = _br_cuda.backward(
+                blk, stride_bt, stride_bn, n, ext, stride_e, has_ext, par, stride_p, q, douts[:4], ctx.split, padd,
+                dblk, accumulate, dext, dpar, tokens, H, eps,
+            )
+        if tokens and not done:
             _br_bwd_kernel[(tokens,)](
                 blk,
                 stride_bt,

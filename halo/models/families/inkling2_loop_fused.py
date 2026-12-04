@@ -34,9 +34,9 @@ from halo.env import (
     inkling2_expert_gemm_enabled,
     inkling2_fast_router_enabled,
     inkling2_padded_head_enabled,
-    inkling2_table_cross_entropy_enabled,
     inkling2_router_top_k_enabled,
     inkling2_sparse_router_enabled,
+    inkling2_table_cross_entropy_enabled,
 )
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, inkling2_relative_flex_attention
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
@@ -75,6 +75,10 @@ def finish_inkling2_loop_fused_warm_up() -> None:
     if not _WARM_PENDING:
         return
     text, device = _WARM_PENDING.pop()
+    from halo.kernels import inkling2_br_cuda  # noqa: PLC0415
+
+    # The CUDA block residual's library, built in the background since the config was seen.
+    inkling2_br_cuda.finish_build()
     threads = [
         threading.Thread(target=_warm, args=(jobs, device), daemon=True, name="inkling2-fused-warm-up")
         for jobs in _warm_jobs(text, device)
@@ -125,7 +129,7 @@ def _warm_jobs(text, device: torch.device) -> list:
         logits = k.router_logits(flat, z(experts, hidden, dtype=fp32, grad=False))
         logits.grad_fn.indices = torch.zeros((tokens, text.num_experts_per_tok), device=device, dtype=torch.int64)
         run(logits, [flat])
-        # The tensor-core logits of the steps above 4,096 tokens (both tiles).
+        # The tensor-core logits of the steps above the exact ones (both tiles).
         for large in (False, True):
             k.router_fast(flat.detach(), z(experts, hidden, dtype=fp32, grad=False), large)
 
@@ -328,6 +332,10 @@ def start_inkling2_loop_fused_warm_up(config) -> None:
         return
     _WARM_NOTED.append(True)
     _WARM_PENDING.append((text, torch.device("cuda", torch.cuda.current_device())))
+    from halo.kernels import inkling2_br_cuda  # noqa: PLC0415
+
+    # nvcc in a process of its own while the weights load (see inkling2_br_cuda).
+    inkling2_br_cuda.start_build()
 
 
 def _frozen(module: torch.nn.Module, params) -> bool:

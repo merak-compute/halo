@@ -183,6 +183,12 @@ def inkling2_table_cross_entropy_enabled() -> bool:
     return env_flag("HALO_INKLING2_TABLE_CROSS_ENTROPY", True)
 
 
+def inkling2_br_cuda_enabled() -> bool:
+    """Whether, above 4096 tokens a step, Inkling-2-Mini's block-residual forward runs as a CUDA kernel that reads each
+    token's rows once (compiled at start-up; ``halo/kernels/inkling2_br_cuda.py``)."""
+    return env_flag("HALO_INKLING2_BR_CUDA", True)
+
+
 def inkling2_router_top_k_enabled() -> bool:
     """Whether Inkling-2-Mini's router selects its top-k experts in Halo's kernel from 4,096 tokens (the indices
     ``torch.topk(sorted=False)`` returns, in its order)."""
