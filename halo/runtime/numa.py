@@ -1,14 +1,11 @@
 """NUMA placement of a rank: its threads, and the memory it touches from then on, on the node its GPU hangs off, on
-physical cores no other rank of the host runs on. (From the Gemma 4 line's reference change, the fleet's j000153.)
+physical cores no other rank of the host runs on. (Adapted from the Gemma 4 26B-A4B ep8 reference change.)
 
 A launcher starts every rank with the whole CPU set, so the scheduler places a rank's main and autograd threads on
 either socket, sometimes on the sibling hyperthread of another rank's busy thread, and the rank's host memory (first
 touched by whichever thread got there) ends up split between the sockets. Every rank waits for the slowest at each
-collective, so one badly placed thread sets the step for all of them. On a 2-socket 8x H200 node (Gemma 4 26B-A4B,
-ep8, 1,024 tokens a rank, a host-bound step): a rank's pages were 21% to 92% on node 0 whichever node its GPU sits
-on, and a memory-bound loop over the other node's memory ran 1.5x slower; a step took 265 to 270 ms against 249 to
-255 with each rank on its GPU's node; and about one launch in five ran 330 to 400 ms from its first step to its last,
-two ranks' busy threads having landed on one core, which a guest that hides its hyperthreads cannot avoid."""
+collective, so one badly placed thread sets the step for all of them: at 1,024 tokens a rank an EP8 step is bound by
+the host, 96 DeepEP calls a step each waiting for the last rank's host to arrive."""
 
 from __future__ import annotations
 
@@ -92,8 +89,7 @@ def _pairing_closed_share(cpus: list[int], position: int, shares: int) -> set[in
 def _rank_share(device_index: int, node: int, local: set[int]) -> set[int] | None:
     """This rank's CPUs among ``local`` (the CPUs held on its GPU's node), dealt so that no two ranks whose GPUs hang
     off the node run on one physical core: equal runs of the cores the kernel reports, or, where it reports every CPU
-    as a core of its own (a machine without hyperthreads, or a guest whose host hides them: the 8x H200 node above
-    reports 106 one-thread cores a socket while CPU ``i`` slows 1.7x under a spinner on CPU ``i + 53``),
+    as a core of its own (a machine without hyperthreads, or a guest whose host hides them),
     :func:`_pairing_closed_share`. Every rank of the host computes the same deal. None where a rank would get under
     :data:`_MIN_CORES_PER_RANK` cores."""
     ranks = _ranks_on_this_host()

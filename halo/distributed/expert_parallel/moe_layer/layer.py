@@ -32,6 +32,22 @@ logger = logging.getLogger(__name__)
 _SHARED_OVERLAP_ENABLED = env_flag("HALO_EP_SHARED_OVERLAP")
 _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
 
+_NO_SPAN = contextlib.nullcontext()
+_profiler_enabled = getattr(torch._C._autograd, "_profiler_enabled", None)
+
+
+def _profiled_span(name: str) -> contextlib.AbstractContextManager:
+    """``torch.profiler.record_function(name)`` while a profiler is recording, a shared no-op context otherwise: a
+    ``record_function`` is two operator calls and an object whether or not anything records it, three times a layer in
+    each forward (72 a forward on gpt-oss-20b, ~1 ms of host on a step it bounds; 8x H200 host timers).
+    ``HALO_EP_SPANS_ALWAYS=1`` keeps the unconditional spans."""
+    if _profiler_enabled is None or _SPANS_ALWAYS or _profiler_enabled():
+        return torch.profiler.record_function(name)
+    return _NO_SPAN
+
+
+_SPANS_ALWAYS = env_flag("HALO_EP_SPANS_ALWAYS")
+
 
 class EPMoELayerBase(
     EPExpertComputeMixin,
@@ -184,7 +200,7 @@ class EPMoELayerBase(
 
         # Labels the dispatch / expert-compute / combine spans at no device cost; benchmark_sft_ep.py
         # --comm_profile swaps in EPSpanTimer.time_operation, which syncs per span to time it.
-        self._perf: Callable[[str], contextlib.AbstractContextManager] = torch.profiler.record_function
+        self._perf: Callable[[str], contextlib.AbstractContextManager] = _profiled_span
 
     def _adopt_routing(self, original_layer: nn.Module) -> None:
         """Read the routing knobs the forward consumes. An override calls ``super()`` first and may read the router."""

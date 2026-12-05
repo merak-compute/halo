@@ -59,17 +59,18 @@ _ROW_ONE_MINUS_BETA2 = tl.constexpr(7)
 _MAX_TENSORS_PER_LAUNCH = 256
 # H100/H200, B200 and B300, where the multi-tensor launch is measured. Elsewhere each launch steps one tensor at
 # TABLE_SIZE 1, which compiles to a lone tensor's per-element code. On Hopper a lone launch per tensor costs the host
-# its tables, two pinned copies and a Triton launch for each of the 435 trainable tensors of a gpt-oss-20b EP8 rank,
-# about 100 ms a step (cProfile, 8x H200) against ~25 ms of GPU work; the multi-tensor launch steps each tensor with
-# its lone launch's per-element code.
+# its tables, two pinned copies and a Triton launch for each trainable tensor: on gpt-oss-20b at ep8 (435 tensors a
+# rank) 44 ms of host time a step with the GPU idle, of a 260 ms step at 1,024 tokens a rank. The multi-tensor launch
+# steps each tensor with its lone launch's per-element code. ``HALO_ADAMW_BF16_HOPPER_MULTI_TENSOR=0`` restores one
+# tensor a launch on Hopper.
 _MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(9, 0), (10, 0), (10, 3)})
 # A program's lookup and table reads run once for all its blocks (the two 1 - beta reads run per block), so a block
 # costs about what a lone launch's program does; more would leave a launch of small tensors too few programs to fill
 # the GPU.
 _BLOCKS_PER_PROGRAM = 16
-# A launch still short of its tensor count goes out once it holds this many elements, so the device works on a model's
-# large tensors while the host walks the rest of its parameters; a group of few large tensors (an EP rank's experts)
-# would otherwise wait for the walk to end.
+# A launch still short of its tensor count goes out once it holds this many elements (about 4 ms of the step on an
+# H200), so the device works on a model's large tensors while the host walks the rest of its parameters; a group of
+# few large tensors (an EP rank's experts) would otherwise wait for the walk to end.
 _EARLY_LAUNCH_ELEMENTS = 1 << 30
 # 64K registers over 2,048 threads, a lone tensor's launch's count. Uncapped, the per-tensor scalars a program holds
 # across its blocks take 48, and an SM fits 5 programs instead of 8.
@@ -430,6 +431,24 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         require_param_names(self.param_groups, type(self).__name__)
         self._use_triton = use_triton
         self._grad_scale: Tensor | None = None
+        self._grad_divisors: dict[int, int] = {}
+
+    def defer_grad_divisor(self, params: Sequence[Tensor], divisor: int) -> bool:
+        """Divide the gradients of ``params`` by ``divisor``, a power of two, inside the next :meth:`step` rather than
+        in a pass over them (EP's data-parallel divide of the expert gradients: a read and a write of every expert
+        gradient a step). Returns False, deferring nothing, for another divisor or a parameter this optimizer does not
+        step. The fused step takes the division in its per-tensor constants, ``(1 - beta1) / d`` and
+        ``(1 - beta2) / d**2``: scaling by a power of two commutes with every rounding in the kernel (the clip
+        product's to the gradient's dtype, the two moment FMAs), so each element steps bit for bit as on the divided
+        gradient. Every other path divides the gradient in place at its step."""
+        if not isinstance(divisor, int) or divisor < 1 or divisor & (divisor - 1):
+            return False
+        stepped = {id(p) for group in self.param_groups for p in group["params"]}
+        if any(id(p) not in stepped for p in params):
+            return False
+        if divisor > 1:
+            self._grad_divisors.update((id(p), divisor) for p in params)
+        return True
 
     def defer_grad_scale(self, scale: Tensor) -> None:
         """Multiply every gradient by ``scale`` (a device fp32 scalar) once, inside the next :meth:`step`. Each is
@@ -440,6 +459,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
     def zero_grad(self, set_to_none: bool = True) -> None:
         # A scale deferred for gradients that are being discarded must not reach the next step's.
         self._grad_scale = None
+        self._grad_divisors = {}
         super().zero_grad(set_to_none=set_to_none)
 
     @torch.no_grad()
@@ -450,6 +470,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 loss = closure()
 
         grad_scale, self._grad_scale = self._grad_scale, None
+        grad_divisors, self._grad_divisors = self._grad_divisors, {}
         skip = self._take_step_skip(self.param_groups)
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
@@ -470,11 +491,16 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 if p.grad is None:
                     continue
 
+                divisor = grad_divisors.get(id(p), 1) if grad_divisors else 1
                 if p.dtype == torch.bfloat16 and self._use_triton and p.is_cuda:
                     fused_params.append(p)
                     update = _fused_update(p, name, state, group, hparams_by_step)
                     if not update.tensors[0].numel():
                         continue
+                    if divisor != 1:
+                        # (1 - beta1) and (1 - beta2) are the last two of the tensor's constants.
+                        scaled = (*update.hparams[:-2], update.hparams[-2] / divisor, update.hparams[-1] / divisor**2)
+                        update = update._replace(hparams=scaled)
                     key = update.group_key
                     launch = pending[key]
                     launch.append(update)
@@ -487,6 +513,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         launch.clear()
                         pending_elements[key] = 0
                     continue
+                if divisor != 1:
+                    to_local(p.grad).div_(divisor)
                 beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, state["step"])
                 if p.dtype == torch.bfloat16:
                     _eager_adam_bf16_step(

@@ -189,7 +189,7 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # again in the checkpoint recompute.
     if is_flash_attn_implementation(attn_implementation):
         patch_transformers_flash_unpad_memo()
-        # Else every attention layer re-reads the forward's position_ids for packed documents, a host read each.
+        # Else every attention layer of a one-row packed batch reads the documents' bounds off position_ids again.
         patch_transformers_flash_position_ids_memo()
     # Load recording for the native balancing buffer, the GC refusal, and the packed-document plumbing
     # its model forward lacks (it never passes position_ids down to attention or the CCA convs).
@@ -219,8 +219,8 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # Else each hyper-connection and its mix launch some 450 kernels a forward and backward, most of them on a Sinkhorn
     # matrix of 64 bytes a token, and copy the residual streams into fp32 several times over.
     apply_hyper_connection_patches(model_config)
-    # Else a training forward projects every position to the 201k vocabulary, copies the plane to fp32 for the loss and
-    # scans it again for the trainer's metrics; the fused head scores the supervised positions alone.
+    # Else a training forward projects every position to the 201k vocabulary, copies the plane to fp32 for the loss
+    # and reads it twice more for the logged accuracy and entropy.
     if model_type_matches(model_config, "gpt_oss"):
         install_gpt_oss_fused_head()
     # Else transformers' 0-dim max_seqlen tensor runs FA4's head_dim-256 varlen kernels on a variant the warm-up does

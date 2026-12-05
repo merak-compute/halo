@@ -16,16 +16,15 @@ from halo.distributed.expert_parallel.moe_layer.expert_lora import (
     install_ep_aware_disable_adapter,
     model_has_expert_lora,
 )
+from halo.distributed.expert_parallel.moe_layer.grad_sync import batched_router_grad_reduce
+from halo.distributed.expert_parallel.shadow_experts import shadow_experts
 from halo.distributed.fsdp import reshard_fsdp2_modules
 from halo.distributed.parallelism_rules import (
     reject_cross_domain_determinism,
     reject_custom_parallelism_under_accelerate,
 )
-from halo.distributed.expert_parallel.moe_layer.grad_sync import batched_router_grad_reduce
-from halo.distributed.expert_parallel.shadow_experts import shadow_experts
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
 from halo.env import (
-    env_flag,
     ep_batch_router_grad_reduce,
     ep_defer_budget_bytes,
     ep_defer_weight_grads,
@@ -50,6 +49,7 @@ from halo.model_loading.parallel.peft_setup import (
 )
 from halo.models.attention.sdpa_flex_sliding import reject_full_determinism_after_warmup
 from halo.models.families.qwen4_exp.forwards import verify_qwen4_exp_patched
+from halo.models.gpt_oss_rope import install_gpt_oss_fused_rope
 from halo.models.introspection.config_access import (
     ROUTER_AUX_FIELDS,
     SPECIAL_TOKEN_ID_FIELDS,
@@ -114,6 +114,7 @@ from halo.trainers.parallelism.mode_setup import ModeSetupMixin, reject_unsynced
 from halo.trainers.parallelism.parameter_table import ParameterTable
 from halo.trainers.parallelism.pipeline_rules import reject_pp_named_optimizer
 from halo.trainers.parallelism.pipeline_trainer import PipelineTrainerMixin
+from halo.trainers.parallelism.step_head_prefetch import StepHeadPrefetchCallback, fsdp_step_end_prefetch_enabled
 from halo.trainers.parallelism.tp_leader import TPLeaderBroadcastMixin
 
 logger = logging.getLogger(__name__)
@@ -548,7 +549,7 @@ class DistributedTrainerMixin(
         config = self.parallelism_config
         # FSDP2 replaces managed Parameter objects, so an id memoized pre-wrap names a dead object.
         self._param_id_caches.clear()
-        # As do the per-step clip caches (the deferred sweep's param classes, the FSDP norm group).
+        # As do the per-step clip caches (the deferred sweep's param classes, the FSDP norm group, the clip's list).
         self._deferred_param_classes = None
         self._fsdp_norm_group_cache = None
         self._clip_params_cache = None
@@ -643,6 +644,13 @@ class DistributedTrainerMixin(
         self._warn_once_on_thin_memory_margin()
         self._freeze_long_lived_objects()
         self._keep_parameter_table(model)
+        if not getattr(self, "_first_step_placements_done", False):
+            # Once, past the trainer's __init__: a kernel library applied there may have replaced the model's rotary,
+            # and a callback added now is the last in the list, its events after every other callback's host reads.
+            self._first_step_placements_done = True
+            install_gpt_oss_fused_rope()
+            if fsdp_step_end_prefetch_enabled():
+                self.add_callback(StepHeadPrefetchCallback(self))
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
         try:
@@ -699,26 +707,16 @@ class DistributedTrainerMixin(
     def _freeze_long_lived_objects(self) -> None:
         """Once, as the second step starts: collect, then move every object alive (the model, the trainer, the imported
         modules, the kernels the first step compiled) out of the garbage collector's reach. A full collection walks
-        every tracked object of a rank, for a few hundred ms; each rank runs one whenever its own counters say so, and
-        every other rank waits for it at the next collective. Frozen objects are never walked again; what the steps
-        allocate from here on still is. ``HALO_GC_FREEZE_AFTER_FIRST_STEP=0`` leaves the collector as it is."""
-        if getattr(self, "_long_lived_frozen", False):
-            if getattr(self, "_gc_at_step_start", False):
-                # Every rank at the same point of its step: no young-generation pass lands mid-step on one rank
-                # while the others wait for it at the next collective.
-                gc.collect(1)
-                if self.state.global_step % 64 == 0:
-                    gc.collect()
-            return
-        if self.state.global_step < 1:
+        every tracked object, over a million in a rank of a large run, for 0.3 to 0.5 s; each rank runs one whenever
+        its own counters say so, and every other rank waits for it at the next collective. Frozen objects are never
+        walked again; what the steps allocate from here on still is. ``HALO_GC_FREEZE_AFTER_FIRST_STEP=0`` leaves the
+        collector as it is. (From the Gemma 4 26B-A4B ep8 reference change.)"""
+        if getattr(self, "_long_lived_frozen", False) or self.state.global_step < 1:
             return
         self._long_lived_frozen = True
         if gc_freeze_after_first_step():
             gc.collect()
             gc.freeze()
-            if env_flag("HALO_GC_AT_STEP_START", False):
-                gc.disable()
-                self._gc_at_step_start = True
 
     def _warn_once_on_thin_memory_margin(self):
         """After the first optimizer step, where weights, grads, optimizer state and a backward's activations first

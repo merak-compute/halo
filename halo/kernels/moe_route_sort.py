@@ -8,6 +8,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from halo.env import env_int
 from halo.kernels.histogram import sync_free_bincount
 from halo.kernels.moe_permute import build_inv_map
 
@@ -16,6 +17,11 @@ _BLOCK_SLOTS = 1024
 _LANE_BITS = (_BLOCK_SLOTS - 1).bit_length()
 # Elements of one scan tile, blocks x padded local experts.
 _SCAN_TILE = 2048
+# Local experts the padded expert count leaves room for beyond a rank's own. The kernels specialize on the padded count,
+# and an EP rank that takes a shadow expert (``shadow_experts.SHADOW_SLOTS``) sorts over one more than it owns: with the
+# room made up front both sorts are the same three kernels, where the shadow sort's first launch, on the step the
+# shadows start, otherwise compiled three more (each holds a 1,024-lane sort) on every rank.
+_SPARE_EXPERT_SLOTS = env_int("HALO_ROUTE_SORT_SPARE_EXPERT_SLOTS", 1)
 RECEIVE_COUNTS_DISAGREE = "DeepEP receive counts disagree with the received expert ids"
 # At ep_size 1 no dispatch pads, so an id outside the local range came from the routing itself.
 NONLOCAL_EXPERT_ID_MESSAGE = (
@@ -136,7 +142,7 @@ class _CountingSort(torch.autograd.Function):
         device = experts.device
         k_pad = triton.next_power_of_2(top_k)
         rows = _BLOCK_SLOTS // k_pad
-        e_pad = triton.next_power_of_2(num_local_experts)
+        e_pad = triton.next_power_of_2(num_local_experts + _SPARE_EXPERT_SLOTS)
         n_blocks = triton.cdiv(n_rows, rows)
         n_valid = n_rows * top_k if counts is None else sum(counts)
         experts, weights = experts.contiguous(), weights.contiguous()

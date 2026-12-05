@@ -18,6 +18,7 @@ from halo.distributed.fsdp import (
 from halo.distributed.grad_reduce import agree_grad_presence, reduce_grads_bucketed
 from halo.distributed.mesh import MeshDim, mesh_dim_names, tp_group
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, per_head_norm_param_names
+from halo.env import ep_fold_expert_divide
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.parallelism.ep_layers import require_ep_config
 from halo.trainers.parallelism.grad_clipping import is_clipping_enabled
@@ -180,8 +181,22 @@ class GradientSyncMixin:
             # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
             # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
             # grads train with.
-            for grad in (param.grad for param in expert_params if param.grad is not None):
-                grad.div_(expert_divisor)
+            expert_grads = [param.grad for param in expert_params if param.grad is not None]
+            if (
+                expert_grads
+                and isinstance(expert_divisor, int)
+                and expert_divisor & (expert_divisor - 1) == 0
+                and len({(grad.dtype, grad.device) for grad in expert_grads}) == 1
+            ):
+                # By a power of two the true divide and the multiply by the reciprocal round alike (both scale the
+                # exponent), so one foreach call leaves the bits of the per-tensor loop without its launches' host time;
+                # and an optimizer that takes the divide into its own step spares the pass altogether.
+                remaining = self._fold_expert_divide(expert_params, expert_divisor)
+                if remaining:
+                    torch._foreach_div_(remaining, expert_divisor)
+            else:
+                for grad in expert_grads:
+                    grad.div_(expert_divisor)
             return
 
         if replica_group is not None:
@@ -209,11 +224,41 @@ class GradientSyncMixin:
         replica_grads = [p.grad._local_tensor for p in agree_grad_presence(replica_params, replica_group)]
         reduce_grads_bucketed(replica_grads, op=dist.ReduceOp.AVG, group=replica_group, fp32=fp32)
 
+    def _fold_expert_divide(self, expert_params: list[nn.Parameter], divisor: int) -> list[torch.Tensor]:
+        """Leave the power-of-two DP divide of the expert gradients to the optimizer's step where it takes one
+        (``AdamWBF16.defer_grad_divisor``: bit for bit the step on the divided gradient, without the read and write of
+        every expert gradient), and return the gradients still to divide here. The step's clip norm then reads the
+        folded gradients undivided and scales their bucket (:meth:`_folded_expert_divide_of`).
+        ``HALO_EP_FOLD_EXPERT_DIVIDE=0`` divides them all here."""
+        self._folded_expert_divide = None
+        with_grad = [param for param in expert_params if param.grad is not None]
+        optimizer = getattr(self, "optimizer", None)
+        optimizer = getattr(optimizer, "optimizer", optimizer)  # accelerate's AcceleratedOptimizer wrapper
+        if not ep_fold_expert_divide() or optimizer is None or not hasattr(optimizer, "defer_grad_divisor"):
+            return [param.grad for param in with_grad]
+        # Only what the clip norm buckets as an expert shard, the bucket it rescales.
+        expert_ids = self._get_sharded_expert_param_ids()
+        folded = [param for param in with_grad if id(param) in expert_ids]
+        if not folded or not optimizer.defer_grad_divisor(folded, divisor):
+            return [param.grad for param in with_grad]
+        state = self.state
+        self._folded_expert_divide = (state, state.global_step, divisor, frozenset(id(param) for param in folded))
+        return [param.grad for param in with_grad if id(param) not in expert_ids]
+
+    def _folded_expert_divide_of(self) -> tuple[int, frozenset[int]]:
+        """``(divisor, parameter ids)`` of the expert gradients whose divide this optimizer step's sweep left to the
+        optimizer; ``(1, empty)`` without one."""
+        marker = getattr(self, "_folded_expert_divide", None)
+        if marker is None or not same_optimizer_step(marker[:2], self.state):
+            return 1, frozenset()
+        return marker[2], marker[3]
+
     def _classify_deferred_params(self, ep_cfg) -> tuple[list[nn.Parameter], list[nn.Parameter], list[nn.Parameter]]:
         """``(expert, world, replica)``: expert FFN shards (SUM over replicas, then the DP divide), router / replicated
         EP / plain non-expert params (AVG over the DP scope), and non-expert FSDP shards within the EP group
         (``is_deferred_dp``: replica-group AVG). Memoized per model, EP config and trainable set: the walk reads
-        ``param.data`` of every parameter, a DTensor wrapper per FSDP2 shard, host time on every step."""
+        ``param.data`` of every parameter, a DTensor wrapper per FSDP2 shard, host time every rank of a host-bound step
+        pays before its clip."""
         # Keyed on the wrapper object itself: unwrapping walks every module, which is what the cache saves.
         cached = getattr(self, "_deferred_param_classes", None)
         if cached is not None and cached[0] is self.model and cached[1] is ep_cfg:

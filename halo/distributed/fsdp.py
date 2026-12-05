@@ -24,7 +24,7 @@ from torch.distributed.utils import _apply_to_tensors
 from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
-from halo.env import env_int
+from halo.env import env_flag, env_int
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
@@ -45,9 +45,32 @@ logger = logging.getLogger(__name__)
 # Decoder layers per FSDP2 shard group under ZeRO-2; a group all-gathers and reduce-scatters once for all of them.
 # ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group and its
 # prefetch, so units would multiply the gathered window ZeRO-3 exists to bound. Each group costs host time per pass
-# (hooks, all-gather copy-out, reduce-scatter setup); on Gemma 4 26B EP8 (8x H200) 10 layers a group ran faster than 2
-# at every point measured.
+# (hooks, all-gather copy-out, reduce-scatter setup), which a host-bound step (an EP8 model at 1,024 tokens a rank)
+# pays on every rank at once; ``HALO_FSDP_LAYERS_PER_UNIT`` sets another size.
 LAYERS_PER_UNIT = env_int("HALO_FSDP_LAYERS_PER_UNIT", 10)
+# Whether, under ZeRO-2, a decoder unit's pre-forward also issues the next unit's all-gather
+# (``HALO_FSDP_FORWARD_PREFETCH=0``: each unit gathers at its own first layer).
+FORWARD_PREFETCH = env_flag("HALO_FSDP_FORWARD_PREFETCH", True)
+# Whether the unit short of LAYERS_PER_UNIT layers is the model's first (``_layer_units``).
+SHORT_UNIT_FIRST = env_flag("HALO_FSDP_SHORT_UNIT_FIRST", False)
+# On the model ``apply_fsdp2_per_layer`` wrapped: the FSDP2 modules whose groups a forward gathers first.
+_STEP_HEAD_ATTR = "_halo_fsdp_step_head"
+
+
+def step_head_holder(model: nn.Module) -> nn.Module | None:
+    """The module under ``model`` that :func:`apply_fsdp2_per_layer` wrapped under ZeRO-2 (it carries the step-head
+    groups), or None."""
+    return next((module for module in model.modules() if _STEP_HEAD_ATTR in vars(module)), None)
+
+
+def prefetch_step_head_unshard(holder: nn.Module) -> None:
+    """COLLECTIVE, without waiting: issue the all-gathers the next forward starts with (the root's and the embedding
+    backbone's groups and the first decoder unit's), which are sharded again since the last backward. Each then runs
+    beside whatever the host does before that forward (the next batch's fetch) instead of at its head, where the first
+    layer waits for it; the groups' own pre-forwards find the gather issued and only wait for it. For a point where
+    the step's parameters are final (after the optimizer's step) and every rank calls it alike."""
+    for module in getattr(holder, _STEP_HEAD_ATTR, ()):
+        module.unshard(async_op=True)
 
 
 class IdentityParamSet:
@@ -206,13 +229,18 @@ def _layer_units(
     hooks gather at its first layer and reduce after its last, which a layer called alone between them would skip."""
     units: list[list[int]] = []
     unit_dtypes: set[torch.dtype] = set()
+    # With SHORT_UNIT_FIRST the unit that is short of ``layers_per_unit`` (24 layers by 10: four) is the first rather
+    # than the last. The first unit's all-gather is the one a forward cannot issue ahead, and its reduce-scatter the
+    # one nothing is left in the backward to run beside: both then move the fewest parameters, in as many units.
+    first_unit = len(layers) % layers_per_unit if SHORT_UNIT_FIRST and layers_per_unit > 1 else 0
     for index, layer in enumerate(layers):
         in_split = IdentityParamSet(p for module in splits[index] for p in module.parameters())
         dtypes = {
             p.dtype for p in layer.parameters() if p.requires_grad and p not in left_out[index] and p not in in_split
         }
         same_calls = calls is None or not units or calls[units[-1][0]] == calls[index]
-        if units and len(units[-1]) < layers_per_unit and len(unit_dtypes | dtypes) <= 1 and same_calls:
+        unit_size = first_unit if first_unit and len(units) == 1 else layers_per_unit
+        if units and len(units[-1]) < unit_size and len(unit_dtypes | dtypes) <= 1 and same_calls:
             units[-1].append(index)
             unit_dtypes |= dtypes
         else:
@@ -371,6 +399,7 @@ def apply_fsdp2_per_layer(
 
     sharded = 0
     split_off: list[str] = []
+    unit_heads: list[nn.Module] = []
     if layers is not None:
         head = find_mtp_head(model)
         trunk = [layer for layer in layers if layer is not head]
@@ -395,6 +424,14 @@ def apply_fsdp2_per_layer(
                 if splits[index]:
                     _unshard_with_layer(layers[index], splits[index])
             sharded += 1 + sum(len(splits[index]) for index in unit)
+            unit_heads.append(unit_layers[0])
+        if not reshard_after_forward and head is None and FORWARD_PREFETCH:
+            # ZeRO-2 gathers every unit once a forward and keeps it to the backward, so issuing the next unit's
+            # all-gather as a unit starts changes no memory bound: it runs beside the unit's layers instead of
+            # between two of them, which a host-bound step (an EP8 model at 1,024 tokens a rank, whose device idles
+            # between launches) otherwise waits out at the next unit's first layer.
+            for current, following in zip(unit_heads, unit_heads[1:], strict=False):
+                current.set_modules_to_forward_prefetch([following])
         _shard(embed_backbone, reserved=root_reserved)
         sharded += 1
         if split_off and is_global_main_process():
@@ -407,6 +444,15 @@ def apply_fsdp2_per_layer(
     if model is not embed_backbone or layers is None:
         _shard(model, reserved=IdentityParamSet())
         sharded += 1
+
+    if not reshard_after_forward:
+        # The groups a forward gathers before its first layer can run: see :func:`prefetch_step_head_unshard`. Under
+        # ZeRO-2 only, where every group is gathered from its forward to its backward anyway.
+        step_head: list[nn.Module] = []
+        for module in (model, embed_backbone, *unit_heads[:1]):
+            if isinstance(module, FSDPModule) and not any(module is seen for seen in step_head):
+                step_head.append(module)
+        object.__setattr__(model, _STEP_HEAD_ATTR, tuple(step_head))
 
     if config_declares_multimodality(getattr(model, "config", None)):
         for module in {embed_backbone, model}:
