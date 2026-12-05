@@ -47,6 +47,7 @@ from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.families.qwen4_exp.forwards import apply_qwen4_exp_patches, verify_qwen4_exp_patched
 from halo.kernels.fa3_direct import install_fa3_direct_varlen
 from halo.models.families.zaya import apply_zaya_patches
+from halo.models.gpt_oss_attention_graph import install_gpt_oss_attention_graphs
 from halo.models.gpt_oss_head import install_gpt_oss_fused_head
 from halo.models.hyper_connections import apply_hyper_connection_patches
 from halo.models.introspection.config_access import drop_toolkit_stamps, model_type_matches, narrow_to_text_config
@@ -228,6 +229,8 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # scans it again for the trainer's metrics; the fused head scores the supervised positions alone.
     if model_type_matches(model_config, "gpt_oss"):
         install_gpt_oss_fused_head()
+        # Else each attention layer of a small, host-bound micro-batch issues dozens of launches a pass; graphed, one.
+        install_gpt_oss_attention_graphs()
     # Else transformers' 0-dim max_seqlen tensor runs FA4's head_dim-256 varlen kernels on a variant the warm-up does
     # not compile, and a softcapped batch that unpads reaches its varlen kernels.
     if attn_implementation == "flash_attention_4":

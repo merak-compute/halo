@@ -54,6 +54,7 @@ _DW_SKEW = env_float("HALO_GPTOSS_FFN_DW_SKEW", 1.4)
 _DW_MIN_ROWS = 16384
 # ``HALO_GPTOSS_FFN_DW_PIECES=0`` queues every weight gradient whole.
 _DW_PIECES = env_flag("HALO_GPTOSS_FFN_DW_PIECES", True)
+_SEGMENT_BIAS_GRADS = env_flag("HALO_GPTOSS_FFN_SEGMENT_BIAS_GRADS", True)
 
 
 @triton.jit
@@ -571,11 +572,35 @@ def _weight_grad(
 
 
 def _bias_grads(
-    expert_ids: torch.Tensor, num_experts: int, grads: tuple[torch.Tensor, ...], n_rows: int
+    expert_ids: torch.Tensor,
+    num_experts: int,
+    grads: tuple[torch.Tensor, ...],
+    n_rows: int,
+    counts: tuple[int, ...] | None = None,
 ) -> tuple[torch.Tensor, ...]:
-    """``onehot(expert_ids) @ grad`` per gradient, as ``MoEExpertBiasGather``'s backward sums them."""
+    """Each expert's column sums of its rows, per gradient. ``onehot(expert_ids) @ grad``, as
+    ``MoEExpertBiasGather``'s backward sums them; with the rows per expert known (``counts``) and from
+    :data:`_DW_MIN_ROWS` rows, each expert's slice summed in fp32 instead: the same fp32-accumulated sums, read once at
+    memory speed, where cuBLAS runs the 4-to-5-row GEMM on a legacy kernel (8x H200, 16,384 tokens a rank: ~0.35 ms
+    a call, ~13 ms a step). ``HALO_GPTOSS_FFN_SEGMENT_BIAS_GRADS=0`` keeps the GEMM."""
+    if counts is not None and _SEGMENT_BIAS_GRADS and sum(counts) >= _DW_MIN_ROWS and len(counts) == num_experts:
+        return tuple(_segment_column_sums(grad, counts) for grad in grads)
     onehot = (torch.arange(num_experts, device=expert_ids.device).unsqueeze(1) == expert_ids).to(grads[0].dtype)
     return tuple(onehot @ grad[:n_rows] for grad in grads)
+
+
+def _segment_column_sums(grad: torch.Tensor, counts: tuple[int, ...]) -> torch.Tensor:
+    """``[len(counts), grad.shape[1]]`` in ``grad``'s dtype: the fp32 column sums of each consecutive run of
+    ``counts[e]`` rows (zero for an empty run)."""
+    acc = torch.empty((len(counts), grad.shape[1]), device=grad.device, dtype=torch.float32)
+    start = 0
+    for expert, count in enumerate(counts):
+        if count:
+            torch.sum(grad[start : start + count], dim=0, dtype=torch.float32, out=acc[expert])
+        else:
+            acc[expert].zero_()
+        start += count
+    return acc.to(grad.dtype)
 
 
 class _GptOssExpertFFN(torch.autograd.Function):
@@ -661,7 +686,7 @@ class _GptOssExpertFFN(torch.autograd.Function):
                 used_on_current_stream(expert_ids, d_gate, d_up, d_down)
                 for bias, grad in zip(
                     (b_gate, b_up, b_down),
-                    _bias_grads(expert_ids, w_gate.shape[0], (d_gate, d_up, d_down), n_rows),
+                    _bias_grads(expert_ids, w_gate.shape[0], (d_gate, d_up, d_down), n_rows, counts),
                     strict=True,
                 ):
                     accumulate_grad(bias, grad)
@@ -678,7 +703,7 @@ class _GptOssExpertFFN(torch.autograd.Function):
             if needs[2]:
                 grads[2] = _weight_grad(act, d_down, offs, n_rows, counts)
             if any(needs[3:]):
-                bias = _bias_grads(expert_ids, w_gate.shape[0], (d_gate, d_up, d_down), n_rows)
+                bias = _bias_grads(expert_ids, w_gate.shape[0], (d_gate, d_up, d_down), n_rows, counts)
                 grads[3:] = [value if need else None for value, need in zip(bias, needs[3:], strict=True)]
         grad_weights = d_weights.to(weights.dtype) if ctx.needs_input_grad[1] else None
         return (grad_tokens, grad_weights, *grads, None, None, None, None, None)

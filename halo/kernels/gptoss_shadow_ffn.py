@@ -20,6 +20,7 @@ from halo.kernels.gptoss_expert_ffn import (
     _BLOCK_H,
     _MS_PER_ROW_ELEMENT,
     _ROW_BUCKET,
+    _SEGMENT_BIAS_GRADS,
     ExpertFFNPlan,
     _bias_grads,
     _bucketed_slices,
@@ -35,6 +36,10 @@ from halo.kernels.gptoss_expert_ffn import (
     held_bytes,
     used_on_current_stream,
 )
+
+
+# Shadow rows from which the shadow's bias gradients are fp32 column sums rather than a one-row GEMM.
+_SEGMENT_MIN_ROWS = 4096
 
 
 def _gemm(x, weights, counts, transpose: bool):
@@ -165,7 +170,13 @@ class _GptOssShadowExpertFFN(torch.autograd.Function):
             return (act[shadow_rows].t() @ d_down[shadow_rows]).unsqueeze(0)
 
         def shadow_bias_grads():
-            # As MoEExpertBiasGather's one-hot GEMM sums a group's rows: every row of the last group.
+            # As MoEExpertBiasGather's one-hot GEMM sums a group's rows: every row of the last group. Many rows are
+            # summed in fp32 column by column instead, which a one-row GEMM runs on a slow legacy kernel.
+            if _SEGMENT_BIAS_GRADS and n_rows - n_own >= _SEGMENT_MIN_ROWS:
+                return tuple(
+                    grad[shadow_rows].sum(dim=0, dtype=torch.float32).to(grad.dtype).unsqueeze(0)
+                    for grad in (d_gate, d_up, d_down)
+                )
             ones = torch.ones((1, n_rows - n_own), device=x.device, dtype=x.dtype)
             return ones @ d_gate[shadow_rows], ones @ d_up[shadow_rows], ones @ d_down[shadow_rows]
 
@@ -212,7 +223,9 @@ class _GptOssShadowExpertFFN(torch.autograd.Function):
             def run_biases():
                 used_on_current_stream(own_ids, d_gate, d_up, d_down)
                 for bias, grad in zip(
-                    (b_gate, b_up, b_down), _bias_grads(own_ids, num_own, (d_gate, d_up, d_down), n_own), strict=True
+                    (b_gate, b_up, b_down),
+                    _bias_grads(own_ids, num_own, (d_gate, d_up, d_down), n_own, own_counts),
+                    strict=True,
                 ):
                     accumulate_grad(bias, grad)
 
@@ -228,7 +241,7 @@ class _GptOssShadowExpertFFN(torch.autograd.Function):
             if needs[2]:
                 grads[2] = _weight_grad(act, d_down, own_offs, n_own, own_counts)
             if any(needs[3:]):
-                bias = _bias_grads(own_ids, num_own, (d_gate, d_up, d_down), n_own)
+                bias = _bias_grads(own_ids, num_own, (d_gate, d_up, d_down), n_own, own_counts)
                 grads[3:] = [value if need else None for value, need in zip(bias, needs[3:], strict=True)]
         grad_weights = d_weights.to(weights.dtype) if ctx.needs_input_grad[1] else None
         return (grad_tokens, grad_weights, *grads, *s_grads, None, None, None, None, None)
