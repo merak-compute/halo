@@ -1,6 +1,10 @@
 """gpt-oss's ``apply_rotary_pos_emb`` on :func:`halo.kernels.gptoss_rope.gptoss_rope`: the eager result's bits in one
 kernel each way per tensor. Any call the kernel does not take runs upstream's function. ``HALO_GPT_OSS_FUSED_ROPE=0``
-turns it off."""
+turns it off.
+
+Not installed by the model preparation: under ``use_liger_kernel`` upstream Liger's applier already serves gpt-oss's
+rotary with its own one-kernel Triton rope (q and k in one launch), which this would replace with the eager function's
+roundings. Kept for runs without Liger, where :func:`install_gpt_oss_fused_rope` takes the eager chain."""
 
 from __future__ import annotations
 

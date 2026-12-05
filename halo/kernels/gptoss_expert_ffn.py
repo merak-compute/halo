@@ -309,6 +309,25 @@ class ExpertGradQueue:
 EXPERT_GRAD_QUEUE = ExpertGradQueue()
 
 
+def used_on_current_stream(*tensors: torch.Tensor) -> None:
+    """Mark operands a queued task reads on the stream it runs on, which may not be the stream that made them (a token
+    chunk's node on a side stream, its task run before a combine on the main one): the allocator then keeps their
+    blocks until that stream is done with them."""
+    stream = torch.cuda.current_stream()
+    for tensor in tensors:
+        if tensor.is_cuda:
+            tensor.record_stream(stream)
+
+
+def accumulate_grad(param: torch.Tensor, grad: torch.Tensor) -> None:
+    """``param.grad`` set to ``grad``, or ``grad`` added to it where another node (a second token chunk of the same
+    layer) already left one, as ``AccumulateGrad`` would."""
+    if param.grad is None:
+        param.grad = grad
+    else:
+        param.grad.add_(grad)
+
+
 @contextlib.contextmanager
 def expert_grad_scope(byte_budget: int, fill: float, parameter_ids):
     """Within the scope, a backward through :func:`gptoss_expert_ffn` leaves the weight and bias gradients of the leaf
@@ -458,18 +477,25 @@ class _GptOssExpertFFN(torch.autograd.Function):
             cost = 0.05 + _MS_PER_ROW_ELEMENT * n_rows * hidden * width
 
             def run_gate():
-                w_gate.grad = _weight_grad(x, d_gate, offs, n_rows)
+                used_on_current_stream(x, d_gate, offs)
+                accumulate_grad(w_gate, _weight_grad(x, d_gate, offs, n_rows))
 
             def run_up():
-                w_up.grad = _weight_grad(x, d_up, offs, n_rows)
+                used_on_current_stream(x, d_up, offs)
+                accumulate_grad(w_up, _weight_grad(x, d_up, offs, n_rows))
 
             def run_down():
-                w_down.grad = _weight_grad(act, d_down, offs, n_rows)
+                used_on_current_stream(act, d_down, offs)
+                accumulate_grad(w_down, _weight_grad(act, d_down, offs, n_rows))
 
             def run_biases():
-                b_gate.grad, b_up.grad, b_down.grad = _bias_grads(
-                    expert_ids, w_gate.shape[0], (d_gate, d_up, d_down), n_rows
-                )
+                used_on_current_stream(expert_ids, d_gate, d_up, d_down)
+                for bias, grad in zip(
+                    (b_gate, b_up, b_down),
+                    _bias_grads(expert_ids, w_gate.shape[0], (d_gate, d_up, d_down), n_rows),
+                    strict=True,
+                ):
+                    accumulate_grad(bias, grad)
 
             queue.defer(cost, held, run_gate)
             queue.defer(cost, 0, run_up)

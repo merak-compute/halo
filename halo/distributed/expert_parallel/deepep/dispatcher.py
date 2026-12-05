@@ -97,9 +97,13 @@ def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -
     backend = ctx.dispatcher.backend
     shadow_index = getattr(ctx.dispatcher, "shadow_index", None)
     if shadow_index is not None:
-        # The layer's expert nodes are done: its shadow's gradients start back to their owners beside the rest of the
-        # backward (every rank reaches this point for every layer, in the same order).
-        shadow_experts().return_layer(shadow_index)
+        # At the layer's last dispatch backward (one per token chunk) its expert nodes are all done: its shadow's
+        # gradients start back to their owners beside the rest of the backward (every rank reaches this point for
+        # every layer, in the same order).
+        left = getattr(ctx.dispatcher, "shadow_dispatches", 1) - 1
+        ctx.dispatcher.shadow_dispatches = left
+        if left <= 0:
+            shadow_experts().return_layer(shadow_index)
     # Rows already laid out at the wire's stride go as they are; any other gradient is packed first.
     wire_rows = backend.wire_rows_of(grad_recv_x)
     grad = grad_recv_x.contiguous() if wire_rows is None else wire_rows

@@ -102,6 +102,60 @@ def patch_transformers_flash_unpad_memo() -> None:
     flash_utils._get_unpad_data = memoized
 
 
+_POSITION_IDS_MEMO_ATTR = "_halo_position_ids_memo"
+# transformers' readings of a forward's ``position_ids`` on the flash path, each the same for every layer of the
+# forward and each a host read: whether a single row holds packed documents, and the documents' varlen bounds. With the
+# functions that call each through the module's globals. (From the fleet's j000081, agent-2.)
+_POSITION_IDS_READERS = {
+    "_is_packed_sequence": ("_flash_attention_forward",),
+    "prepare_fa_kwargs_from_position_ids": ("_prepare_from_posids", "_flash_attention_forward"),
+}
+
+
+def _memoized_on_position_ids(fn, slot: str):
+    """``fn(position_ids, *args, **kwargs)`` derived once per ``position_ids`` tensor (and version) and hashable
+    arguments, kept on the tensor: a forward otherwise re-derives the same answer in every attention layer, a device
+    comparison or ``nonzero`` and a host read each time."""
+
+    @torch.compiler.disable
+    @functools.wraps(fn)
+    def memoized(position_ids, *args, **kwargs):
+        if not torch.is_tensor(position_ids) or position_ids.is_inference():
+            return fn(position_ids, *args, **kwargs)
+        try:
+            key = (slot, position_ids._version, args, tuple(sorted(kwargs.items())))
+            hash(key)
+        except TypeError:
+            return fn(position_ids, *args, **kwargs)
+        memo = getattr(position_ids, _POSITION_IDS_MEMO_ATTR, None)
+        if memo is None:
+            memo = {}
+            setattr(position_ids, _POSITION_IDS_MEMO_ATTR, memo)
+        if key not in memo:
+            memo[key] = fn(position_ids, *args, **kwargs)
+        return memo[key]
+
+    memoized._halo_position_ids_memo = True
+    return memoized
+
+
+def patch_transformers_flash_position_ids_memo() -> None:
+    """Memoize transformers' per-layer readings of ``position_ids`` on the flash path (:data:`_POSITION_IDS_READERS`)
+    per tensor. A reader this release lacks, or calls some other way than through the module's globals, is left alone.
+    Idempotent."""
+    for name, callers in _POSITION_IDS_READERS.items():
+        fn = getattr(flash_utils, name, None)
+        if fn is None or getattr(fn, "_halo_position_ids_memo", False):
+            continue
+        called_by_name = any(
+            name in getattr(getattr(getattr(flash_utils, caller, None), "__code__", None), "co_names", ())
+            for caller in callers
+        )
+        if not called_by_name:
+            continue
+        setattr(flash_utils, name, _memoized_on_position_ids(fn, name))
+
+
 def _with_varlen_softcap_refusal(fn, varlen: bool):
     """The dense entry point, which trains a softcap, is returned as is."""
     if not varlen:

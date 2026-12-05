@@ -33,6 +33,19 @@ from halo.models.moe.family_specs import GPT_OSS
 # Routed rows from which the fused FFN runs its forward and input-gradient GEMMs per expert on cuBLAS; below it torch's
 # grouped GEMM takes each projection in one launch. 1,024 tokens a rank route ~4,096 rows to a rank on average.
 _PER_EXPERT_MIN_ROWS = env_int("HALO_GPTOSS_FFN_PER_EXPERT_MIN_ROWS", 16384)
+# Two-chunk pipelined MoE layer (:meth:`EPGptOssMoELayer._chunked_dispatch_compute_combine`), from this many tokens a
+# rank (every rank's micro-batch has the same count, so every rank takes the same path).
+_CHUNKED_MOE = env_flag("HALO_EP_CHUNKED_MOE", False)
+_CHUNKED_MOE_MIN_TOKENS = env_int("HALO_EP_CHUNKED_MOE_MIN_TOKENS", 8192)
+_side_streams: dict[int, torch.cuda.Stream] = {}
+
+
+def _side_stream(device: torch.device) -> torch.cuda.Stream:
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    stream = _side_streams.get(index)
+    if stream is None:
+        stream = _side_streams[index] = torch.cuda.Stream(device=index)
+    return stream
 
 
 class EPGptOssMoELayer(EPMoELayerBase):
@@ -185,9 +198,12 @@ class EPGptOssMoELayer(EPMoELayerBase):
         dispatcher = self.dispatcher
         # Its dispatch backward starts this layer's shadow gradients back (ShadowExperts.return_layer).
         dispatcher.shadow_index = index
+        dispatcher.shadow_dispatches = 1
         # Sized (and its SM count resolved) at the real expert count, which DeepEP's SM heuristic is built for; the
         # dispatch's own sizing call then finds the buffer ready.
         dispatcher._ensure_buffer(flat.shape[0], experts.shape[1])
+        if flat.is_cuda and flat.shape[0] >= _CHUNKED_MOE_MIN_TOKENS and _CHUNKED_MOE:
+            return self._chunked_dispatch_compute_combine(flat, virtual, weights, input_dtype, planner, index)
         saved = dispatcher.num_experts
         dispatcher.num_experts = planner.virtual_experts
         try:
@@ -203,6 +219,45 @@ class EPGptOssMoELayer(EPMoELayerBase):
             )
         with self._perf("ep.combine"):
             return dispatcher.combine(output, recv_topk_weights, handle, owner=self)
+
+    def _chunked_dispatch_compute_combine(self, flat, virtual, weights, input_dtype, planner, index) -> torch.Tensor:
+        """The layer's tokens in two halves, pipelined: the first half's expert compute and combine run on a side
+        stream, so the second half's dispatch (DeepEP, on its own stream after the main stream's work) runs beside the
+        first half's GEMMs and the first half's combine beside the second half's. DeepEP's kernels take a few SMs and
+        leave the rest idle otherwise. Autograd runs each node's backward on the stream its forward ran on, so the
+        backward pipelines the same way. Every token's routing and math are the unchunked layer's."""
+        dispatcher = self.dispatcher
+        dispatcher.shadow_dispatches = 2
+        main = torch.cuda.current_stream(flat.device)
+        side = _side_stream(flat.device)
+        half = flat.shape[0] // 2
+        bounds = ((0, half), (half, flat.shape[0]))
+        shadow = planner.shadow_of(index)
+        saved = dispatcher.num_experts
+        dispatcher.num_experts = planner.virtual_experts
+        try:
+            with self._perf("ep.dispatch"):
+                first = dispatcher.dispatch(flat[: bounds[0][1]], virtual[: bounds[0][1]], weights[: bounds[0][1]], owner=self)
+            side.wait_stream(main)
+            with torch.cuda.stream(side):
+                for tensor in first[:3]:
+                    if tensor is not None:
+                        tensor.record_stream(side)
+                with self._perf("ep.expert_compute"):
+                    first_out = self._shadow_compute(first[0], first[1], first[2], input_dtype, first[4], shadow)
+            with self._perf("ep.dispatch"):
+                second = dispatcher.dispatch(flat[bounds[1][0] :], virtual[bounds[1][0] :], weights[bounds[1][0] :], owner=self)
+        finally:
+            dispatcher.num_experts = saved
+        with torch.cuda.stream(side), self._perf("ep.combine"):
+            first_combined = dispatcher.combine(first_out, first[2], first[3], owner=self)
+        with self._perf("ep.expert_compute"):
+            second_out = self._shadow_compute(second[0], second[1], second[2], input_dtype, second[4], shadow)
+        with self._perf("ep.combine"):
+            second_combined = dispatcher.combine(second_out, second[2], second[3], owner=self)
+        main.wait_stream(side)
+        first_combined.record_stream(main)
+        return torch.cat([first_combined, second_combined])
 
     def _shadow_compute(self, tokens, experts, weights, output_dtype, recv_counts, shadow) -> torch.Tensor:
         """The grouped expert FFN over this rank's own experts' slots, and plain matmuls over its shadow slot's, which

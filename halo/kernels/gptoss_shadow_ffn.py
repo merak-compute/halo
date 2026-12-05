@@ -30,6 +30,8 @@ from halo.kernels.gptoss_expert_ffn import (
     _unpermute_bias_bwd_kernel,
     _unpermute_bias_fwd_kernel,
     _weight_grad,
+    accumulate_grad,
+    used_on_current_stream,
 )
 
 
@@ -165,16 +167,23 @@ class _GptOssShadowExpertFFN(torch.autograd.Function):
             cost = 0.05 + _MS_PER_ROW_ELEMENT * n_own * hidden * width
 
             def run_gate():
-                w_gate.grad = _weight_grad(x, d_gate, own_offs, n_own)
+                used_on_current_stream(x, d_gate, own_offs)
+                accumulate_grad(w_gate, _weight_grad(x, d_gate, own_offs, n_own))
 
             def run_up():
-                w_up.grad = _weight_grad(x, d_up, own_offs, n_own)
+                used_on_current_stream(x, d_up, own_offs)
+                accumulate_grad(w_up, _weight_grad(x, d_up, own_offs, n_own))
 
             def run_down():
-                w_down.grad = _weight_grad(act, d_down, own_offs, n_own)
+                used_on_current_stream(act, d_down, own_offs)
+                accumulate_grad(w_down, _weight_grad(act, d_down, own_offs, n_own))
 
             def run_biases():
-                b_gate.grad, b_up.grad, b_down.grad = _bias_grads(own_ids, num_own, (d_gate, d_up, d_down), n_own)
+                used_on_current_stream(own_ids, d_gate, d_up, d_down)
+                for bias, grad in zip(
+                    (b_gate, b_up, b_down), _bias_grads(own_ids, num_own, (d_gate, d_up, d_down), n_own), strict=True
+                ):
+                    accumulate_grad(bias, grad)
 
             queue.defer(cost, held, run_gate)
             queue.defer(cost, 0, run_up)
