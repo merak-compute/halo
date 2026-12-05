@@ -110,17 +110,6 @@ def _jobs(config, rank: int, p: float, device: torch.device) -> list:
             0.2, 20.0,
         )
 
-    def optimizer():
-        from halo.optimizers.adamw_bf16 import AdamWBF16  # noqa: PLC0415
-
-        params = [torch.nn.Parameter(zeros(rank, hidden)) for _ in range(2)]
-        for param in params:
-            param.grad = torch.zeros_like(param)
-        step = AdamWBF16([{"params": params, "param_names": ["a", "b"]}], weight_decay=0.0)
-        step.defer_grad_scale(zeros((), kind=torch.float32))
-        step.skip_next_step_if(zeros((), kind=torch.bool))
-        step.step()
-
     def projections():
         x = zeros(_ROWS, hidden)
         dropout_project((x,), (zeros(rank, hidden),) * 3, seed, salts, p)
@@ -140,7 +129,7 @@ def _jobs(config, rank: int, p: float, device: torch.device) -> list:
         dropout_project((wide_in, wide_in.clone()), (zeros(rank, wide),), seed, salts[:1], p, SOURCE_SWIGLU)
 
     return [
-        norms, dropouts, low_rank_adds, qk, gate, swiglu_forward, swiglu_back, head, optimizer, projections,
+        norms, dropouts, low_rank_adds, qk, gate, swiglu_forward, swiglu_back, head, projections,
         projection_grads, gated_projections,
     ]
 
