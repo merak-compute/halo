@@ -110,20 +110,9 @@ def _jobs(config, rank: int, p: float, device: torch.device) -> list:
             zeros(_ROWS, vocab), torch.zeros(_ROWS, dtype=torch.int64, device=device), zeros(1, kind=torch.float32)
         )
 
-    def optimizer():
-        from halo.optimizers.adamw_bf16 import AdamWBF16  # noqa: PLC0415
-
-        params = [torch.nn.Parameter(zeros(rank, hidden)) for _ in range(2)]
-        for param in params:
-            param.grad = torch.zeros_like(param)
-        step = AdamWBF16([{"params": params, "param_names": ["a", "b"]}], weight_decay=0.0)
-        step.defer_grad_scale(zeros((), kind=torch.float32))
-        step.skip_next_step_if(zeros((), kind=torch.bool))
-        step.step()
-
     return [
         dropouts, low_rank_adds, residual_add, swiglu_forward, swiglu_backward,
-        *(norm_rope(tokens) for tokens in _NORM_TOKENS), norms, head, optimizer,
+        *(norm_rope(tokens) for tokens in _NORM_TOKENS), norms, head,
     ]  # fmt: skip
 
 
