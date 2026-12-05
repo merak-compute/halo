@@ -190,8 +190,7 @@ class GradientSyncMixin:
             ):
                 # By a power of two the true divide and the multiply by the reciprocal round alike (both scale the
                 # exponent), so one foreach call leaves the bits of the per-tensor loop without its launches' host time;
-                # and an optimizer that takes the divide into its own step spares the pass altogether. (From the
-                # fleet's j000122, agent-2.)
+                # and an optimizer that takes the divide into its own step spares the pass altogether.
                 remaining = self._fold_expert_divide(expert_params, expert_divisor)
                 if remaining:
                     torch._foreach_div_(remaining, expert_divisor)
@@ -230,7 +229,7 @@ class GradientSyncMixin:
         (``AdamWBF16.defer_grad_divisor``: bit for bit the step on the divided gradient, without the read and write of
         every expert gradient), and return the gradients still to divide here. The step's clip norm then reads the
         folded gradients undivided and scales their bucket (:meth:`_folded_expert_divide_of`).
-        ``HALO_EP_FOLD_EXPERT_DIVIDE=0`` divides them all here. (From the fleet's j000122, agent-2.)"""
+        ``HALO_EP_FOLD_EXPERT_DIVIDE=0`` divides them all here."""
         self._folded_expert_divide = None
         with_grad = [param for param in expert_params if param.grad is not None]
         optimizer = getattr(self, "optimizer", None)
@@ -258,7 +257,8 @@ class GradientSyncMixin:
         """``(expert, world, replica)``: expert FFN shards (SUM over replicas, then the DP divide), router / replicated
         EP / plain non-expert params (AVG over the DP scope), and non-expert FSDP shards within the EP group
         (``is_deferred_dp``: replica-group AVG). Memoized per model, EP config and trainable set: the walk reads
-        ``param.data`` of every parameter, a DTensor wrapper per FSDP2 shard, host time on every step."""
+        ``param.data`` of every parameter, a DTensor wrapper per FSDP2 shard, host time every rank of a host-bound step
+        pays before its clip."""
         # Keyed on the wrapper object itself: unwrapping walks every module, which is what the cache saves.
         cached = getattr(self, "_deferred_param_classes", None)
         if cached is not None and cached[0] is self.model and cached[1] is ep_cfg:

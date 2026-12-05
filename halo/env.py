@@ -118,45 +118,34 @@ def nccl_timeout() -> timedelta:
     return timedelta(minutes=env_positive_int("DIST_NCCL_TIMEOUT_MINUTES", DEFAULT_NCCL_TIMEOUT_MINUTES))
 
 
-def ep_fold_expert_divide() -> bool:
-    """Whether a single EP group's power-of-two DP divide of its expert gradients is left to an optimizer that takes
-    it into its step (``AdamWBF16.defer_grad_divisor``) instead of a pass over them; ``HALO_EP_FOLD_EXPERT_DIVIDE=0``
-    divides in the post-backward sweep. (From the fleet's j000122, agent-2.)"""
-    return env_flag("HALO_EP_FOLD_EXPERT_DIVIDE", True)
-
-
-def ep_beside_transfer() -> float:
-    """The share of a backward DeepEP transfer's span a rank fills with queued expert weight-gradient GEMMs on a side
-    stream (``halo/kernels/gptoss_expert_ffn.py``: ``ExpertGradQueue.run_beside``). Off (0) by default: on 8x H200 the
-    pieces launched beside a transfer were still running two transfers later and the step took as long (gpt-oss-20b
-    ep8 at 16,384 tokens a rank: 862 ms against 865; launched just before the transfer, 876 against 873), so the
-    transfer's kernel does not leave the device to a second stream the way its SM count suggests."""
-    return max(0.0, env_float("HALO_EP_BESIDE_TRANSFER", 0.0))
-
-
-def ep_shadow_defer_grads() -> bool:
-    """Whether a shadow expert's weight gradients go to the expert-gradient queue like the rank's own, and travel back
-    to the expert's owner after the backward (``halo/kernels/gptoss_shadow_ffn.py``); ``HALO_EP_SHADOW_DEFER_GRADS=0``
-    computes them inside the node and starts their return from the layer's dispatch backward."""
-    return env_flag("HALO_EP_SHADOW_DEFER_GRADS", True)
-
-
 def rank_numa_binding() -> bool:
     """Whether each rank binds itself to the CPUs of its GPU's NUMA node as it starts (``halo/runtime/numa.py``);
     ``HALO_RANK_NUMA_BINDING=0`` leaves its threads and memory where the scheduler puts them."""
     return env_flag("HALO_RANK_NUMA_BINDING", True)
 
 
-def weight_sync_gather_ahead() -> int:
-    """EP layers whose expert gather the RL weight sync issues ahead of the one being forwarded; ``0`` is in turn."""
-    return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
+def gc_freeze_after_first_step() -> bool:
+    """Whether a distributed trainer freezes the objects alive after its first step out of the garbage collector's
+    walks (``halo/trainers/distributed_trainer.py``); ``HALO_GC_FREEZE_AFTER_FIRST_STEP=0`` leaves them in."""
+    return env_flag("HALO_GC_FREEZE_AFTER_FIRST_STEP", True)
 
 
-def fused_head_loss_enabled() -> bool:
-    """Whether a labelled training forward of a plain-head causal LM scores its supervised rows through the fused head
-    loss (``halo/kernels/head_ce_loss.py``) instead of projecting every position to the vocabulary;
-    ``HALO_FUSED_HEAD_LOSS=0`` keeps the model's own head and loss."""
-    return env_flag("HALO_FUSED_HEAD_LOSS", True)
+def ep_defer_weight_grads() -> bool:
+    """Whether the fused expert FFN leaves its experts' weight gradients to the trainer's expert-gradient queue, off
+    the path every rank waits on at each MoE layer (``halo/kernels/gptoss_expert_ffn.py``);
+    ``HALO_EP_DEFER_WEIGHT_GRADS=0`` computes them inside the node."""
+    return env_flag("HALO_EP_DEFER_WEIGHT_GRADS", True)
+
+
+def ep_shadow_returns_first() -> bool:
+    """Whether, once a step's backward is done, a rank runs its shadow experts' queued weight gradients ahead of its
+    own and starts them back to their owners, so they travel while its own run
+    (``halo/distributed/expert_parallel/shadow_experts.py``: ``start_returns``; the order of the fleet's j000148,
+    agent-0). Off by default: on this tree the return after every queued gradient has run was the faster order in
+    two runs (8x H200, gpt-oss-20b ep8 at 16,384 tokens a rank: 949-953 ms a step against 955-967), the all-to-all
+    and the rank's own GEMMs slowing each other more than the overlap saves. ``HALO_EP_SHADOW_RETURNS_FIRST=1``
+    turns it on."""
+    return env_flag("HALO_EP_SHADOW_RETURNS_FIRST", False)
 
 
 def gptoss_fused_expert_ffn() -> bool:
@@ -164,12 +153,6 @@ def gptoss_fused_expert_ffn() -> bool:
     (``halo/kernels/gptoss_expert_ffn.py``); ``HALO_GPTOSS_FUSED_FFN=0`` keeps the eager chain of grouped GEMMs, bias
     gathers and adds."""
     return env_flag("HALO_GPTOSS_FUSED_FFN", True)
-
-
-def ep_defer_weight_grads() -> bool:
-    """Whether the fused expert FFN leaves its experts' weight gradients to the trainer's expert-gradient queue, off
-    the path every rank waits on at each MoE layer; ``HALO_EP_DEFER_WEIGHT_GRADS=0`` computes them inside the node."""
-    return env_flag("HALO_EP_DEFER_WEIGHT_GRADS", True)
 
 
 def ep_slack_fill() -> float:
@@ -186,14 +169,25 @@ def ep_batch_router_grad_reduce() -> bool:
     return env_flag("HALO_EP_BATCH_ROUTER_GRAD_REDUCE", True)
 
 
+def ep_fold_expert_divide() -> bool:
+    """Whether a single EP group's power-of-two DP divide of its expert gradients is left to an optimizer that takes
+    it into its step (``AdamWBF16.defer_grad_divisor``) instead of a pass over them; ``HALO_EP_FOLD_EXPERT_DIVIDE=0``
+    divides in the post-backward sweep."""
+    return env_flag("HALO_EP_FOLD_EXPERT_DIVIDE", True)
+
+
 def ep_defer_budget_bytes() -> int:
     """Bytes of operands the expert-gradient queue may keep alive past their backward nodes
-    (``HALO_EP_DEFER_BUDGET_GIB``, 40 by default); past it the oldest queued gradients run at once, on the path the
-    other ranks wait on. The operands of a layer are five row tensors where its forward had saved five, so a full
-    queue at the backward's end holds about what the forward's saved activations held at its start: at 16,384 tokens a
-    rank gpt-oss-20b's 24 layers queue ~40 GB and the step's peak (89 GiB) does not move (8x H200); 24 GiB there ran a
-    quarter of the gradients in line and cost 2% of the step."""
+    (``HALO_EP_DEFER_BUDGET_GIB``, 40 by default); past it the oldest queued gradients run at once. The operands
+    take the place of the activations their nodes free, so the step's peak stays the forward's end whatever the budget
+    (8x H200, 16,384 tokens a rank: 85.0 GiB at 24 and at 64); 40 holds the 24 layers of that size, counted at the
+    routed slots per rank."""
     return env_non_negative_int("HALO_EP_DEFER_BUDGET_GIB", 40) * 2**30
+
+
+def weight_sync_gather_ahead() -> int:
+    """EP layers whose expert gather the RL weight sync issues ahead of the one being forwarded; ``0`` is in turn."""
+    return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
 
 
 def watchdog_bounded_seconds() -> float:

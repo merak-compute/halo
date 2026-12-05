@@ -16,20 +16,21 @@ from halo.distributed.expert_parallel.moe_layer.expert_lora import (
     install_ep_aware_disable_adapter,
     model_has_expert_lora,
 )
+from halo.distributed.expert_parallel.moe_layer.grad_sync import batched_router_grad_reduce
+from halo.distributed.expert_parallel.shadow_experts import shadow_experts
 from halo.distributed.fsdp import reshard_fsdp2_modules
 from halo.distributed.parallelism_rules import (
     reject_cross_domain_determinism,
     reject_custom_parallelism_under_accelerate,
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
-from halo.distributed.expert_parallel.moe_layer.grad_sync import batched_router_grad_reduce
-from halo.distributed.expert_parallel.shadow_experts import shadow_experts
 from halo.env import (
-    env_flag,
     ep_batch_router_grad_reduce,
     ep_defer_budget_bytes,
     ep_defer_weight_grads,
+    ep_shadow_returns_first,
     ep_slack_fill,
+    gc_freeze_after_first_step,
 )
 from halo.kernels.gptoss_expert_ffn import EXPERT_GRAD_QUEUE, expert_grad_scope
 from halo.model_loading.liger.dispatch import (
@@ -49,6 +50,7 @@ from halo.model_loading.parallel.peft_setup import (
 )
 from halo.models.attention.sdpa_flex_sliding import reject_full_determinism_after_warmup
 from halo.models.families.qwen4_exp.forwards import verify_qwen4_exp_patched
+from halo.models.gpt_oss_rope import install_gpt_oss_fused_rope
 from halo.models.introspection.config_access import (
     ROUTER_AUX_FIELDS,
     SPECIAL_TOKEN_ID_FIELDS,
@@ -113,6 +115,7 @@ from halo.trainers.parallelism.mode_setup import ModeSetupMixin, reject_unsynced
 from halo.trainers.parallelism.parameter_table import ParameterTable
 from halo.trainers.parallelism.pipeline_rules import reject_pp_named_optimizer
 from halo.trainers.parallelism.pipeline_trainer import PipelineTrainerMixin
+from halo.trainers.parallelism.step_head_prefetch import StepHeadPrefetchCallback, fsdp_step_end_prefetch_enabled
 from halo.trainers.parallelism.tp_leader import TPLeaderBroadcastMixin
 
 logger = logging.getLogger(__name__)
@@ -547,7 +550,7 @@ class DistributedTrainerMixin(
         config = self.parallelism_config
         # FSDP2 replaces managed Parameter objects, so an id memoized pre-wrap names a dead object.
         self._param_id_caches.clear()
-        # As do the per-step clip caches (the deferred sweep's param classes, the FSDP norm group).
+        # As do the per-step clip caches (the deferred sweep's param classes, the FSDP norm group, the clip's list).
         self._deferred_param_classes = None
         self._fsdp_norm_group_cache = None
         self._clip_params_cache = None
@@ -642,19 +645,26 @@ class DistributedTrainerMixin(
         self._warn_once_on_thin_memory_margin()
         self._freeze_long_lived_objects()
         self._keep_parameter_table(model)
+        if not getattr(self, "_first_step_placements_done", False):
+            # Once, past the trainer's __init__: a kernel library applied there may have replaced the model's rotary,
+            # and a callback added now is the last in the list, its events after every other callback's host reads.
+            self._first_step_placements_done = True
+            install_gpt_oss_fused_rope()
+            if fsdp_step_end_prefetch_enabled():
+                self.add_callback(StepHeadPrefetchCallback(self))
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
         try:
-            # The experts' weight gradients a backward queued are complete as the scope exits, ahead of the clip.
-            # The routers' gradients take their DP reduce in one collective as the inner scope exits.
             shadows = shadow_experts() if self._ep_config is not None else None
             if shadows is not None:
                 # Plans this step's shadow experts from the last step's routing and starts moving their weights.
                 shadows.begin_step()
+            # The experts' weight gradients a backward queued are complete as the scope exits, ahead of the clip.
+            # The routers' gradients take their DP reduce in one collective as the inner scope exits.
             batch_routers = self._ep_config is not None and ep_batch_router_grad_reduce()
             with expert_grad_scope(*self._expert_grad_scope_args()), batched_router_grad_reduce(batch_routers):
                 loss = super().training_step(model, inputs, num_items_in_batch)
-                if shadows is not None:
+                if shadows is not None and ep_shadow_returns_first():
                     # The shadows' queued gradients first: they travel to their experts' owners while the scope's exit
                     # runs the rank's own.
                     EXPERT_GRAD_QUEUE.run_shadow()
@@ -679,7 +689,8 @@ class DistributedTrainerMixin(
     def _expert_grad_scope_args(self) -> tuple[int, float, frozenset[int] | set[int]]:
         """This step's byte budget, fill factor and parameters for :func:`expert_grad_scope`: an EP run's experts, whose
         gradients the post-backward sweep is the first to read. Nothing under gradient checkpointing (whose recompute
-        replays the expert compute inside the backward), off CUDA or with ``HALO_EP_DEFER_WEIGHT_GRADS=0``."""
+        replays the expert compute inside the backward), off CUDA or with ``HALO_EP_DEFER_WEIGHT_GRADS=0``. (From the
+        fleet's j000051, agent-0.)"""
         if (
             self._ep_config is None
             or not torch.cuda.is_available()
@@ -702,14 +713,14 @@ class DistributedTrainerMixin(
     def _freeze_long_lived_objects(self) -> None:
         """Once, as the second step starts: collect, then move every object alive (the model, the trainer, the imported
         modules, the kernels the first step compiled) out of the garbage collector's reach. A full collection walks
-        every tracked object of a rank, for a few hundred ms; each rank runs one whenever its own counters say so, and
-        every other rank waits for it at the next collective (one step in ~10 at 1,024 tokens a rank on gpt-oss-20b
-        ep8 stalls 0.3-0.6 s). Frozen objects are never walked again; what the steps allocate from here on still is.
-        ``HALO_GC_FREEZE_AFTER_FIRST_STEP=0`` leaves the collector as it is."""
+        every tracked object, over a million in a rank of a large run, for 0.3 to 0.5 s; each rank runs one whenever
+        its own counters say so, and every other rank waits for it at the next collective. Frozen objects are never
+        walked again; what the steps allocate from here on still is. ``HALO_GC_FREEZE_AFTER_FIRST_STEP=0`` leaves the
+        collector as it is. (From the Gemma 4 26B-A4B ep8 reference change.)"""
         if getattr(self, "_long_lived_frozen", False) or self.state.global_step < 1:
             return
         self._long_lived_frozen = True
-        if env_flag("HALO_GC_FREEZE_AFTER_FIRST_STEP", True):
+        if gc_freeze_after_first_step():
             gc.collect()
             gc.freeze()
 

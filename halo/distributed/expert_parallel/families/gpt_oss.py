@@ -13,26 +13,22 @@ from halo.distributed.expert_parallel.shadow_experts import (
     shadow_experts_enabled,
     shadow_min_tokens,
 )
-from halo.env import env_flag, env_int, ep_defer_weight_grads, ep_shadow_defer_grads, gptoss_fused_expert_ffn
+from halo.env import env_flag, env_int, ep_defer_weight_grads, gptoss_fused_expert_ffn
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.gptoss_expert_ffn import (
     EXPERT_GRAD_QUEUE,
     ExpertFFNPlan,
     gptoss_expert_ffn,
     gptoss_expert_ffn_supported,
+    gptoss_expert_ffn_with_shadow,
 )
-from halo.kernels.gptoss_shadow_ffn import gptoss_shadow_expert_ffn
+from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
 from halo.kernels.moe_permute import MoEExpertBiasGather, MoEGatherPermute, MoEWeightedUnpermute
 from halo.kernels.moe_route_sort import sort_routing_by_expert, warm_route_sort_kernels
 from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.models.moe.expert_layout import split_interleaved_gate_up
 from halo.models.moe.family_specs import GPT_OSS
-
-# Routed rows from which the fused FFN runs its forward and input-gradient GEMMs per expert on cuBLAS; below it torch's
-# grouped GEMM takes each projection in one launch. 1,024 tokens a rank route ~4,096 rows to a rank on average.
-# (From the fleet's j000080, agent-1.)
-_PER_EXPERT_MIN_ROWS = env_int("HALO_GPTOSS_FFN_PER_EXPERT_MIN_ROWS", 20000)
 
 
 class EPGptOssMoELayer(EPMoELayerBase):
@@ -136,13 +132,14 @@ class EPGptOssMoELayer(EPMoELayerBase):
                 logits, weights, experts = router_out
                 experts, weights = self._replay_router_choice(logits, experts.long(), weights.float())
 
+        self._routed_slot_count = flat.shape[0] * experts.shape[-1]
         if self._shadow_serves(flat):
             result = self._shadow_dispatch_compute_combine(flat, experts, weights, input_dtype)
         else:
             result = self._dispatch_compute_combine(flat, experts, weights, input_dtype)
         return result.view(B, S, H), logits.to(input_dtype)
 
-    # ---- shadow experts (halo/distributed/expert_parallel/shadow_experts.py; from the fleet's j000063, agent-1) ---
+    # ---- shadow experts (halo/distributed/expert_parallel/shadow_experts.py) -------------------------------------
 
     _SHADOW_PARAMS = (
         "gate_proj_gmm",
@@ -190,10 +187,6 @@ class EPGptOssMoELayer(EPMoELayerBase):
         virtual = planner.route(index, experts)
         flat = self._rank_uniform_dispatch_input(flat, weights)
         dispatcher = self.dispatcher
-        # Its dispatch backward starts this layer's shadow gradients back (ShadowExperts.return_layer), unless they are
-        # queued with the rank's own: then the trainer starts every layer's return once the backward is done. Either
-        # way on every rank alike: both switches are rank-uniform.
-        dispatcher.shadow_index = None if self._shadow_grads_deferred() else index
         # Sized (and its SM count resolved) at the real expert count, which DeepEP's SM heuristic is built for; the
         # dispatch's own sizing call then finds the buffer ready.
         dispatcher._ensure_buffer(flat.shape[0], experts.shape[1])
@@ -213,10 +206,6 @@ class EPGptOssMoELayer(EPMoELayerBase):
         with self._perf("ep.combine"):
             return dispatcher.combine(output, recv_topk_weights, handle, owner=self)
 
-    @staticmethod
-    def _shadow_grads_deferred() -> bool:
-        return ep_defer_weight_grads() and ep_shadow_defer_grads()
-
     def _shadow_compute(self, tokens, experts, weights, output_dtype, recv_counts, shadow) -> torch.Tensor:
         """The grouped expert FFN over this rank's own experts' slots, and plain matmuls over its shadow slot's, which
         the sort places last."""
@@ -233,33 +222,29 @@ class EPGptOssMoELayer(EPMoELayerBase):
         n_shadow = sum(counts[epr:])
         if n_shadow and shadow is None:
             raise RuntimeError("shadow experts: tokens reached a shadow slot this rank holds no weights for")
-        if (
-            self._fused_ffn_serves(tokens, output_dtype)
-            and n_shadow
-            and n_home
-            and env_flag("HALO_EP_SHADOW_ONE_NODE", True)
-        ):
-            # One fused node over every sorted row: this rank's experts' groups first, the shadow's last. (From the
-            # fleet's j000080, agent-1.)
-            plan = self._fused_ffn_plan(counts, queued=True)
-            plan.counts = counts
-            plan.defer_shadow = self._shadow_grads_deferred()
-            return gptoss_shadow_expert_ffn(
-                tokens,
-                sorted_weights.to(output_dtype),
-                self._fused_ffn_params(),
-                tuple(shadow[2]),
-                sorted_token_idx,
-                sorted_expert_ids,
-                offs,
-                inv_map,
-                plan,
-            )
         if self._fused_ffn_serves(tokens, output_dtype):
             # Two fused nodes over the sorted rows: this rank's experts (rows [0, n_home), weight gradients queued) and
             # its shadow slot (rows [n_home, n_valid), gradients to the shadow's leaves); each writes every received
             # token's weighted sum of its own slots, and the two add up to the token's.
             sorted_weights = sorted_weights.to(output_dtype)
+            if n_shadow and self._shadow_one_node(n_home + n_shadow):
+                # One node over the rank's own rows and its shadow's (gptoss_expert_ffn._GptOssExpertFFNWithShadow).
+                queue_shadow = env_flag("HALO_EP_DEFER_SHADOW_GRADS", True)
+                if queue_shadow:
+                    EXPERT_GRAD_QUEUE.admit_leaves(shadow[2])
+                plan = self._fused_ffn_plan(counts, queued=True, held_rows=self._routed_slots())
+                plan.counts, plan.queue_shadow = counts, queue_shadow
+                return gptoss_expert_ffn_with_shadow(
+                    tokens,
+                    sorted_weights,
+                    self._fused_ffn_params(),
+                    shadow[2],
+                    sorted_token_idx,
+                    sorted_expert_ids,
+                    offs,
+                    inv_map,
+                    plan,
+                )
             outs = []
             if n_home:
                 inv_home = inv_map.masked_fill(inv_map >= n_home, n_home)
@@ -272,11 +257,19 @@ class EPGptOssMoELayer(EPMoELayerBase):
                         sorted_expert_ids[:n_home],
                         offs[:epr],
                         inv_home,
-                        self._fused_ffn_plan(counts[:epr], queued=True),
+                        self._fused_ffn_plan(counts[:epr], queued=True, held_rows=self._routed_slots()),
                     )
                 )
             if n_shadow:
+                # The shadow's weight gradients are queued like this rank's own (their leaves live until the step's
+                # end, which reads them after the queue's flush): computed in the node, they made the helper late at
+                # the layer's backward combine by GEMMs no other rank was running.
+                queue_shadow = env_flag("HALO_EP_DEFER_SHADOW_GRADS", True)
+                if queue_shadow:
+                    EXPERT_GRAD_QUEUE.admit_leaves(shadow[2])
                 inv_shadow = torch.where(inv_map >= n_home, inv_map - n_home, torch.full_like(inv_map, n_shadow))
+                shadow_plan = self._fused_ffn_plan(counts[epr:], queued=queue_shadow, held_rows=0)
+                shadow_plan.shadow_node = True
                 outs.append(
                     gptoss_expert_ffn(
                         tokens,
@@ -286,7 +279,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
                         sorted_expert_ids[n_home:] - epr,
                         offs[epr:] - n_home,
                         inv_shadow,
-                        self._fused_ffn_plan(counts[epr:], queued=False),
+                        shadow_plan,
                     )
                 )
             return outs[0] if len(outs) == 1 else outs[0] + outs[1]
@@ -326,6 +319,8 @@ class EPGptOssMoELayer(EPMoELayerBase):
         bias = getattr(self, f"{weight_attr}_bias", None)
         return out if bias is None else out + bias[idx]
 
+    # ---- fused expert FFN node (halo/kernels/gptoss_expert_ffn.py; from the fleet's j000051, agent-0) ------------
+
     def _fused_ffn_params(self) -> tuple[torch.Tensor | None, ...]:
         return tuple(
             getattr(self, name, None)
@@ -353,6 +348,56 @@ class EPGptOssMoELayer(EPMoELayerBase):
             and gptoss_expert_ffn_supported(tokens, *self._fused_ffn_params())
         )
 
+    def _fused_ffn_plan(self, counts, *, queued: bool, held_rows: int | None = None) -> ExpertFFNPlan:
+        # A GEMM per expert is the faster kernel on a loaded rank (0.24 ms a GEMM at 65k rows) and four launches where
+        # the grouped GEMM is one (18 more launches a layer, ~0.56 ms of host): from
+        # HALO_GPTOSS_FFN_PER_EXPERT_MIN_ROWS routed rows only, below which a step is bound by the host (8x H200 at
+        # 1,024 tokens a rank: 185 ms a step per expert, 171.5 grouped; at 4,096, ~16k rows a rank, 289 against 302;
+        # at 2,048, where only the busiest ranks pass 12,000, no difference). Either way the same bits.
+        # A lone expert (a shadow slot run as a node of its own) is one launch on either kernel, so it always takes the
+        # per-expert one.
+        per_expert = (
+            counts is not None
+            and env_flag("HALO_GPTOSS_FFN_PER_EXPERT", True)
+            and (len(counts) == 1 or sum(counts) >= env_int("HALO_GPTOSS_FFN_PER_EXPERT_MIN_ROWS", 12000))
+        )
+        wire = self.dispatcher.wire_hidden if env_flag("HALO_GPTOSS_FFN_WIRE", True) else self.hidden_dim
+        # The queue pays where ranks wait on the busiest one's device. Under HALO_EP_DEFER_MIN_SLOTS routed slots a
+        # rank (a count every rank shares) the host bounds the backward: no lead is filled, every queued gradient runs
+        # after it, and the device that sat partly idle under the host's launches then bounds the step's tail
+        # (8x H200: 169 ms a step queued, 163 inside the node at 1,024 tokens a rank; at 2,048 the busiest rank's
+        # device already bounds its layers and the node's gradients cost 12 ms, at 4,096 4 ms).
+        slots = self._routed_slots()
+        deferred = (
+            queued
+            and ep_defer_weight_grads()
+            and (slots is None or slots >= env_int("HALO_EP_DEFER_MIN_SLOTS", 8192))
+        )
+        return ExpertFFNPlan(
+            alpha=self._gptoss_glu.alpha,
+            limit=self._gptoss_glu.limit,
+            counts=counts if per_expert else None,
+            out_stride=wire,
+            grad_stride=wire,
+            queue=EXPERT_GRAD_QUEUE if deferred else None,
+            held_rows=held_rows,
+        )
+
+    def _shadow_one_node(self, rows: int) -> bool:
+        """Whether a rank's own rows and its shadow's run as one fused node (8x H200 at 16,384 tokens a rank: 1030 to
+        992 ms a step; ``HALO_GPTOSS_SHADOW_ONE_NODE=0`` runs two): it launches a GEMM per expert, so only from the
+        row count the per-expert GEMMs serve."""
+        return (
+            env_flag("HALO_GPTOSS_SHADOW_ONE_NODE", True)
+            and env_flag("HALO_GPTOSS_FFN_PER_EXPERT", True)
+            and rows >= env_int("HALO_GPTOSS_FFN_PER_EXPERT_MIN_ROWS", 12000)
+        )
+
+    def _routed_slots(self) -> int | None:
+        """The slots this rank routed in the forward under way, a count every rank of the EP group shares (its
+        micro-batch's tokens times the top-k), where the rows a rank receives are its own."""
+        return getattr(self, "_routed_slot_count", None) if self.ep_size > 1 else None
+
     def _compute_experts_grouped(
         self,
         tokens: torch.Tensor,
@@ -378,49 +423,53 @@ class EPGptOssMoELayer(EPMoELayerBase):
             expert_ids,
             offs,
             inv_map,
-            self._fused_ffn_plan(counts, queued=True),
-        )
-
-    def _fused_ffn_plan(self, counts, *, queued: bool) -> ExpertFFNPlan:
-        # Per-expert cuBLAS GEMMs where the rows are many (the device-bound steps); below, one grouped GEMM a projection
-        # (the same bits) spares the host three launches in four on a step it is bound by.
-        per_expert = (
-            counts is not None
-            and env_flag("HALO_GPTOSS_FFN_PER_EXPERT", True)
-            and sum(counts) >= _PER_EXPERT_MIN_ROWS
-        )
-        wire = self.dispatcher.wire_hidden if env_flag("HALO_GPTOSS_FFN_WIRE", True) else self.hidden_dim
-        return ExpertFFNPlan(
-            alpha=self._gptoss_glu.alpha,
-            limit=self._gptoss_glu.limit,
-            counts=counts if per_expert else None,
-            out_stride=wire,
-            grad_stride=wire,
-            queue=EXPERT_GRAD_QUEUE if queued and ep_defer_weight_grads() else None,
+            self._fused_ffn_plan(counts, queued=True, held_rows=self._routed_slots()),
         )
 
     def _warm_expert_kernels(self, device: torch.device, dtype: torch.dtype, hidden: int, top_k: int) -> None:
         """The base's warm-up, then the fused FFN's own kernels, forward and backward, on both GEMM layouts: a first
         launch compiles them, and inside the dispatch/combine span that stalls every peer in DeepEP's barrier."""
         first = not self._expert_kernels_warmed
-        super()._warm_expert_kernels(device, dtype, hidden, top_k)
+        # Where the fused node serves a dispatched, grouped layer it replaces the eager chain's permute, GLU and
+        # bias-gather kernels, so the base's warm-up would compile kernels no step launches (seconds of every rank's
+        # first step); the node's own warm-up below then covers the base's row counts instead.
+        # ``HALO_GPTOSS_LEAN_WARMUP=0`` warms both.
+        lean = (
+            first
+            and self._use_grouped_mm
+            and self.ep_size > 1
+            and device.type == "cuda"
+            and env_flag("HALO_GPTOSS_LEAN_WARMUP", True)
+            and self._fused_ffn_serves(torch.zeros((16, hidden), device=device, dtype=dtype), dtype)
+        )
+        if lean:
+            self._expert_kernels_warmed = True
+        else:
+            super()._warm_expert_kernels(device, dtype, hidden, top_k)
         if not (first and self._expert_kernels_warmed and self._use_grouped_mm and device.type == "cuda"):
             return
-        tokens = torch.zeros((16, hidden), device=device, dtype=dtype)
-        if not self._fused_ffn_serves(tokens, dtype):
+        if not self._fused_ffn_serves(torch.zeros((16, hidden), device=device, dtype=dtype), dtype):
             return
+        # The base warms its grouped GEMM at one row per expert and one past the small tile, whose kernels differ.
+        sizes = (1, GROUPED_MM_SMALL_TILE_DIM + 1) if lean else (16,)
+        for num_tokens in sizes:
+            self._warm_fused_ffn(device, dtype, hidden, top_k, num_tokens)
+
+    def _warm_fused_ffn(self, device: torch.device, dtype: torch.dtype, hidden: int, top_k: int, num_tokens: int):
+        """The fused FFN node forward and backward over ``num_tokens`` zero tokens, every slot local, on both GEMM
+        layouts (with the sort that feeds it, whose backward the gate weights' gradient runs)."""
         params = self._fused_ffn_params()
         num_experts = self.experts_per_rank
-        slots = torch.arange(16 * top_k) % num_experts
+        slots = torch.arange(num_tokens * top_k) % num_experts
         counts = tuple(torch.bincount(slots, minlength=num_experts).tolist())
-        experts = slots.reshape(16, top_k).to(device)
+        experts = slots.reshape(num_tokens, top_k).to(device)
         wire = self.dispatcher.wire_hidden
         # Identity saved-tensor hooks, as the base's warm-up installs them around its own backward.
         hooks = torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t)
         with torch.inference_mode(False), torch.enable_grad(), hooks:
             for per_expert in (False, True):
-                tokens = torch.zeros((16, hidden), device=device, dtype=dtype, requires_grad=True)
-                weights = torch.zeros((16, top_k), device=device, dtype=torch.float32, requires_grad=True)
+                tokens = torch.zeros((num_tokens, hidden), device=device, dtype=dtype, requires_grad=True)
+                weights = torch.zeros((num_tokens, top_k), device=device, dtype=torch.float32, requires_grad=True)
                 token_idx, sorted_weights, expert_ids, offs, inv_map = sort_routing_by_expert(
                     experts, weights, num_experts, counts
                 )

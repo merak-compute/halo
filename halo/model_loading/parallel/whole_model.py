@@ -29,6 +29,7 @@ from halo.models.attention.masked_matmul import warm_masked_matmul_kernels
 from halo.models.attention.sdpa_flex_sliding import warm_flex_sliding_kernels
 from halo.models.attention.tree import warm_tree_kernels
 from halo.models.attention.tree_plan import FullAttentionForm
+from halo.models.gpt_oss_head import warm_gpt_oss_head_kernels
 from halo.models.gpt_oss_rope import warm_gpt_oss_rope_kernels
 from halo.models.introspection.config_access import set_config_field_run_scoped
 from halo.runtime.consensus import DeferredRankFailure, barrier_on_exit
@@ -204,6 +205,7 @@ def warm_attention_kernels(model: PreTrainedModel, *, dtype: torch.dtype) -> Non
         partial(warm_inkling2_relative_flex_kernels, model, dtype=dtype),
         partial(warm_masked_matmul_kernels, model, dtype=dtype),
         partial(_warm_frozen_bank_kernels, model),
+        partial(warm_gpt_oss_head_kernels, model, dtype=dtype),
         partial(warm_gpt_oss_rope_kernels, model, dtype=dtype),
     )
 

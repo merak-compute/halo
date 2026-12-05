@@ -34,17 +34,19 @@ _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
 
 _NO_SPAN = contextlib.nullcontext()
 _profiler_enabled = getattr(torch._C._autograd, "_profiler_enabled", None)
-_SPANS_ALWAYS = env_flag("HALO_EP_SPANS_ALWAYS")
 
 
 def _profiled_span(name: str) -> contextlib.AbstractContextManager:
     """``torch.profiler.record_function(name)`` while a profiler is recording, a shared no-op context otherwise: a
     ``record_function`` is two operator calls and an object whether or not anything records it, three times a layer in
     each forward (72 a forward on gpt-oss-20b, ~1 ms of host on a step it bounds; 8x H200 host timers).
-    ``HALO_EP_SPANS_ALWAYS=1`` keeps the unconditional spans. (From the fleet's j000122, agent-2.)"""
+    ``HALO_EP_SPANS_ALWAYS=1`` keeps the unconditional spans."""
     if _profiler_enabled is None or _SPANS_ALWAYS or _profiler_enabled():
         return torch.profiler.record_function(name)
     return _NO_SPAN
+
+
+_SPANS_ALWAYS = env_flag("HALO_EP_SPANS_ALWAYS")
 
 
 class EPMoELayerBase(
