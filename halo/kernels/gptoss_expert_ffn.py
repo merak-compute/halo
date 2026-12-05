@@ -253,9 +253,6 @@ class ExpertGradQueue:
         self.held = 0
         self.tasks: deque[_Task] = deque()
         self.eligible: frozenset[int] | set[int] = frozenset()
-        # Milliseconds of queued gradients run inside a lead and at a flush since the process started (diagnostics).
-        self.ms_in_lead = 0.0
-        self.ms_flushed = 0.0
 
     def admits(self, params) -> bool:
         """Every one of ``params`` is one of the scope's leaf parameters with no gradient yet and no hook, under a
@@ -290,7 +287,6 @@ class ExpertGradQueue:
             task = self.tasks.popleft()
             if task.cost_ms <= budget:
                 budget -= task.cost_ms
-                self.ms_in_lead += task.cost_ms
                 self._run(task)
             else:
                 kept.append(task)
@@ -302,9 +298,7 @@ class ExpertGradQueue:
     def flush(self) -> None:
         with torch.no_grad():
             while self.tasks:
-                task = self.tasks.popleft()
-                self.ms_flushed += task.cost_ms
-                self._run(task)
+                self._run(self.tasks.popleft())
 
     def discard(self) -> None:
         """Drop what is pending. A task sets its parameter's gradient only when it runs, so none is left half made."""
@@ -389,9 +383,7 @@ class _GptOssExpertFFN(torch.autograd.Function):
     ``token_idx [P]``, ``expert_ids [P]``, ``offs [E]`` and ``inv_map [R, top_k]``; returns ``[R, plan.out_stride]``."""
 
     @staticmethod
-    def forward(
-        ctx, tokens, weights, w_gate, w_up, w_down, b_gate, b_up, b_down, token_idx, expert_ids, offs, inv_map, plan
-    ):
+    def forward(ctx, tokens, weights, w_gate, w_up, w_down, b_gate, b_up, b_down, token_idx, expert_ids, offs, inv_map, plan):
         counts = plan.counts
         n_out, top_k = inv_map.shape
         n_rows = token_idx.shape[0]
@@ -412,34 +404,11 @@ class _GptOssExpertFFN(torch.autograd.Function):
         down = _gemm(act, w_down, offs, counts)
         out = torch.empty((n_out, plan.out_stride), device=x.device, dtype=x.dtype)
         _unpermute_bias_fwd_kernel[(n_out, triton.cdiv(plan.out_stride, _BLOCK_H))](
-            down,
-            b_down,
-            expert_ids,
-            weights,
-            inv_map,
-            out,
-            n_rows,
-            hidden,
-            plan.out_stride,
-            TOP_K=top_k,
+            down, b_down, expert_ids, weights, inv_map, out, n_rows, hidden, plan.out_stride, TOP_K=top_k,
             BLOCK_H=_BLOCK_H,
         )
         ctx.save_for_backward(
-            x,
-            gate,
-            up,
-            act,
-            down,
-            weights,
-            w_gate,
-            w_up,
-            w_down,
-            b_gate,
-            b_up,
-            b_down,
-            token_idx,
-            expert_ids,
-            offs,
+            x, gate, up, act, down, weights, w_gate, w_up, w_down, b_gate, b_up, b_down, token_idx, expert_ids, offs,
             inv_map,
         )
         ctx.plan = plan
@@ -447,24 +416,8 @@ class _GptOssExpertFFN(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out):
-        (
-            x,
-            gate,
-            up,
-            act,
-            down,
-            weights,
-            w_gate,
-            w_up,
-            w_down,
-            b_gate,
-            b_up,
-            b_down,
-            token_idx,
-            expert_ids,
-            offs,
-            inv_map,
-        ) = ctx.saved_tensors
+        (x, gate, up, act, down, weights, w_gate, w_up, w_down, b_gate, b_up, b_down, token_idx, expert_ids, offs,
+         inv_map) = ctx.saved_tensors
         plan = ctx.plan
         counts = plan.counts
         n_out, top_k = inv_map.shape
@@ -474,16 +427,7 @@ class _GptOssExpertFFN(torch.autograd.Function):
         d_down = torch.empty_like(down)
         d_weights = torch.empty(n_rows, device=x.device, dtype=torch.float32)
         _unpermute_bias_bwd_kernel[(n_rows,)](
-            grad_out,
-            down,
-            b_down,
-            expert_ids,
-            weights,
-            token_idx,
-            d_down,
-            d_weights,
-            hidden,
-            grad_out.stride(0),
+            grad_out, down, b_down, expert_ids, weights, token_idx, d_down, d_weights, hidden, grad_out.stride(0),
             BLOCK_H=_BLOCK_H,
         )
         d_act = _gemm_input_grad(d_down, w_down, offs, counts)

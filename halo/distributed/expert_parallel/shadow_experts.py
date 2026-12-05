@@ -1,6 +1,5 @@
 """Shadow experts: under expert parallelism, a lightly loaded rank computes part of a hot expert's tokens with a copy of
 that expert's weights for the step, and hands the weight gradient of what it computed back to the expert's owner.
-(From the fleet's j000063, agent-1.)
 
 Routing loads the ranks of an EP group very unevenly layer by layer (gpt-oss-20b at ep8 on UltraChat: the busiest rank
 of a layer holds 1.87x the mean token-expert pairs on average, up to 2.7x, as single experts draw up to 7x the mean
@@ -104,6 +103,8 @@ class _LayerState:
         self.shadow: tuple[int, int, list[torch.Tensor]] | None = None
         self.work = None
         self.keep: list[torch.Tensor] = []
+        # The gradient return under way: (work, receive, send, params, numels, packed, arriving experts).
+        self.returning = None
 
 
 class ShadowExperts:
@@ -132,10 +133,7 @@ class ShadowExperts:
             self.num_experts = layer.num_experts
             self.rank = layer.ep_rank
             self.size = layer.ep_size
-            if (
-                layer.expert_start != self.rank * self.experts_per_rank
-                or self.num_experts != self.size * self.experts_per_rank
-            ):
+            if layer.expert_start != self.rank * self.experts_per_rank or self.num_experts != self.size * self.experts_per_rank:
                 raise RuntimeError(
                     f"shadow experts: EP rank {self.rank} of {self.size} owns experts from {layer.expert_start} of "
                     f"{self.num_experts}, not a contiguous {self.experts_per_rank} per rank; set "
@@ -173,6 +171,7 @@ class ShadowExperts:
         if not counted or len(counted) != len(self.states):
             for state in self.states:
                 state.stats, state.plan, state.table, state.shadow, state.work, state.keep = None, [], None, None, None, []
+                state.returning = None
             return
         self._ensure_group(self.layers[0])
         device = counted[0].stats.device
@@ -185,7 +184,7 @@ class ShadowExperts:
             state.stats = None
             state.plan = plan_layer(src, self.experts_per_rank)
             state.table = self._table(state.plan, device)
-            state.shadow, state.work, state.keep = None, None, []
+            state.shadow, state.work, state.keep, state.returning = None, None, [], None
             self._send_weights(self.layers[index], state)
         self.active_step = True
 
@@ -260,50 +259,58 @@ class ShadowExperts:
     def shadow_of(self, index: int):
         return self.states[index].shadow
 
+    def return_layer(self, index: int) -> None:
+        """COLLECTIVE over the shadow group: start returning layer ``index``'s shadow weight and bias gradients to their
+        owners. Every rank calls it for the layer at the same point of its backward (the layer's dispatch backward, which
+        every rank runs once its expert nodes have produced the shadow's gradients), or else :meth:`end_step` does."""
+        if not self.active_step or index >= len(self.states):
+            return
+        state = self.states[index]
+        if not state.plan or state.returning is not None:
+            return
+        epr = self.experts_per_rank
+        layer = self.layers[index]
+        params = self._expert_tensors(layer)
+        numels = [int(torch.Size(p.shape[1:]).numel()) for p in params]
+        packed = sum(numels)
+        dtype, device = params[0].dtype, params[0].device
+        in_splits, out_splits = [0] * self.size, [0] * self.size
+        send = torch.empty(0, dtype=dtype, device=device)
+        if state.shadow is not None:
+            expert, owner, leaves = state.shadow
+            with torch.no_grad():
+                send = torch.cat(
+                    [
+                        (leaf.grad if leaf.grad is not None else torch.zeros_like(leaf)).reshape(-1).to(dtype)
+                        for leaf in leaves
+                    ]
+                )
+            in_splits[owner] = packed
+        arriving = []
+        for expert, helper, _sources in sorted(state.plan, key=lambda move: move[1]):
+            if expert // epr == self.rank:
+                out_splits[helper] += packed
+                arriving.append(expert - self.rank * epr)
+        receive = torch.empty(sum(out_splits), dtype=dtype, device=device)
+        work = dist.all_to_all_single(
+            receive, send, output_split_sizes=out_splits, input_split_sizes=in_splits, group=self.group, async_op=True
+        )
+        state.returning = (work, receive, send, params, numels, packed, arriving)
+        state.shadow, state.keep, state.table = None, [], None
+
     def end_step(self) -> None:
-        """COLLECTIVE over the shadow group: return every shadow's weight and bias gradients to their owners, which add
-        them to their experts' gradients."""
+        """COLLECTIVE over the shadow group: return what the backward has not (in layer order, as every rank does), wait
+        for every return, and add the shadows' gradients to their experts' gradients."""
         if not self.active_step:
             return
+        for index in range(len(self.states)):
+            self.return_layer(index)
         self.active_step = False
-        epr = self.experts_per_rank
         pending = []
-        for index, state in enumerate(self.states):
-            if not state.plan:
-                continue
-            layer = self.layers[index]
-            params = self._expert_tensors(layer)
-            numels = [int(torch.Size(p.shape[1:]).numel()) for p in params]
-            packed = sum(numels)
-            dtype, device = params[0].dtype, params[0].device
-            in_splits, out_splits = [0] * self.size, [0] * self.size
-            send = torch.empty(0, dtype=dtype, device=device)
-            if state.shadow is not None:
-                expert, owner, leaves = state.shadow
-                with torch.no_grad():
-                    send = torch.cat(
-                        [
-                            (leaf.grad if leaf.grad is not None else torch.zeros_like(leaf)).reshape(-1).to(dtype)
-                            for leaf in leaves
-                        ]
-                    )
-                in_splits[owner] = packed
-            arriving = []
-            for expert, helper, _sources in sorted(state.plan, key=lambda move: move[1]):
-                if expert // epr == self.rank:
-                    out_splits[helper] += packed
-                    arriving.append(expert - self.rank * epr)
-            receive = torch.empty(sum(out_splits), dtype=dtype, device=device)
-            work = dist.all_to_all_single(
-                receive,
-                send,
-                output_split_sizes=out_splits,
-                input_split_sizes=in_splits,
-                group=self.group,
-                async_op=True,
-            )
-            pending.append((work, receive, send, params, numels, packed, arriving))
-            state.shadow, state.keep, state.table = None, [], None
+        for state in self.states:
+            if state.returning is not None:
+                pending.append(state.returning)
+                state.returning = None
         with torch.no_grad():
             for work, receive, _send, params, numels, packed, arriving in pending:
                 work.wait()

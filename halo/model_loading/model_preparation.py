@@ -25,7 +25,6 @@ from halo.models.attention.backend_setup import (
     ensure_cudnn_sdpa_off_on_affected_hopper,
     install_fa4_varlen_softcap_refusal,
     patch_sdpa_for_wide_heads,
-    patch_transformers_flash_position_ids_memo,
     patch_transformers_flash_unpad_memo,
     patch_transformers_flash_varlen_int_seqlen,
     patch_transformers_packed_sequence_probe,
@@ -47,6 +46,7 @@ from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.families.qwen4_exp.forwards import apply_qwen4_exp_patches, verify_qwen4_exp_patched
 from halo.models.families.zaya import apply_zaya_patches
 from halo.models.gpt_oss_head import install_gpt_oss_fused_head
+from halo.models.gpt_oss_rope import install_gpt_oss_fused_rope
 from halo.models.hyper_connections import apply_hyper_connection_patches
 from halo.models.introspection.config_access import drop_toolkit_stamps, model_type_matches, narrow_to_text_config
 from halo.models.introspection.model_classes import auto_map_references, mapped_model_class
@@ -189,8 +189,6 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # again in the checkpoint recompute.
     if is_flash_attn_implementation(attn_implementation):
         patch_transformers_flash_unpad_memo()
-        # Else every attention layer of a one-row packed batch reads the documents' bounds off position_ids again.
-        patch_transformers_flash_position_ids_memo()
     # Load recording for the native balancing buffer, the GC refusal, and the packed-document plumbing
     # its model forward lacks (it never passes position_ids down to attention or the CCA convs).
     if model_type_matches(model_config, "zaya"):
@@ -219,10 +217,12 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # Else each hyper-connection and its mix launch some 450 kernels a forward and backward, most of them on a Sinkhorn
     # matrix of 64 bytes a token, and copy the residual streams into fp32 several times over.
     apply_hyper_connection_patches(model_config)
-    # Else a training forward projects every position to the 201k vocabulary, copies the plane to fp32 for the loss
-    # and reads it twice more for the logged accuracy and entropy.
+    # Else a training forward projects every position to the 201k vocabulary, copies the plane to fp32 for the loss and
+    # scans it again for the trainer's metrics; the fused head scores the supervised positions alone.
     if model_type_matches(model_config, "gpt_oss"):
         install_gpt_oss_fused_head()
+        # Else each attention layer's eager rotary launches seven kernels forward and ten backward for each of q and k.
+        install_gpt_oss_fused_rope()
     # Else transformers' 0-dim max_seqlen tensor runs FA4's head_dim-256 varlen kernels on a variant the warm-up does
     # not compile, and a softcapped batch that unpads reaches its varlen kernels.
     if attn_implementation == "flash_attention_4":

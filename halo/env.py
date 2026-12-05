@@ -118,16 +118,9 @@ def nccl_timeout() -> timedelta:
     return timedelta(minutes=env_positive_int("DIST_NCCL_TIMEOUT_MINUTES", DEFAULT_NCCL_TIMEOUT_MINUTES))
 
 
-def rank_numa_binding() -> bool:
-    """Whether each rank binds itself to the CPUs of its GPU's NUMA node as it starts (``halo/runtime/numa.py``);
-    ``HALO_RANK_NUMA_BINDING=0`` leaves its threads and memory where the scheduler puts them."""
-    return env_flag("HALO_RANK_NUMA_BINDING", True)
-
-
-def gc_freeze_after_first_step() -> bool:
-    """Whether a distributed trainer freezes the objects alive after its first step out of the garbage collector's
-    walks (``halo/trainers/distributed_trainer.py``); ``HALO_GC_FREEZE_AFTER_FIRST_STEP=0`` leaves them in."""
-    return env_flag("HALO_GC_FREEZE_AFTER_FIRST_STEP", True)
+def weight_sync_gather_ahead() -> int:
+    """EP layers whose expert gather the RL weight sync issues ahead of the one being forwarded; ``0`` is in turn."""
+    return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
 
 
 def ep_defer_weight_grads() -> bool:
@@ -135,6 +128,12 @@ def ep_defer_weight_grads() -> bool:
     the path every rank waits on at each MoE layer (``halo/kernels/gptoss_expert_ffn.py``);
     ``HALO_EP_DEFER_WEIGHT_GRADS=0`` computes them inside the node."""
     return env_flag("HALO_EP_DEFER_WEIGHT_GRADS", True)
+
+
+def rank_numa_binding() -> bool:
+    """Whether each rank binds itself to the CPUs of its GPU's NUMA node as it starts (``halo/runtime/numa.py``);
+    ``HALO_RANK_NUMA_BINDING=0`` leaves its threads and memory where the scheduler puts them."""
+    return env_flag("HALO_RANK_NUMA_BINDING", True)
 
 
 def gptoss_fused_expert_ffn() -> bool:
@@ -164,9 +163,10 @@ def ep_defer_budget_bytes() -> int:
     return env_non_negative_int("HALO_EP_DEFER_BUDGET_GIB", 24) * 2**30
 
 
-def weight_sync_gather_ahead() -> int:
-    """EP layers whose expert gather the RL weight sync issues ahead of the one being forwarded; ``0`` is in turn."""
-    return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
+def gc_freeze_after_first_step() -> bool:
+    """Whether a distributed trainer freezes the objects alive after its first step out of the garbage collector's
+    walks (``halo/trainers/distributed_trainer.py``); ``HALO_GC_FREEZE_AFTER_FIRST_STEP=0`` leaves them in."""
+    return env_flag("HALO_GC_FREEZE_AFTER_FIRST_STEP", True)
 
 
 def watchdog_bounded_seconds() -> float:
