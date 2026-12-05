@@ -138,7 +138,14 @@ class EPGptOssMoELayer(EPMoELayerBase):
 
     # ---- shadow experts (halo/distributed/expert_parallel/shadow_experts.py) -------------------------------------
 
-    _SHADOW_PARAMS = ("gate_proj_gmm", "up_proj_gmm", "down_proj", "gate_proj_gmm_bias", "up_proj_gmm_bias", "down_proj_bias")
+    _SHADOW_PARAMS = (
+        "gate_proj_gmm",
+        "up_proj_gmm",
+        "down_proj",
+        "gate_proj_gmm_bias",
+        "up_proj_gmm_bias",
+        "down_proj_bias",
+    )
 
     def _shadow_serves(self, flat: torch.Tensor) -> bool:
         """Every condition is the same on every rank of the EP group: the configuration, and the tokens per rank, which

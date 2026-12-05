@@ -180,8 +180,19 @@ class GradientSyncMixin:
             # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
             # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
             # grads train with.
-            for grad in (param.grad for param in expert_params if param.grad is not None):
-                grad.div_(expert_divisor)
+            expert_grads = [param.grad for param in expert_params if param.grad is not None]
+            if (
+                expert_grads
+                and isinstance(expert_divisor, int)
+                and expert_divisor & (expert_divisor - 1) == 0
+                and len({(grad.dtype, grad.device) for grad in expert_grads}) == 1
+            ):
+                # By a power of two the true divide and the multiply by the reciprocal round alike (both scale the
+                # exponent), so one foreach call leaves the bits of the per-tensor loop without its launches' host time.
+                torch._foreach_div_(expert_grads, expert_divisor)
+            else:
+                for grad in expert_grads:
+                    grad.div_(expert_divisor)
             return
 
         if replica_group is not None:
@@ -213,7 +224,8 @@ class GradientSyncMixin:
         """``(expert, world, replica)``: expert FFN shards (SUM over replicas, then the DP divide), router / replicated
         EP / plain non-expert params (AVG over the DP scope), and non-expert FSDP shards within the EP group
         (``is_deferred_dp``: replica-group AVG). Memoized per model, EP config and trainable set: the walk reads
-        ``param.data`` of every parameter, a DTensor wrapper per FSDP2 shard, host time on every step."""
+        ``param.data`` of every parameter, a DTensor wrapper per FSDP2 shard, host time every rank of a host-bound step
+        pays before its clip."""
         # Keyed on the wrapper object itself: unwrapping walks every module, which is what the cache saves.
         cached = getattr(self, "_deferred_param_classes", None)
         if cached is not None and cached[0] is self.model and cached[1] is ep_cfg:

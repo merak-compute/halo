@@ -10,6 +10,7 @@ from torch.distributed import distributed_c10d as c10d
 
 from halo.env import nccl_timeout
 from halo.runtime.filesystem import resolve_shared_filesystem_consensus
+from halo.runtime.numa import bind_rank_to_gpu_node
 from halo.runtime.ranks import (
     get_local_rank,
     has_process_group,
@@ -113,6 +114,9 @@ def init_distributed(backend: str = "nccl") -> bool:
             )
         local_rank = get_local_rank()
         torch.cuda.set_device(local_rank)
+        if world > 1:
+            # Before NCCL's threads and buffers, the weights and the kernels' host memory exist.
+            bind_rank_to_gpu_node(local_rank)
         kwargs["device_id"] = torch.device("cuda", local_rank)
 
     dist.init_process_group(**kwargs)

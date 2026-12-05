@@ -1,5 +1,6 @@
 """Shadow experts: under expert parallelism, a lightly loaded rank computes part of a hot expert's tokens with a copy of
 that expert's weights for the step, and hands the weight gradient of what it computed back to the expert's owner.
+(From the fleet's j000063, agent-1.)
 
 Routing loads the ranks of an EP group very unevenly layer by layer (gpt-oss-20b at ep8 on UltraChat: the busiest rank
 of a layer holds 1.87x the mean token-expert pairs on average, up to 2.7x, as single experts draw up to 7x the mean
@@ -131,7 +132,10 @@ class ShadowExperts:
             self.num_experts = layer.num_experts
             self.rank = layer.ep_rank
             self.size = layer.ep_size
-            if layer.expert_start != self.rank * self.experts_per_rank or self.num_experts != self.size * self.experts_per_rank:
+            if (
+                layer.expert_start != self.rank * self.experts_per_rank
+                or self.num_experts != self.size * self.experts_per_rank
+            ):
                 raise RuntimeError(
                     f"shadow experts: EP rank {self.rank} of {self.size} owns experts from {layer.expert_start} of "
                     f"{self.num_experts}, not a contiguous {self.experts_per_rank} per rank; set "
@@ -291,7 +295,11 @@ class ShadowExperts:
                     arriving.append(expert - self.rank * epr)
             receive = torch.empty(sum(out_splits), dtype=dtype, device=device)
             work = dist.all_to_all_single(
-                receive, send, output_split_sizes=out_splits, input_split_sizes=in_splits, group=self.group,
+                receive,
+                send,
+                output_split_sizes=out_splits,
+                input_split_sizes=in_splits,
+                group=self.group,
                 async_op=True,
             )
             pending.append((work, receive, send, params, numels, packed, arriving))

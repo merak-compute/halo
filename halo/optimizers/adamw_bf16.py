@@ -59,17 +59,18 @@ _ROW_ONE_MINUS_BETA2 = tl.constexpr(7)
 _MAX_TENSORS_PER_LAUNCH = 256
 # H100/H200, B200 and B300, where the multi-tensor launch is measured. Elsewhere each launch steps one tensor at
 # TABLE_SIZE 1, which compiles to a lone tensor's per-element code. On Hopper a lone launch per tensor costs the host
-# its tables, two pinned copies and a Triton launch for each of the 435 trainable tensors of a gpt-oss-20b EP8 rank,
-# about 100 ms a step (cProfile, 8x H200) against ~25 ms of GPU work; the multi-tensor launch steps each tensor with
-# its lone launch's per-element code.
+# its tables, two pinned copies and a Triton launch for each trainable tensor: on gpt-oss-20b at ep8 (435 tensors a
+# rank) 44 ms of host time a step with the GPU idle, of a 260 ms step at 1,024 tokens a rank. The multi-tensor launch
+# steps each tensor with its lone launch's per-element code. ``HALO_ADAMW_BF16_HOPPER_MULTI_TENSOR=0`` restores one
+# tensor a launch on Hopper.
 _MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(9, 0), (10, 0), (10, 3)})
 # A program's lookup and table reads run once for all its blocks (the two 1 - beta reads run per block), so a block
 # costs about what a lone launch's program does; more would leave a launch of small tensors too few programs to fill
 # the GPU.
 _BLOCKS_PER_PROGRAM = 16
-# A launch still short of its tensor count goes out once it holds this many elements, so the device works on a model's
-# large tensors while the host walks the rest of its parameters; a group of few large tensors (an EP rank's experts)
-# would otherwise wait for the walk to end.
+# A launch still short of its tensor count goes out once it holds this many elements (about 4 ms of the step on an
+# H200), so the device works on a model's large tensors while the host walks the rest of its parameters; a group of
+# few large tensors (an EP rank's experts) would otherwise wait for the walk to end.
 _EARLY_LAUNCH_ELEMENTS = 1 << 30
 # 64K registers over 2,048 threads, a lone tensor's launch's count. Uncapped, the per-tensor scalars a program holds
 # across its blocks take 48, and an SM fits 5 programs instead of 8.
