@@ -59,18 +59,17 @@ _ROW_ONE_MINUS_BETA2 = tl.constexpr(7)
 _MAX_TENSORS_PER_LAUNCH = 256
 # H100/H200, B200 and B300, where the multi-tensor launch is measured. Elsewhere each launch steps one tensor at
 # TABLE_SIZE 1, which compiles to a lone tensor's per-element code. On Hopper a lone launch per tensor costs the host
-# its tables, two pinned copies and a Triton launch for each trainable tensor: on gpt-oss-20b at ep8 (435 tensors a
-# rank) 44 ms of host time a step with the GPU idle, of a 260 ms step at 1,024 tokens a rank. The multi-tensor launch
-# steps each tensor with its lone launch's per-element code. ``HALO_ADAMW_BF16_HOPPER_MULTI_TENSOR=0`` restores one
-# tensor a launch on Hopper.
+# its tables, two pinned copies and a Triton launch for each of the 435 trainable tensors of a gpt-oss-20b EP8 rank,
+# about 100 ms a step (cProfile, 8x H200) against ~25 ms of GPU work; the multi-tensor launch steps each tensor with
+# its lone launch's per-element code.
 _MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(9, 0), (10, 0), (10, 3)})
 # A program's lookup and table reads run once for all its blocks (the two 1 - beta reads run per block), so a block
 # costs about what a lone launch's program does; more would leave a launch of small tensors too few programs to fill
 # the GPU.
 _BLOCKS_PER_PROGRAM = 16
-# A launch still short of its tensor count goes out once it holds this many elements (about 4 ms of the step on an
-# H200), so the device works on a model's large tensors while the host walks the rest of its parameters; a group of
-# few large tensors (an EP rank's experts) would otherwise wait for the walk to end.
+# A launch still short of its tensor count goes out once it holds this many elements, so the device works on a model's
+# large tensors while the host walks the rest of its parameters; a group of few large tensors (an EP rank's experts)
+# would otherwise wait for the walk to end.
 _EARLY_LAUNCH_ELEMENTS = 1 << 30
 # 64K registers over 2,048 threads, a lone tensor's launch's count. Uncapped, the per-tensor scalars a program holds
 # across its blocks take 48, and an SM fits 5 programs instead of 8.
@@ -255,14 +254,25 @@ def _specialization(divisible: Iterable[tuple[bool, ...]]) -> dict[str, bool]:
 
 
 def _fused_update(
-    p: Tensor, name: str, state: dict, group: dict, hparams_by_step: dict[int, tuple] | None = None
+    p: Tensor,
+    name: str,
+    state: dict,
+    group: dict,
+    hparams_by_step: dict[int, tuple] | None = None,
+    index_by_name: dict[str, int] | None = None,
 ) -> _FusedUpdate:
     """``hparams_by_step`` keeps the group's scalars per step count over one optimizer step, whose parameters nearly
-    all share it: each is two powers and a root."""
+    all share it: each is two powers and a root. ``index_by_name`` keeps each name's rounding index (a hash of the
+    name) across steps."""
     tensors = (to_local(p), to_local(p.grad), to_local(state["exp_avg"]), to_local(state["exp_avg_sq"]))
     step = state["step"]
+    index = None if index_by_name is None else index_by_name.get(name)
+    if index is None:
+        index = sr_param_index(name)
+        if index_by_name is not None:
+            index_by_name[name] = index
     # The kernel derives both noise streams from the first seed.
-    seed = sr_seed_pair(_SR_KEY, step, sr_param_index(name))[0]
+    seed = sr_seed_pair(_SR_KEY, step, index)[0]
     hparams = None if hparams_by_step is None else hparams_by_step.get(step)
     if hparams is None:
         beta1, beta2 = group["betas"]
@@ -440,7 +450,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         step. The fused step takes the division in its per-tensor constants, ``(1 - beta1) / d`` and
         ``(1 - beta2) / d**2``: scaling by a power of two commutes with every rounding in the kernel (the clip
         product's to the gradient's dtype, the two moment FMAs), so each element steps bit for bit as on the divided
-        gradient. Every other path divides the gradient in place at its step."""
+        gradient. Every other path divides the gradient in place at its step. (From the fleet's j000122, agent-2.)"""
         if not isinstance(divisor, int) or divisor < 1 or divisor & (divisor - 1):
             return False
         stepped = {id(p) for group in self.param_groups for p in group["params"]}
@@ -475,6 +485,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
         pending_elements: dict[tuple, int] = defaultdict(int)
+        index_by_name = self.__dict__.setdefault("_sr_index_by_name", {})
         fused_params = []
         for group in self.param_groups:
             # They carry the group's hyperparameters, so they live per group (and dtype).
@@ -494,7 +505,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 divisor = grad_divisors.get(id(p), 1) if grad_divisors else 1
                 if p.dtype == torch.bfloat16 and self._use_triton and p.is_cuda:
                     fused_params.append(p)
-                    update = _fused_update(p, name, state, group, hparams_by_step)
+                    update = _fused_update(p, name, state, group, hparams_by_step, index_by_name)
                     if not update.tensors[0].numel():
                         continue
                     if divisor != 1:

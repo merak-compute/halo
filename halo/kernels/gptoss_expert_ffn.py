@@ -48,11 +48,11 @@ _ROW_BUCKET = 256
 _MS_PER_ROW_ELEMENT = 2.8e-5 / (2880 * 2880)
 # A weight gradient runs per expert on cuBLAS when its largest group holds more than this many times the mean group's
 # rows (the grouped GEMM's time grows with its largest group, cuBLAS's with the rows alone; they cross near 1.4), from
-# this many rows in all. ``HALO_GPTOSS_FFN_DW_SKEW=0`` keeps every one on the grouped GEMM. (The fleet's j000148.)
+# this many rows in all; from as many rows a queued one is also split into per-expert pieces.
+# ``HALO_GPTOSS_FFN_DW_SKEW=0`` keeps every one on the grouped GEMM. (From the fleet's j000148, agent-0.)
 _DW_SKEW = env_float("HALO_GPTOSS_FFN_DW_SKEW", 1.4)
 _DW_MIN_ROWS = 16384
-# Whether a queued weight gradient with known rows per expert is queued expert by expert
-# (``HALO_GPTOSS_FFN_DW_PIECES=0``: whole).
+# ``HALO_GPTOSS_FFN_DW_PIECES=0`` queues every weight gradient whole.
 _DW_PIECES = env_flag("HALO_GPTOSS_FFN_DW_PIECES", True)
 
 
@@ -243,100 +243,90 @@ class ExpertFFNPlan:
     out_stride: int
     grad_stride: int
     queue: ExpertGradQueue | None = None
+    # A shadow slot's weight gradients go to the queue too (:mod:`halo.kernels.gptoss_shadow_ffn`).
+    defer_shadow: bool = False
     # Rows the queue's byte budget counts this node's operands at: a figure every rank of the EP group shares (the
-    # routed slots per rank), None for the rows this rank received.
+    # routed slots per rank), None for the rows this rank received. Counted on a rank's own rows, the ranks crossed
+    # the budget at different layers, each then making the others wait at that layer's combine for gradients they were
+    # not computing themselves. (From the fleet's j000166, agent-2.)
     held_rows: int | None = None
-    # Whether a node that also runs a shadow expert leaves the shadow's weight gradients to the queue too.
-    queue_shadow: bool = True
-    # Whether the node's parameters are a shadow slot's leaves (a shadow run as a node of its own): what it queues is
-    # then run ahead of the rank's own once the backward is done (``ExpertGradQueue.run_shadow``).
-    shadow_node: bool = False
+
+
+def held_bytes(plan: ExpertFFNPlan, rows: int, hidden: int, width: int, element_size: int) -> int:
+    """What a node's queued gradients keep alive past it (x and act, and the three gradients), on the plan's
+    ``held_rows`` where it has them, else on ``rows``."""
+    return (rows if plan.held_rows is None else plan.held_rows) * (2 * hidden + 3 * width) * element_size
 
 
 class _Task:
-    """A queued gradient of backward node ``seq``: ``run`` computes it whole, or (``job`` set) it is one expert's
-    piece of a weight gradient. ``shadow``: a shadow slot's, which its owner waits for."""
+    """A queued gradient: ``run`` computes it whole, or (``job`` set) it is one expert's piece of a weight gradient."""
 
-    __slots__ = ("cost_ms", "seq", "run", "shadow", "job", "expert")
+    __slots__ = ("cost_ms", "run", "shadow", "job", "expert", "done")
 
-    def __init__(self, cost_ms: float, seq: int, run: Callable[[], None] | None, shadow=False, job=None, expert=-1):
-        self.cost_ms, self.seq, self.run, self.shadow, self.job, self.expert = cost_ms, seq, run, shadow, job, expert
-
-    def whole(self) -> None:
-        """The gradient, or what is left of the job this is a piece of."""
-        if self.job is None:
-            self.run()
-        else:
-            self.job.run_rest()
-
-    def alone(self) -> None:
-        """The gradient, or this one piece of its job."""
-        if self.job is None:
-            self.run()
-        else:
-            self.job.run_piece(self.expert)
+    def __init__(
+        self,
+        cost_ms: float,
+        run: Callable[[], None] | None,
+        shadow: bool = False,
+        job: _WeightGradJob | None = None,
+        expert: int = -1,
+    ):
+        self.cost_ms, self.run, self.shadow = cost_ms, run, shadow
+        self.job, self.expert = job, expert
+        self.done = False
 
 
 class _WeightGradJob:
-    """One weight's gradient ``x[e]^T @ grad[e]`` per expert, set as ``target.grad`` once complete. ``counts`` are the
-    rows per expert from row ``first`` on; with them the job is queued expert by expert, each piece a cuBLAS GEMM into
-    its slice of one output, so a rank's lead before a backward combine (about a millisecond at 16,384 tokens a rank)
-    takes a quarter of a gradient where the whole one would not fit. A job no piece of which has run is computed whole
-    (:func:`_weight_grad`). ``offs`` is None for a group that is no parameter's bank (a shadow slot's rows inside a
-    node shared with the rank's own): it then always runs by its counts. (The pieces are the fleet's j000148,
-    agent-0, which measured the two forms' bits equal at 1 to 3,000 rows a group and at the training sizes.)"""
+    """One weight's gradient ``x[e]^T @ grad[e]`` per expert, accumulated into ``target.grad`` once complete. With the
+    rows per expert known (``counts``) and from :data:`_DW_MIN_ROWS` rows, the job is queued expert by expert, each
+    piece a cuBLAS GEMM into its slice of one output, so the queue can fit pieces into short combine waits; a job no
+    piece of which has run is computed whole (:func:`_weight_grad`). The bits are the same either way. (From the
+    fleet's j000148, agent-0.)"""
 
-    __slots__ = ("target", "x", "grad", "offs", "first", "counts", "n_rows", "out", "pending")
+    __slots__ = ("target", "x", "grad", "offs", "counts", "n_rows", "out", "pending")
 
-    def __init__(self, target, x, grad, offs, first: int, counts: tuple[int, ...] | None, n_rows: int):
-        self.target, self.x, self.grad, self.offs, self.first = target, x, grad, offs, first
+    def __init__(self, target, x, grad, offs, counts: tuple[int, ...] | None, n_rows: int):
+        self.target, self.x, self.grad, self.offs = target, x, grad, offs
         self.counts, self.n_rows = counts, n_rows
         self.out = None
         self.pending = set() if counts is None else {expert for expert, count in enumerate(counts) if count}
 
-    def cost_ms(self) -> float:
-        return 0.05 + _MS_PER_ROW_ELEMENT * self.n_rows * self.x.shape[1] * self.grad.shape[1]
-
-    def pieces(self) -> list[tuple[int, float]]:
-        """``(expert, cost in ms)`` of the pieces this job is queued as; none when it only runs whole."""
-        if self.counts is None or not self.pending or not _DW_PIECES:
+    def pieces(self) -> list[tuple[int, int]]:
+        """``(expert, rows)`` of the pieces this job can be queued as; none when it only runs whole."""
+        if not _DW_PIECES or self.counts is None or not self.pending or sum(self.counts) < _DW_MIN_ROWS:
             return []
-        if self.offs is not None and sum(self.counts) < _DW_MIN_ROWS:
-            return []
-        elements = self.x.shape[1] * self.grad.shape[1]
-        return [
-            (expert, 0.03 + _MS_PER_ROW_ELEMENT * self.counts[expert] * elements) for expert in sorted(self.pending)
-        ]
+        return [(expert, self.counts[expert]) for expert in sorted(self.pending)]
 
     def _finish(self, value: torch.Tensor) -> None:
-        self.target.grad = value
+        accumulate_grad(self.target, value)
         self.x = self.grad = self.offs = self.out = None
 
     def run_rest(self) -> None:
-        """What is left of the job."""
+        """What is left of the job, on the current stream."""
         if self.x is None:
             return
-        if self.out is None and self.offs is not None:
-            first = self.first
-            x, grad = self.x[first : first + self.n_rows], self.grad[first : first + self.n_rows]
-            self._finish(_weight_grad(x, grad, self.offs, self.n_rows, self.counts))
+        if self.out is None:
+            used_on_current_stream(self.x, self.grad, self.offs)
+            self._finish(_weight_grad(self.x, self.grad, self.offs, self.n_rows, self.counts))
             return
         for expert in sorted(self.pending):
             self.run_piece(expert)
 
     def run_piece(self, expert: int) -> None:
-        """One expert's GEMM into its slice of the output."""
+        """One expert's GEMM into its slice of the output, on the current stream."""
         if self.x is None or expert not in self.pending:
             return
         counts = self.counts
+        used_on_current_stream(self.x, self.grad)
         if self.out is None:
-            self.out = torch.empty(
+            out = torch.empty(
                 (len(counts), self.x.shape[1], self.grad.shape[1]), device=self.x.device, dtype=self.x.dtype
             )
             for other, count in enumerate(counts):
                 if not count:
-                    self.out[other].zero_()
-        start = self.first + sum(counts[:expert])
+                    out[other].zero_()
+            self.out = out
+        start = sum(counts[:expert])
         stop = start + counts[expert]
         torch.mm(self.x[start:stop].t(), self.grad[start:stop], out=self.out[expert])
         self.pending.discard(expert)
@@ -349,33 +339,28 @@ class ExpertGradQueue:
     sets its ``.grad``. Within :func:`expert_grad_scope` only; outside it nothing is admitted and the node computes
     its gradients in place.
 
-    The byte budget is kept per backward node on a count every rank of the EP group makes alike (the node's
-    ``held_rows``, not the rows this rank received), and a node released under it runs whichever of its tasks are still
-    pending here: every rank then runs its forced gradients at the same MoE layers, whatever each has already run in a
-    lead. Counted on a rank's own rows, the ranks crossed the budget at different layers, each making the others wait
-    at that layer's combine for gradients they were not computing themselves."""
+    The byte budget is kept per backward node (the bytes a node is charged start a node; the tasks queued with no
+    bytes join the last one) and released only when the budget forces the oldest node out, which then runs whatever of
+    its tasks are still pending: with a byte count every rank of the EP group makes alike (``ExpertFFNPlan.held_rows``)
+    every rank forces the same nodes at the same MoE layers, whatever each has already run in a lead. Released as the
+    tasks ran, the ranks crossed the budget at different layers, each making the others wait at that layer's combine
+    for gradients they were not computing themselves. (The fleet's j000166, agent-2.)"""
 
     def __init__(self) -> None:
         self.byte_budget = 0
         self.fill = 0.0
         self.held = 0
-        self.seq = 0
         self.tasks: deque[_Task] = deque()
-        # (sequence number, counted bytes) of the nodes not yet released, oldest first.
-        self.nodes: deque[tuple[int, int]] = deque()
+        # ``[nbytes, tasks]`` per backward node, oldest first.
+        self.nodes: deque[list] = deque()
         self.eligible: frozenset[int] | set[int] = frozenset()
-        # Leaves made for the step (a shadow expert's weights), admitted like the scope's parameters.
-        self.leaves: set[int] = set()
-        # Milliseconds of queued gradients run inside a lead, forced by the budget and at a flush since the process
-        # started (diagnostics).
-        self.ms_in_lead = 0.0
-        self.ms_forced = 0.0
-        self.ms_flushed = 0.0
 
-    def admit_leaves(self, tensors) -> None:
-        """Admit leaf tensors that live until the scope's exit and whose ``.grad`` nothing reads before it."""
-        if self.byte_budget:
-            self.leaves.update(id(tensor) for tensor in tensors)
+    def _queue(self, task: _Task, nbytes: int) -> None:
+        if nbytes or not self.nodes:
+            self.nodes.append([nbytes, []])
+            self.held += nbytes
+        self.nodes[-1][1].append(task)
+        self.tasks.append(task)
 
     def admits(self, params) -> bool:
         """Every one of ``params`` is one of the scope's leaf parameters with no gradient yet and no hook, under a
@@ -384,42 +369,71 @@ class ExpertGradQueue:
         if not self.byte_budget or torch.is_grad_enabled():
             return False
         for param in params:
-            if id(param) not in self.eligible and id(param) not in self.leaves:
-                return False
-            if not (param.is_leaf and param.requires_grad) or param.grad is not None:
+            if id(param) not in self.eligible or not (param.is_leaf and param.requires_grad) or param.grad is not None:
                 return False
             if param._backward_hooks or getattr(param, "_post_accumulate_grad_hooks", None):
                 return False
         return True
 
-    def defer_node(self, nbytes: int, tasks, shadow: bool = False) -> None:
-        """Queue one backward node's tasks, each a ``(cost_ms, run)`` pair or a :class:`_WeightGradJob` (queued by
-        its pieces where it has them), ``nbytes`` the operands they keep alive as every rank counts them. Over the
-        budget the oldest nodes are released: their tasks still pending here run at once. ``shadow``: a shadow slot's
-        gradients (:meth:`run_shadow`)."""
-        self.seq += 1
-        seq = self.seq
-        for task in tasks:
-            if isinstance(task, _WeightGradJob):
-                pieces = task.pieces()
-                if pieces:
-                    for expert, cost_ms in pieces:
-                        self.tasks.append(_Task(cost_ms, seq, None, shadow, task, expert))
-                else:
-                    self.tasks.append(_Task(task.cost_ms(), seq, task.run_rest, shadow))
-            else:
-                cost_ms, run = task
-                self.tasks.append(_Task(cost_ms, seq, run, shadow))
-        self.nodes.append((seq, nbytes))
-        self.held += nbytes
+    def admits_leaves(self, leaves) -> bool:
+        """As :meth:`admits` for a shadow slot's weights, which are leaves of the step and no parameters of the scope:
+        each takes its gradient straight in ``.grad`` when it has no hook. (From the fleet's j000125, agent-0.)"""
+        if not self.byte_budget or torch.is_grad_enabled():
+            return False
+        return all(leaf.is_leaf and leaf.requires_grad and not leaf._backward_hooks for leaf in leaves)
+
+    def defer(self, cost_ms: float, nbytes: int, run: Callable[[], None], shadow: bool = False) -> None:
+        self._queue(_Task(cost_ms, run, shadow), nbytes)
+        self._hold_to_budget()
+
+    def defer_weight_grad(self, job: _WeightGradJob, nbytes: int, shadow: bool = False) -> None:
+        """Queue ``job`` expert by expert where it can run so, else whole; ``nbytes`` (a new node's) is charged with
+        its first task."""
+        elements = job.x.shape[1] * job.grad.shape[1]
+        pieces = job.pieces()
+        if pieces:
+            for position, (expert, rows) in enumerate(pieces):
+                cost = 0.03 + _MS_PER_ROW_ELEMENT * rows * elements
+                self._queue(_Task(cost, None, shadow, job, expert), nbytes if position == 0 else 0)
+        else:
+            cost = 0.05 + _MS_PER_ROW_ELEMENT * job.n_rows * elements
+            self._queue(_Task(cost, job.run_rest, shadow), nbytes)
+        self._hold_to_budget()
+
+    def _hold_to_budget(self) -> None:
         while self.held > self.byte_budget and self.nodes:
-            through, freed = self.nodes.popleft()
-            self.held -= freed
-            # In sequence order: a lead keeps what it does not run in place.
-            while self.tasks and self.tasks[0].seq <= through:
-                task = self.tasks.popleft()
-                self.ms_forced += task.cost_ms
-                task.whole()
+            nbytes, tasks = self.nodes.popleft()
+            self.held -= nbytes
+            pending = [task for task in tasks if not task.done]
+            if not pending:
+                continue
+            forced = {id(task) for task in pending}
+            self.tasks = deque(task for task in self.tasks if id(task) not in forced)
+            for task in pending:
+                self._run(task, whole=True)
+
+    def run_shadow(self) -> None:
+        """Run the queued gradients of shadow slots, oldest first, and keep the rest: the shadows' gradients then travel
+        to their owners while what is left runs. (From the fleet's j000125, agent-0.)"""
+        if not any(task.shadow for task in self.tasks):
+            return
+        tasks, self.tasks = self.tasks, deque()
+        with torch.no_grad():
+            for task in tasks:
+                if task.shadow:
+                    self._run(task, whole=True)
+                else:
+                    self.tasks.append(task)
+
+    def _run(self, task: _Task, whole: bool = False) -> None:
+        """Run ``task`` on the current stream: a piece as its job's remainder under ``whole``, else alone."""
+        task.done = True
+        if task.job is None:
+            task.run()
+        elif whole:
+            task.job.run_rest()
+        else:
+            task.job.run_piece(task.expert)
 
     def run_for(self, slack_ms: float) -> None:
         """Run the queued tasks, oldest first, that fit in ``slack_ms`` scaled by the scope's fill factor."""
@@ -431,8 +445,7 @@ class ExpertGradQueue:
             task = self.tasks.popleft()
             if task.cost_ms <= budget:
                 budget -= task.cost_ms
-                self.ms_in_lead += task.cost_ms
-                task.alone()
+                self._run(task)
             else:
                 kept.append(task)
                 if budget < 0.05:
@@ -440,26 +453,10 @@ class ExpertGradQueue:
         kept.extend(self.tasks)
         self.tasks = kept
 
-    def run_shadow(self) -> None:
-        """Run the queued gradients of shadow slots, oldest first, and keep the rest: the shadows' gradients then
-        travel to their owners while what is left runs. (From the fleet's j000148, agent-0.)"""
-        if not any(task.shadow for task in self.tasks):
-            return
-        tasks, self.tasks = self.tasks, deque()
-        with torch.no_grad():
-            for task in tasks:
-                if task.shadow:
-                    self.ms_flushed += task.cost_ms
-                    task.whole()
-                else:
-                    self.tasks.append(task)
-
     def flush(self) -> None:
         with torch.no_grad():
             while self.tasks:
-                task = self.tasks.popleft()
-                self.ms_flushed += task.cost_ms
-                task.whole()
+                self._run(self.tasks.popleft(), whole=True)
         self.nodes.clear()
         self.held = 0
 
@@ -471,6 +468,25 @@ class ExpertGradQueue:
 
 
 EXPERT_GRAD_QUEUE = ExpertGradQueue()
+
+
+def used_on_current_stream(*tensors: torch.Tensor) -> None:
+    """Mark operands a queued task reads on the stream it runs on, which may not be the stream that made them (a token
+    chunk's node on a side stream, its task run before a combine on the main one): the allocator then keeps their
+    blocks until that stream is done with them."""
+    stream = torch.cuda.current_stream()
+    for tensor in tensors:
+        if tensor is not None and tensor.is_cuda:
+            tensor.record_stream(stream)
+
+
+def accumulate_grad(param: torch.Tensor, grad: torch.Tensor) -> None:
+    """``param.grad`` set to ``grad``, or ``grad`` added to it where another node (a second token chunk of the same
+    layer) already left one, as ``AccumulateGrad`` would."""
+    if param.grad is None:
+        param.grad = grad
+    else:
+        param.grad.add_(grad)
 
 
 @contextlib.contextmanager
@@ -492,7 +508,6 @@ def expert_grad_scope(byte_budget: int, fill: float, parameter_ids):
     else:
         queue.flush()
     finally:
-        queue.leaves.clear()
         queue.byte_budget, queue.fill, queue.eligible = previous
 
 
@@ -539,9 +554,9 @@ def _weight_grad(
     x: torch.Tensor, grad: torch.Tensor, offs: torch.Tensor, n_rows: int, counts: tuple[int, ...] | None = None
 ) -> torch.Tensor:
     """``x[e]^T @ grad[e]`` per expert over the ``n_rows`` routed rows, on torch's grouped GEMM as the eager path, or
-    with the rows per expert known and uneven, per expert on cuBLAS (the fleet's j000148, agent-0: the same bits, and
-    where the grouped GEMM takes 1.84 ms for groups of 30,000, 20,000, 10,000 and 5,536 rows against 1.53 for four of
-    16,384, cuBLAS takes 1.69 and 1.67; H200)."""
+    with the rows per expert known and uneven, per expert on cuBLAS: the same bits at every group size in this form,
+    and faster where one group is much larger than the rest (the grouped GEMM's time grows with its largest group).
+    (From the fleet's j000148, agent-0.)"""
     if counts is None or not _skewed(counts):
         return F.grouped_mm(x[:n_rows].transpose(-2, -1), grad[:n_rows], offs=offs)
     out = torch.empty((len(counts), x.shape[1], grad.shape[1]), device=x.device, dtype=x.dtype)
@@ -569,9 +584,7 @@ class _GptOssExpertFFN(torch.autograd.Function):
     ``token_idx [P]``, ``expert_ids [P]``, ``offs [E]`` and ``inv_map [R, top_k]``; returns ``[R, plan.out_stride]``."""
 
     @staticmethod
-    def forward(
-        ctx, tokens, weights, w_gate, w_up, w_down, b_gate, b_up, b_down, token_idx, expert_ids, offs, inv_map, plan
-    ):
+    def forward(ctx, tokens, weights, w_gate, w_up, w_down, b_gate, b_up, b_down, token_idx, expert_ids, offs, inv_map, plan):
         counts = plan.counts
         n_out, top_k = inv_map.shape
         n_rows = token_idx.shape[0]
@@ -592,34 +605,11 @@ class _GptOssExpertFFN(torch.autograd.Function):
         down = _gemm(act, w_down, offs, counts)
         out = torch.empty((n_out, plan.out_stride), device=x.device, dtype=x.dtype)
         _unpermute_bias_fwd_kernel[(n_out, triton.cdiv(plan.out_stride, _BLOCK_H))](
-            down,
-            b_down,
-            expert_ids,
-            weights,
-            inv_map,
-            out,
-            n_rows,
-            hidden,
-            plan.out_stride,
-            TOP_K=top_k,
+            down, b_down, expert_ids, weights, inv_map, out, n_rows, hidden, plan.out_stride, TOP_K=top_k,
             BLOCK_H=_BLOCK_H,
         )
         ctx.save_for_backward(
-            x,
-            gate,
-            up,
-            act,
-            down,
-            weights,
-            w_gate,
-            w_up,
-            w_down,
-            b_gate,
-            b_up,
-            b_down,
-            token_idx,
-            expert_ids,
-            offs,
+            x, gate, up, act, down, weights, w_gate, w_up, w_down, b_gate, b_up, b_down, token_idx, expert_ids, offs,
             inv_map,
         )
         ctx.plan = plan
@@ -627,24 +617,8 @@ class _GptOssExpertFFN(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out):
-        (
-            x,
-            gate,
-            up,
-            act,
-            down,
-            weights,
-            w_gate,
-            w_up,
-            w_down,
-            b_gate,
-            b_up,
-            b_down,
-            token_idx,
-            expert_ids,
-            offs,
-            inv_map,
-        ) = ctx.saved_tensors
+        (x, gate, up, act, down, weights, w_gate, w_up, w_down, b_gate, b_up, b_down, token_idx, expert_ids, offs,
+         inv_map) = ctx.saved_tensors
         plan = ctx.plan
         counts = plan.counts
         n_out, top_k = inv_map.shape
@@ -654,16 +628,7 @@ class _GptOssExpertFFN(torch.autograd.Function):
         d_down = torch.empty_like(down)
         d_weights = torch.empty(n_rows, device=x.device, dtype=torch.float32)
         _unpermute_bias_bwd_kernel[(n_rows,)](
-            grad_out,
-            down,
-            b_down,
-            expert_ids,
-            weights,
-            token_idx,
-            d_down,
-            d_weights,
-            hidden,
-            grad_out.stride(0),
+            grad_out, down, b_down, expert_ids, weights, token_idx, d_down, d_weights, hidden, grad_out.stride(0),
             BLOCK_H=_BLOCK_H,
         )
         d_act = _gemm_input_grad(d_down, w_down, offs, counts)
@@ -690,24 +655,21 @@ class _GptOssExpertFFN(torch.autograd.Function):
         if queue is not None and all(needs) and queue.admits(params):
             # Each task sets its parameter's gradient when it runs; the first is charged the operands the three keep
             # alive past this node (x, act and the three gradients).
-            held_rows = n_rows if plan.held_rows is None else plan.held_rows
-            held = held_rows * (2 * hidden + 3 * width) * x.element_size()
+            held = held_bytes(plan, n_rows, hidden, width, x.element_size())
 
             def run_biases():
-                b_gate.grad, b_up.grad, b_down.grad = _bias_grads(
-                    expert_ids, w_gate.shape[0], (d_gate, d_up, d_down), n_rows
-                )
+                used_on_current_stream(expert_ids, d_gate, d_up, d_down)
+                for bias, grad in zip(
+                    (b_gate, b_up, b_down),
+                    _bias_grads(expert_ids, w_gate.shape[0], (d_gate, d_up, d_down), n_rows),
+                    strict=True,
+                ):
+                    accumulate_grad(bias, grad)
 
-            queue.defer_node(
-                held,
-                (
-                    _WeightGradJob(w_gate, x, d_gate, offs, 0, counts, n_rows),
-                    _WeightGradJob(w_up, x, d_up, offs, 0, counts, n_rows),
-                    _WeightGradJob(w_down, act, d_down, offs, 0, counts, n_rows),
-                    (0.3, run_biases),
-                ),
-                shadow=plan.shadow_node,
-            )
+            queue.defer_weight_grad(_WeightGradJob(w_gate, x, d_gate, offs, counts, n_rows), held)
+            queue.defer_weight_grad(_WeightGradJob(w_up, x, d_up, offs, counts, n_rows), 0)
+            queue.defer_weight_grad(_WeightGradJob(w_down, act, d_down, offs, counts, n_rows), 0)
+            queue.defer(0.3, 0, run_biases)
         else:
             if needs[0]:
                 grads[0] = _weight_grad(x, d_gate, offs, n_rows, counts)
@@ -720,300 +682,6 @@ class _GptOssExpertFFN(torch.autograd.Function):
                 grads[3:] = [value if need else None for value, need in zip(bias, needs[3:], strict=True)]
         grad_weights = d_weights.to(weights.dtype) if ctx.needs_input_grad[1] else None
         return (grad_tokens, grad_weights, *grads, None, None, None, None, None)
-
-
-def _gemm_with_shadow(x: torch.Tensor, weight: torch.Tensor, shadow: torch.Tensor, counts: tuple[int, ...]):
-    """:func:`_gemm` per expert over a rank's own ``weight [E, K, N]`` and, for the last count's rows, the one-expert
-    ``shadow [1, K, N]``."""
-    own = weight.shape[0]
-    out = torch.empty((x.shape[0], weight.shape[2]), device=x.device, dtype=x.dtype)
-    for expert, start, stop in _bucketed_slices(counts):
-        torch.mm(x[start:stop], weight[expert] if expert < own else shadow[0], out=out[start:stop])
-    return out
-
-
-def _gemm_input_grad_with_shadow(
-    grad: torch.Tensor, weight: torch.Tensor, shadow: torch.Tensor, counts: tuple[int, ...]
-) -> torch.Tensor:
-    own = weight.shape[0]
-    out = torch.empty((grad.shape[0], weight.shape[1]), device=grad.device, dtype=grad.dtype)
-    for expert, start, stop in _bucketed_slices(counts):
-        torch.mm(grad[start:stop], (weight[expert] if expert < own else shadow[0]).t(), out=out[start:stop])
-    return out
-
-
-class _GptOssExpertFFNWithShadow(torch.autograd.Function):
-    """:class:`_GptOssExpertFFN` over a rank's own experts and the shadow expert it holds for the step, in one node:
-    the shadow's rows are sorted after the rank's own, run on the shadow's ``[1, ...]`` weights and biases, and share
-    the row tensors and every kernel pass with them. As two nodes (one over each set of rows) each wrote every received
-    token's output row and token gradient row, and autograd added the pairs: three more passes over ``[R, wire]`` in
-    each direction on every rank holding a shadow. One node also rounds a token's sum over its slots once, as the
-    layer without shadows does. ``plan.counts`` holds the own experts' row counts and then the shadow's."""
-
-    @staticmethod
-    def forward(
-        ctx,
-        tokens,
-        weights,
-        w_gate,
-        w_up,
-        w_down,
-        b_gate,
-        b_up,
-        b_down,
-        s_gate,
-        s_up,
-        s_down,
-        sb_gate,
-        sb_up,
-        sb_down,
-        token_idx,
-        expert_ids,
-        offs,
-        inv_map,
-        plan,
-    ):
-        counts = plan.counts
-        n_out, top_k = inv_map.shape
-        n_rows = token_idx.shape[0]
-        hidden, width = w_gate.shape[1], w_gate.shape[2]
-        # Slack rows for the last expert's rounded-up GEMM; what they hold is never read back.
-        x = torch.empty((n_rows + _ROW_BUCKET, hidden), device=tokens.device, dtype=tokens.dtype)
-        torch.index_select(tokens, 0, token_idx, out=x[:n_rows])
-        # The biases as one table by sorted expert id, the shadow's row last.
-        bias_gate = torch.cat((b_gate, sb_gate))
-        bias_up = torch.cat((b_up, sb_up))
-        bias_down = torch.cat((b_down, sb_down))
-        gate = _gemm_with_shadow(x, w_gate, s_gate, counts)
-        up = _gemm_with_shadow(x, w_up, s_up, counts)
-        act = torch.empty_like(gate)
-        grid, tile = _glu_launch(n_rows, width)
-        _glu_bias_fwd_kernel[grid](
-            gate, up, bias_gate, bias_up, expert_ids, act, n_rows, width, plan.alpha, plan.limit, **tile
-        )
-        down = _gemm_with_shadow(act, w_down, s_down, counts)
-        out = torch.empty((n_out, plan.out_stride), device=x.device, dtype=x.dtype)
-        _unpermute_bias_fwd_kernel[(n_out, triton.cdiv(plan.out_stride, _BLOCK_H))](
-            down,
-            bias_down,
-            expert_ids,
-            weights,
-            inv_map,
-            out,
-            n_rows,
-            hidden,
-            plan.out_stride,
-            TOP_K=top_k,
-            BLOCK_H=_BLOCK_H,
-        )
-        ctx.save_for_backward(
-            x,
-            gate,
-            up,
-            act,
-            down,
-            weights,
-            w_gate,
-            w_up,
-            w_down,
-            b_gate,
-            b_up,
-            b_down,
-            s_gate,
-            s_up,
-            s_down,
-            sb_gate,
-            sb_up,
-            sb_down,
-            bias_gate,
-            bias_up,
-            bias_down,
-            token_idx,
-            expert_ids,
-            offs,
-            inv_map,
-        )
-        ctx.plan = plan
-        return out
-
-    @staticmethod
-    def backward(ctx, grad_out):
-        (
-            x,
-            gate,
-            up,
-            act,
-            down,
-            weights,
-            w_gate,
-            w_up,
-            w_down,
-            b_gate,
-            b_up,
-            b_down,
-            s_gate,
-            s_up,
-            s_down,
-            sb_gate,
-            sb_up,
-            sb_down,
-            bias_gate,
-            bias_up,
-            bias_down,
-            token_idx,
-            expert_ids,
-            offs,
-            inv_map,
-        ) = ctx.saved_tensors
-        plan = ctx.plan
-        counts = plan.counts
-        n_out, top_k = inv_map.shape
-        n_rows, hidden, width = token_idx.shape[0], w_gate.shape[1], w_gate.shape[2]
-        own = w_gate.shape[0]
-        n_home = sum(counts[:own])
-        n_shadow = n_rows - n_home
-        if grad_out.stride(-1) != 1:
-            grad_out = grad_out.contiguous()
-        d_down = torch.empty_like(down)
-        d_weights = torch.empty(n_rows, device=x.device, dtype=torch.float32)
-        _unpermute_bias_bwd_kernel[(n_rows,)](
-            grad_out,
-            down,
-            bias_down,
-            expert_ids,
-            weights,
-            token_idx,
-            d_down,
-            d_weights,
-            hidden,
-            grad_out.stride(0),
-            BLOCK_H=_BLOCK_H,
-        )
-        d_act = _gemm_input_grad_with_shadow(d_down, w_down, s_down, counts)
-        d_gate, d_up = torch.empty_like(gate), torch.empty_like(up)
-        grid, tile = _glu_launch(n_rows, width)
-        _glu_bias_bwd_kernel[grid](
-            gate, up, bias_gate, bias_up, expert_ids, d_act, d_gate, d_up, n_rows, width, plan.alpha, plan.limit, **tile
-        )
-        del d_act
-        grad_tokens = None
-        if ctx.needs_input_grad[0]:
-            dx_gate = _gemm_input_grad_with_shadow(d_gate, w_gate, s_gate, counts)
-            dx_up = _gemm_input_grad_with_shadow(d_up, w_up, s_up, counts)
-            padded = torch.empty((n_out, plan.grad_stride), device=x.device, dtype=x.dtype)
-            _gather_reduce_pair_kernel[(n_out, triton.cdiv(plan.grad_stride, _BLOCK_H))](
-                dx_gate, dx_up, inv_map, padded, n_rows, hidden, plan.grad_stride, TOP_K=top_k, BLOCK_H=_BLOCK_H
-            )
-            grad_tokens = padded if plan.grad_stride == hidden else padded[:, :hidden]
-
-        queue = plan.queue
-        element = x.element_size()
-        own_grads: list[torch.Tensor | None] = [None] * 6
-        shadow_grads: list[torch.Tensor | None] = [None] * 6
-        # The rank's own experts over rows [0, n_home), as the node without a shadow computes them.
-        if n_home:
-            params = (w_gate, w_up, w_down, b_gate, b_up, b_down)
-            needs = ctx.needs_input_grad[2:8]
-            own_offs, own_ids = offs[:own], expert_ids[:n_home]
-            if queue is not None and all(needs) and queue.admits(params):
-                held_rows = n_home if plan.held_rows is None else plan.held_rows
-                own_counts = counts[:own]
-
-                def run_biases():
-                    b_gate.grad, b_up.grad, b_down.grad = _bias_grads(own_ids, own, (d_gate, d_up, d_down), n_home)
-
-                queue.defer_node(
-                    held_rows * (2 * hidden + 3 * width) * element,
-                    (
-                        _WeightGradJob(w_gate, x, d_gate, own_offs, 0, own_counts, n_home),
-                        _WeightGradJob(w_up, x, d_up, own_offs, 0, own_counts, n_home),
-                        _WeightGradJob(w_down, act, d_down, own_offs, 0, own_counts, n_home),
-                        (0.3, run_biases),
-                    ),
-                )
-            else:
-                if needs[0]:
-                    own_grads[0] = _weight_grad(x, d_gate, own_offs, n_home, counts[:own])
-                if needs[1]:
-                    own_grads[1] = _weight_grad(x, d_up, own_offs, n_home, counts[:own])
-                if needs[2]:
-                    own_grads[2] = _weight_grad(act, d_down, own_offs, n_home, counts[:own])
-                if any(needs[3:]):
-                    bias = _bias_grads(own_ids, own, (d_gate, d_up, d_down), n_home)
-                    own_grads[3:] = [value if need else None for value, need in zip(bias, needs[3:], strict=True)]
-        # The shadow expert over rows [n_home, n_rows), a one-expert bank.
-        if n_shadow:
-            params = (s_gate, s_up, s_down, sb_gate, sb_up, sb_down)
-            needs = ctx.needs_input_grad[8:14]
-            x_s, act_s = x[n_home:n_rows], act[n_home:n_rows]
-            dg_s, du_s, dd_s = d_gate[n_home:n_rows], d_up[n_home:n_rows], d_down[n_home:n_rows]
-            shadow_offs = offs[own:] - n_home
-            shadow_ids = expert_ids[n_home:n_rows] - own
-            if queue is not None and plan.queue_shadow and all(needs) and queue.admits(params):
-                cost = 0.05 + _MS_PER_ROW_ELEMENT * n_shadow * hidden * width
-
-                def run_shadow_gate():
-                    s_gate.grad = _weight_grad(x_s, dg_s, shadow_offs, n_shadow)
-
-                def run_shadow_up():
-                    s_up.grad = _weight_grad(x_s, du_s, shadow_offs, n_shadow)
-
-                def run_shadow_down():
-                    s_down.grad = _weight_grad(act_s, dd_s, shadow_offs, n_shadow)
-
-                def run_shadow_biases():
-                    sb_gate.grad, sb_up.grad, sb_down.grad = _bias_grads(shadow_ids, 1, (dg_s, du_s, dd_s), n_shadow)
-
-                # Counted at no bytes: the own experts' node above already counts the rows a rank routes.
-                queue.defer_node(
-                    0 if n_home else n_shadow * (2 * hidden + 3 * width) * element,
-                    (
-                        (cost, run_shadow_gate),
-                        (cost, run_shadow_up),
-                        (cost, run_shadow_down),
-                        (0.3, run_shadow_biases),
-                    ),
-                    shadow=True,
-                )
-            else:
-                if needs[0]:
-                    shadow_grads[0] = _weight_grad(x_s, dg_s, shadow_offs, n_shadow)
-                if needs[1]:
-                    shadow_grads[1] = _weight_grad(x_s, du_s, shadow_offs, n_shadow)
-                if needs[2]:
-                    shadow_grads[2] = _weight_grad(act_s, dd_s, shadow_offs, n_shadow)
-                if any(needs[3:]):
-                    bias = _bias_grads(shadow_ids, 1, (dg_s, du_s, dd_s), n_shadow)
-                    shadow_grads[3:] = [value if need else None for value, need in zip(bias, needs[3:], strict=True)]
-        grad_weights = d_weights.to(weights.dtype) if ctx.needs_input_grad[1] else None
-        return (grad_tokens, grad_weights, *own_grads, *shadow_grads, None, None, None, None, None)
-
-
-def gptoss_expert_ffn_with_shadow(
-    tokens: torch.Tensor,
-    weights: torch.Tensor,
-    own_params: tuple[torch.Tensor, ...],
-    shadow_params: tuple[torch.Tensor, ...] | list[torch.Tensor],
-    token_idx: torch.Tensor,
-    expert_ids: torch.Tensor,
-    offs: torch.Tensor,
-    inv_map: torch.Tensor,
-    plan: ExpertFFNPlan,
-) -> torch.Tensor:
-    """:func:`gptoss_expert_ffn` over ``own_params`` (the rank's ``[E, ...]`` gate, up and down weights and their
-    biases) and ``shadow_params`` (the same six for one more expert, ``[1, ...]``), whose rows the sort placed last;
-    ``plan.counts`` gives the ``E + 1`` row counts."""
-    return _GptOssExpertFFNWithShadow.apply(
-        tokens,
-        weights.contiguous(),
-        *own_params,
-        *shadow_params,
-        token_idx.contiguous(),
-        expert_ids.contiguous(),
-        offs,
-        inv_map.contiguous(),
-        plan,
-    )
 
 
 def gptoss_expert_ffn_supported(tokens: torch.Tensor, *params: torch.Tensor | None) -> bool:

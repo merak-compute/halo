@@ -118,16 +118,9 @@ def nccl_timeout() -> timedelta:
     return timedelta(minutes=env_positive_int("DIST_NCCL_TIMEOUT_MINUTES", DEFAULT_NCCL_TIMEOUT_MINUTES))
 
 
-def rank_numa_binding() -> bool:
-    """Whether each rank binds itself to the CPUs of its GPU's NUMA node as it starts (``halo/runtime/numa.py``);
-    ``HALO_RANK_NUMA_BINDING=0`` leaves its threads and memory where the scheduler puts them."""
-    return env_flag("HALO_RANK_NUMA_BINDING", True)
-
-
-def gc_freeze_after_first_step() -> bool:
-    """Whether a distributed trainer freezes the objects alive after its first step out of the garbage collector's
-    walks (``halo/trainers/distributed_trainer.py``); ``HALO_GC_FREEZE_AFTER_FIRST_STEP=0`` leaves them in."""
-    return env_flag("HALO_GC_FREEZE_AFTER_FIRST_STEP", True)
+def weight_sync_gather_ahead() -> int:
+    """EP layers whose expert gather the RL weight sync issues ahead of the one being forwarded; ``0`` is in turn."""
+    return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
 
 
 def ep_defer_weight_grads() -> bool:
@@ -137,15 +130,18 @@ def ep_defer_weight_grads() -> bool:
     return env_flag("HALO_EP_DEFER_WEIGHT_GRADS", True)
 
 
-def ep_shadow_returns_first() -> bool:
-    """Whether, once a step's backward is done, a rank runs its shadow experts' queued weight gradients ahead of its
-    own and starts them back to their owners, so they travel while its own run
-    (``halo/distributed/expert_parallel/shadow_experts.py``: ``start_returns``; the order of the fleet's j000148,
-    agent-0). Off by default: on this tree the return after every queued gradient has run was the faster order in
-    two runs (8x H200, gpt-oss-20b ep8 at 16,384 tokens a rank: 949-953 ms a step against 955-967), the all-to-all
-    and the rank's own GEMMs slowing each other more than the overlap saves. ``HALO_EP_SHADOW_RETURNS_FIRST=1``
-    turns it on."""
-    return env_flag("HALO_EP_SHADOW_RETURNS_FIRST", False)
+def ep_shadow_defer_grads() -> bool:
+    """Whether a shadow expert's weight gradients go to the expert-gradient queue like the rank's own, and travel back
+    to the expert's owner after the backward (``halo/kernels/gptoss_shadow_ffn.py``); ``HALO_EP_SHADOW_DEFER_GRADS=0``
+    computes them inside the node and starts their return from the layer group's dispatch backward. (From the fleet's
+    j000125, agent-0.)"""
+    return env_flag("HALO_EP_SHADOW_DEFER_GRADS", True)
+
+
+def rank_numa_binding() -> bool:
+    """Whether each rank binds itself to the CPUs of its GPU's NUMA node as it starts (``halo/runtime/numa.py``);
+    ``HALO_RANK_NUMA_BINDING=0`` leaves its threads and memory where the scheduler puts them."""
+    return env_flag("HALO_RANK_NUMA_BINDING", True)
 
 
 def gptoss_fused_expert_ffn() -> bool:
@@ -176,18 +172,21 @@ def ep_fold_expert_divide() -> bool:
     return env_flag("HALO_EP_FOLD_EXPERT_DIVIDE", True)
 
 
+def ep_defer_budget_explicit() -> bool:
+    """Whether ``HALO_EP_DEFER_BUDGET_GIB`` is set, which pins the budget instead of the trainer's adaptive one."""
+    return _is_set(os.environ.get("HALO_EP_DEFER_BUDGET_GIB"))
+
+
 def ep_defer_budget_bytes() -> int:
     """Bytes of operands the expert-gradient queue may keep alive past their backward nodes
-    (``HALO_EP_DEFER_BUDGET_GIB``, 40 by default); past it the oldest queued gradients run at once. The operands
-    take the place of the activations their nodes free, so the step's peak stays the forward's end whatever the budget
-    (8x H200, 16,384 tokens a rank: 85.0 GiB at 24 and at 64); 40 holds the 24 layers of that size, counted at the
-    routed slots per rank."""
-    return env_non_negative_int("HALO_EP_DEFER_BUDGET_GIB", 40) * 2**30
+    (``HALO_EP_DEFER_BUDGET_GIB``, 24 by default); past it the oldest queued gradients run at once."""
+    return env_non_negative_int("HALO_EP_DEFER_BUDGET_GIB", 24) * 2**30
 
 
-def weight_sync_gather_ahead() -> int:
-    """EP layers whose expert gather the RL weight sync issues ahead of the one being forwarded; ``0`` is in turn."""
-    return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
+def gc_freeze_after_first_step() -> bool:
+    """Whether a distributed trainer freezes the objects alive after its first step out of the garbage collector's
+    walks (``halo/trainers/distributed_trainer.py``); ``HALO_GC_FREEZE_AFTER_FIRST_STEP=0`` leaves them in."""
+    return env_flag("HALO_GC_FREEZE_AFTER_FIRST_STEP", True)
 
 
 def watchdog_bounded_seconds() -> float:

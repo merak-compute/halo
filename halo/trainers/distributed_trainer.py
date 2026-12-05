@@ -6,6 +6,7 @@ import logging
 from typing import Any, ClassVar, Literal
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 
 from halo.checkpoint.parallel.ep import reject_unmergeable_ep_sharded_save
@@ -16,19 +17,20 @@ from halo.distributed.expert_parallel.moe_layer.expert_lora import (
     install_ep_aware_disable_adapter,
     model_has_expert_lora,
 )
-from halo.distributed.expert_parallel.moe_layer.grad_sync import batched_router_grad_reduce
-from halo.distributed.expert_parallel.shadow_experts import shadow_experts
 from halo.distributed.fsdp import reshard_fsdp2_modules
 from halo.distributed.parallelism_rules import (
     reject_cross_domain_determinism,
     reject_custom_parallelism_under_accelerate,
 )
+from halo.distributed.expert_parallel.moe_layer.grad_sync import batched_router_grad_reduce
+from halo.distributed.expert_parallel.shadow_experts import shadow_experts
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
 from halo.env import (
+    env_flag,
     ep_batch_router_grad_reduce,
     ep_defer_budget_bytes,
+    ep_defer_budget_explicit,
     ep_defer_weight_grads,
-    ep_shadow_returns_first,
     ep_slack_fill,
     gc_freeze_after_first_step,
 )
@@ -50,7 +52,6 @@ from halo.model_loading.parallel.peft_setup import (
 )
 from halo.models.attention.sdpa_flex_sliding import reject_full_determinism_after_warmup
 from halo.models.families.qwen4_exp.forwards import verify_qwen4_exp_patched
-from halo.models.gpt_oss_rope import install_gpt_oss_fused_rope
 from halo.models.introspection.config_access import (
     ROUTER_AUX_FIELDS,
     SPECIAL_TOKEN_ID_FIELDS,
@@ -115,7 +116,6 @@ from halo.trainers.parallelism.mode_setup import ModeSetupMixin, reject_unsynced
 from halo.trainers.parallelism.parameter_table import ParameterTable
 from halo.trainers.parallelism.pipeline_rules import reject_pp_named_optimizer
 from halo.trainers.parallelism.pipeline_trainer import PipelineTrainerMixin
-from halo.trainers.parallelism.step_head_prefetch import StepHeadPrefetchCallback, fsdp_step_end_prefetch_enabled
 from halo.trainers.parallelism.tp_leader import TPLeaderBroadcastMixin
 
 logger = logging.getLogger(__name__)
@@ -550,7 +550,7 @@ class DistributedTrainerMixin(
         config = self.parallelism_config
         # FSDP2 replaces managed Parameter objects, so an id memoized pre-wrap names a dead object.
         self._param_id_caches.clear()
-        # As do the per-step clip caches (the deferred sweep's param classes, the FSDP norm group, the clip's list).
+        # As do the per-step clip caches (the deferred sweep's param classes, the FSDP norm group).
         self._deferred_param_classes = None
         self._fsdp_norm_group_cache = None
         self._clip_params_cache = None
@@ -645,13 +645,6 @@ class DistributedTrainerMixin(
         self._warn_once_on_thin_memory_margin()
         self._freeze_long_lived_objects()
         self._keep_parameter_table(model)
-        if not getattr(self, "_first_step_placements_done", False):
-            # Once, past the trainer's __init__: a kernel library applied there may have replaced the model's rotary,
-            # and a callback added now is the last in the list, its events after every other callback's host reads.
-            self._first_step_placements_done = True
-            install_gpt_oss_fused_rope()
-            if fsdp_step_end_prefetch_enabled():
-                self.add_callback(StepHeadPrefetchCallback(self))
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
         try:
@@ -664,13 +657,15 @@ class DistributedTrainerMixin(
             batch_routers = self._ep_config is not None and ep_batch_router_grad_reduce()
             with expert_grad_scope(*self._expert_grad_scope_args()), batched_router_grad_reduce(batch_routers):
                 loss = super().training_step(model, inputs, num_items_in_batch)
-                if shadows is not None and ep_shadow_returns_first():
+                if shadows is not None and env_flag("HALO_EP_SHADOW_RETURNS_FIRST", False):
                     # The shadows' queued gradients first: they travel to their experts' owners while the scope's exit
-                    # runs the rank's own.
+                    # runs the rank's own (from the fleet's j000125, agent-0). Off by default: started after the
+                    # flush, the returns' collective meets every rank at about the same point instead of spinning on
+                    # the busiest rank's flush (16,384 tokens a rank: 1.033 s against 1.040).
                     EXPERT_GRAD_QUEUE.run_shadow()
                     shadows.start_returns()
             if shadows is not None:
-                # The shadows' gradients are added to their owners' once those are complete, before the clip reads them.
+                # The shadows' gradients back to their experts' owners, before the clip reads them.
                 shadows.end_step()
         except torch.OutOfMemoryError as e:
             # The peers die on launch failures in whatever kernel is on-stream (DeepEP combine, cuBLAS; Xid 43),
@@ -698,7 +693,30 @@ class DistributedTrainerMixin(
             or not ep_defer_weight_grads()
         ):
             return 0, 0.0, frozenset()
-        return ep_defer_budget_bytes(), ep_slack_fill(), self._get_sharded_expert_param_ids()
+        return self._expert_grad_budget(), ep_slack_fill(), self._get_sharded_expert_param_ids()
+
+    def _expert_grad_budget(self) -> int:
+        """``HALO_EP_DEFER_BUDGET_GIB`` where set. Else the fixed default for the first step, and from the second on
+        three quarters of what the first step's peak left free on the device, less a margin, within
+        [default, cap]: past the budget the oldest queued weight gradients run at once, on the path every rank waits
+        on, and at 16,384 tokens a rank the default holds about half of a step's 24 layers (16k: 1.08 s with 40 GiB
+        against 1.11 with 24, fleet's agent-2). Even with every held byte at the step's activation peak, the peak
+        stays a quarter of the free memory plus the margin below the device's."""
+        if ep_defer_budget_explicit() or self.state.global_step < 1:
+            return ep_defer_budget_bytes()
+        budget = getattr(self, "_adaptive_defer_budget", None)
+        if budget is None:
+            total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
+            free = total - torch.cuda.max_memory_allocated()
+            budget = max(ep_defer_budget_bytes(), min(int(free * 0.75) - 2 * 2**30, 48 * 2**30))
+            if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+                # COLLECTIVE, once: one budget on every rank, so the queue's byte count (a figure the ranks share)
+                # forces gradients at the same layers on all of them, none making the others wait at that combine.
+                agreed = torch.tensor([budget], dtype=torch.int64, device=torch.cuda.current_device())
+                dist.all_reduce(agreed, op=dist.ReduceOp.MIN)
+                budget = int(agreed.item())
+            self._adaptive_defer_budget = budget
+        return budget
 
     def _keep_parameter_table(self, model: nn.Module) -> None:
         """Keep ``model``'s :class:`ParameterTable` for the walk transformers makes of its parameters after every step,
@@ -713,16 +731,26 @@ class DistributedTrainerMixin(
     def _freeze_long_lived_objects(self) -> None:
         """Once, as the second step starts: collect, then move every object alive (the model, the trainer, the imported
         modules, the kernels the first step compiled) out of the garbage collector's reach. A full collection walks
-        every tracked object, over a million in a rank of a large run, for 0.3 to 0.5 s; each rank runs one whenever
-        its own counters say so, and every other rank waits for it at the next collective. Frozen objects are never
-        walked again; what the steps allocate from here on still is. ``HALO_GC_FREEZE_AFTER_FIRST_STEP=0`` leaves the
-        collector as it is. (From the Gemma 4 26B-A4B ep8 reference change.)"""
-        if getattr(self, "_long_lived_frozen", False) or self.state.global_step < 1:
+        every tracked object of a rank, for a few hundred ms; each rank runs one whenever its own counters say so, and
+        every other rank waits for it at the next collective. Frozen objects are never walked again; what the steps
+        allocate from here on still is. ``HALO_GC_FREEZE_AFTER_FIRST_STEP=0`` leaves the collector as it is."""
+        if getattr(self, "_long_lived_frozen", False):
+            if getattr(self, "_gc_at_step_start", False):
+                # Every rank at the same point of its step: no young-generation pass lands mid-step on one rank
+                # while the others wait for it at the next collective.
+                gc.collect(1)
+                if self.state.global_step % 64 == 0:
+                    gc.collect()
+            return
+        if self.state.global_step < 1:
             return
         self._long_lived_frozen = True
         if gc_freeze_after_first_step():
             gc.collect()
             gc.freeze()
+            if env_flag("HALO_GC_AT_STEP_START", False):
+                gc.disable()
+                self._gc_at_step_start = True
 
     def _warn_once_on_thin_memory_margin(self):
         """After the first optimizer step, where weights, grads, optimizer state and a backward's activations first

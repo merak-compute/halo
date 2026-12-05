@@ -31,22 +31,16 @@ logger = logging.getLogger(__name__)
 # Opt-in overlap of the shared-expert FFN with the latency-bound dispatch all-to-all; one stream per device.
 _SHARED_OVERLAP_ENABLED = env_flag("HALO_EP_SHARED_OVERLAP")
 _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
-
 _NO_SPAN = contextlib.nullcontext()
-_profiler_enabled = getattr(torch._C._autograd, "_profiler_enabled", None)
+_profiler_enabled = getattr(torch.autograd, "_profiler_enabled", None)
 
 
 def _profiled_span(name: str) -> contextlib.AbstractContextManager:
-    """``torch.profiler.record_function(name)`` while a profiler is recording, a shared no-op context otherwise: a
-    ``record_function`` is two operator calls and an object whether or not anything records it, three times a layer in
-    each forward (72 a forward on gpt-oss-20b, ~1 ms of host on a step it bounds; 8x H200 host timers).
-    ``HALO_EP_SPANS_ALWAYS=1`` keeps the unconditional spans."""
-    if _profiler_enabled is None or _SPANS_ALWAYS or _profiler_enabled():
+    """``record_function(name)`` while a profiler records, else a no-op: outside a profile each span is two dispatcher
+    ops of host time, six a layer on a step the host bounds at 1,024 tokens a rank."""
+    if _profiler_enabled is None or _profiler_enabled():
         return torch.profiler.record_function(name)
     return _NO_SPAN
-
-
-_SPANS_ALWAYS = env_flag("HALO_EP_SPANS_ALWAYS")
 
 
 class EPMoELayerBase(

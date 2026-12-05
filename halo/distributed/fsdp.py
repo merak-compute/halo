@@ -45,33 +45,21 @@ logger = logging.getLogger(__name__)
 # Decoder layers per FSDP2 shard group under ZeRO-2; a group all-gathers and reduce-scatters once for all of them.
 # ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group and its
 # prefetch, so units would multiply the gathered window ZeRO-3 exists to bound. Each group costs host time per pass
-# (hooks, all-gather copy-out, reduce-scatter setup), which a host-bound step (an EP8 model at 1,024 tokens a rank)
-# pays on every rank at once; ``HALO_FSDP_LAYERS_PER_UNIT`` sets another size.
+# (hooks, all-gather copy-out, reduce-scatter setup); on Gemma 4 26B EP8 (8x H200) 10 layers a group ran faster than 2
+# at every point measured.
 LAYERS_PER_UNIT = env_int("HALO_FSDP_LAYERS_PER_UNIT", 10)
 # Whether, under ZeRO-2, a decoder unit's pre-forward also issues the next unit's all-gather
-# (``HALO_FSDP_FORWARD_PREFETCH=0``: each unit gathers at its own first layer).
+# (``HALO_FSDP_FORWARD_PREFETCH=0``: each unit gathers at its own first layer). (From the fleet's j000122, agent-2.)
 FORWARD_PREFETCH = env_flag("HALO_FSDP_FORWARD_PREFETCH", True)
+# Whether, under ZeRO-2, an untied output head (a causal LM's ``lm_head``) is a shard group of its own rather than
+# part of the root's (``HALO_FSDP_HEAD_UNIT=0`` keeps it in the root's). The root's group takes the model's ids, which
+# carry no gradient, so it reduce-scatters in FSDP2's end-of-backward callback, after the embedding's backward: on
+# gpt-oss-20b at ep8 its 1.16 GB head gradient was reduced there, on the path the step waits on. A group of its own
+# reduces as soon as the head's backward is done, beside the decoder layers' backward, and its all-gather is issued as
+# the last decoder unit starts instead of at the forward's head. The same sums, over the same ranks, in the same shards.
+HEAD_UNIT = env_flag("HALO_FSDP_HEAD_UNIT", True)
 # Whether the unit short of LAYERS_PER_UNIT layers is the model's first (``_layer_units``).
 SHORT_UNIT_FIRST = env_flag("HALO_FSDP_SHORT_UNIT_FIRST", True)
-FIRST_UNIT_LAYERS = env_int("HALO_FSDP_FIRST_UNIT_LAYERS", 0)
-# On the model ``apply_fsdp2_per_layer`` wrapped: the FSDP2 modules whose groups a forward gathers first.
-_STEP_HEAD_ATTR = "_halo_fsdp_step_head"
-
-
-def step_head_holder(model: nn.Module) -> nn.Module | None:
-    """The module under ``model`` that :func:`apply_fsdp2_per_layer` wrapped under ZeRO-2 (it carries the step-head
-    groups), or None."""
-    return next((module for module in model.modules() if _STEP_HEAD_ATTR in vars(module)), None)
-
-
-def prefetch_step_head_unshard(holder: nn.Module) -> None:
-    """COLLECTIVE, without waiting: issue the all-gathers the next forward starts with (the root's and the embedding
-    backbone's groups and the first decoder unit's), which are sharded again since the last backward. Each then runs
-    beside whatever the host does before that forward (the next batch's fetch) instead of at its head, where the first
-    layer waits for it; the groups' own pre-forwards find the gather issued and only wait for it. For a point where
-    the step's parameters are final (after the optimizer's step) and every rank calls it alike."""
-    for module in getattr(holder, _STEP_HEAD_ATTR, ()):
-        module.unshard(async_op=True)
 
 
 class IdentityParamSet:
@@ -233,11 +221,8 @@ def _layer_units(
     # With SHORT_UNIT_FIRST the unit that is short of ``layers_per_unit`` (24 layers by 10: four) is the first rather
     # than the last. The first unit's all-gather is the one a forward cannot issue ahead, and its reduce-scatter the
     # one nothing is left in the backward to run beside: both then move the fewest parameters, in as many units.
+    # (From the fleet's j000166, agent-2.)
     first_unit = len(layers) % layers_per_unit if SHORT_UNIT_FIRST and layers_per_unit > 1 else 0
-    # HALO_FSDP_FIRST_UNIT_LAYERS names the first unit's size itself (under ``layers_per_unit``; one more unit when
-    # the rest no longer divides).
-    if 0 < FIRST_UNIT_LAYERS < layers_per_unit:
-        first_unit = FIRST_UNIT_LAYERS
     for index, layer in enumerate(layers):
         in_split = IdentityParamSet(p for module in splits[index] for p in module.parameters())
         dtypes = {
@@ -359,6 +344,29 @@ def _agree_grad_presence_before_reducing(module: nn.Module) -> None:
     group.post_backward = agreeing_post_backward
 
 
+def _separable_output_head(
+    model: nn.Module, embed_backbone: nn.Module, reserved: "IdentityParamSet", ignored_params: "IdentityParamSet"
+) -> nn.Module | None:
+    """The causal LM's output head when it can be a shard group of its own (:data:`HEAD_UNIT`): a plain ``nn.Linear``
+    child of the root, outside the backbone, whose parameters are all trainable, of one dtype, and neither tied
+    (reserved for the root) nor ignored."""
+    if model is embed_backbone or not isinstance(model, PreTrainedModel):
+        return None
+    head = model.get_output_embeddings()
+    if not isinstance(head, nn.Linear) or isinstance(head, FSDPModule):
+        return None
+    if not any(child is head for child in model.children()):
+        return None
+    if any(module is head for module in embed_backbone.modules()):
+        return None
+    params = list(head.parameters())
+    if not params or len({p.dtype for p in params}) != 1:
+        return None
+    if any(not p.requires_grad or p in reserved or p in ignored_params for p in params):
+        return None
+    return head
+
+
 def apply_fsdp2_per_layer(
     model: nn.Module,
     dp_mesh: DeviceMesh,
@@ -434,9 +442,20 @@ def apply_fsdp2_per_layer(
             # ZeRO-2 gathers every unit once a forward and keeps it to the backward, so issuing the next unit's
             # all-gather as a unit starts changes no memory bound: it runs beside the unit's layers instead of
             # between two of them, which a host-bound step (an EP8 model at 1,024 tokens a rank, whose device idles
-            # between launches) otherwise waits out at the next unit's first layer.
+            # between launches) otherwise waits out at the next unit's first layer. (From the fleet's j000122,
+            # agent-2.)
             for current, following in zip(unit_heads, unit_heads[1:], strict=False):
                 current.set_modules_to_forward_prefetch([following])
+        output_head = (
+            _separable_output_head(model, embed_backbone, root_reserved, ignored_params)
+            if not reshard_after_forward and head is None and HEAD_UNIT
+            else None
+        )
+        if output_head is not None:
+            _shard(output_head, reserved=root_reserved)
+            sharded += 1
+            if FORWARD_PREFETCH and unit_heads:
+                unit_heads[-1].set_modules_to_forward_prefetch([output_head])
         _shard(embed_backbone, reserved=root_reserved)
         sharded += 1
         if split_off and is_global_main_process():
@@ -449,15 +468,6 @@ def apply_fsdp2_per_layer(
     if model is not embed_backbone or layers is None:
         _shard(model, reserved=IdentityParamSet())
         sharded += 1
-
-    if not reshard_after_forward:
-        # The groups a forward gathers before its first layer can run: see :func:`prefetch_step_head_unshard`. Under
-        # ZeRO-2 only, where every group is gathered from its forward to its backward anyway.
-        step_head: list[nn.Module] = []
-        for module in (model, embed_backbone, *unit_heads[:1]):
-            if isinstance(module, FSDPModule) and not any(module is seen for seen in step_head):
-                step_head.append(module)
-        object.__setattr__(model, _STEP_HEAD_ATTR, tuple(step_head))
 
     if config_declares_multimodality(getattr(model, "config", None)):
         for module in {embed_backbone, model}:

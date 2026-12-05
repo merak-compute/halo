@@ -105,7 +105,7 @@ def patch_transformers_flash_unpad_memo() -> None:
 _POSITION_IDS_MEMO_ATTR = "_halo_position_ids_memo"
 # transformers' readings of a forward's ``position_ids`` on the flash path, each the same for every layer of the
 # forward and each a host read: whether a single row holds packed documents, and the documents' varlen bounds. With the
-# functions that call each through the module's globals.
+# functions that call each through the module's globals. (From the fleet's j000081, agent-2.)
 _POSITION_IDS_READERS = {
     "_is_packed_sequence": ("_flash_attention_forward",),
     "prepare_fa_kwargs_from_position_ids": ("_prepare_from_posids", "_flash_attention_forward"),
@@ -114,8 +114,8 @@ _POSITION_IDS_READERS = {
 
 def _memoized_on_position_ids(fn, slot: str):
     """``fn(position_ids, *args, **kwargs)`` derived once per ``position_ids`` tensor (and version) and hashable
-    arguments, kept on the tensor: a batch of one packed row otherwise re-derives the same answer in every attention
-    layer, a device comparison or ``nonzero`` and a host read each time."""
+    arguments, kept on the tensor: a forward otherwise re-derives the same answer in every attention layer, a device
+    comparison or ``nonzero`` and a host read each time."""
 
     @torch.compiler.disable
     @functools.wraps(fn)

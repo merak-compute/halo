@@ -45,6 +45,7 @@ from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.families.muse_spark import apply_muse_spark_patches
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.families.qwen4_exp.forwards import apply_qwen4_exp_patches, verify_qwen4_exp_patched
+from halo.kernels.fa3_direct import install_fa3_direct_varlen
 from halo.models.families.zaya import apply_zaya_patches
 from halo.models.gpt_oss_head import install_gpt_oss_fused_head
 from halo.models.hyper_connections import apply_hyper_connection_patches
@@ -189,8 +190,12 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # again in the checkpoint recompute.
     if is_flash_attn_implementation(attn_implementation):
         patch_transformers_flash_unpad_memo()
-        # Else every attention layer of a one-row packed batch reads the documents' bounds off position_ids again.
+        # Else every attention layer re-reads the forward's position_ids for packed documents, a host read each.
         patch_transformers_flash_position_ids_memo()
+    # Else each FA3 varlen forward and backward runs through the interface's torch.library custom ops, ~150 us of host
+    # a call on a step the host bounds; the direct node calls the same operators with the same arguments.
+    if attn_implementation == "flash_attention_3":
+        install_fa3_direct_varlen()
     # Load recording for the native balancing buffer, the GC refusal, and the packed-document plumbing
     # its model forward lacks (it never passes position_ids down to attention or the CCA convs).
     if model_type_matches(model_config, "zaya"):
@@ -219,8 +224,8 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # Else each hyper-connection and its mix launch some 450 kernels a forward and backward, most of them on a Sinkhorn
     # matrix of 64 bytes a token, and copy the residual streams into fp32 several times over.
     apply_hyper_connection_patches(model_config)
-    # Else a training forward projects every position to the 201k vocabulary, copies the plane to fp32 for the loss
-    # and reads it twice more for the logged accuracy and entropy.
+    # Else a training forward projects every position to the 201k vocabulary, copies the plane to fp32 for the loss and
+    # scans it again for the trainer's metrics; the fused head scores the supervised positions alone.
     if model_type_matches(model_config, "gpt_oss"):
         install_gpt_oss_fused_head()
     # Else transformers' 0-dim max_seqlen tensor runs FA4's head_dim-256 varlen kernels on a variant the warm-up does
