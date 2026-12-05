@@ -1,11 +1,10 @@
-"""A model's parameters without the walk. (From the Gemma 4 26B-A4B ep8 reference change.)
+"""A model's parameters without the walk.
 
 ``Module.parameters()`` visits every module of the tree and hashes every parameter on each call. A training step asks
-for them in ``zero_grad``, host time every rank of a host-bound step pays. :class:`ParameterTable` keeps the walk's
-result with the slots it read, and before handing it out again checks that every module still has as many parameter and
-child slots and that every slot still holds the object it held, which costs a tenth of the walk. A tree that changed
-(an adapter added, a tensor re-registered, FSDP2's sharded and unsharded parameters swapped) fails the check and is
-walked again."""
+for them in ``zero_grad``. :class:`ParameterTable` keeps the walk's result with the slots it read, and before handing it
+out again checks that every module still has as many parameter and child slots and that every slot still holds the
+object it held, which costs a tenth of the walk. A tree that changed (an adapter added, a tensor re-registered, FSDP2's
+sharded and unsharded parameters swapped) fails the check and is walked again."""
 
 from __future__ import annotations
 

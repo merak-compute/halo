@@ -21,8 +21,7 @@ def should_sync_gradients() -> bool:
 
 
 class _RouterGradBatch:
-    """Router gradients whose DP reduce a scope holds back for one bucketed collective at its exit. (From the fleet's
-    j000051, agent-0.)"""
+    """Router gradients whose DP reduce a scope holds back for one bucketed collective at its exit."""
 
     def __init__(self) -> None:
         self.active = False

@@ -19,12 +19,9 @@ from halo.distributed.expert_parallel.deepep.backends import (
     free_all_ep_buffers,
 )
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
-from halo.distributed.expert_parallel.slack import (
-    close_combine_wait,
-    fill_combine_slack,
-    record_combine_wait,
-    record_routed_rows,
-)
+from halo.distributed.expert_parallel.shadow_experts import shadow_experts
+from halo.env import env_flag, env_int
+from halo.kernels.gptoss_expert_ffn import EXPERT_GRAD_QUEUE
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
 from halo.runtime.collectives import barrier
 from halo.runtime.ranks import is_global_main_process
@@ -37,8 +34,10 @@ _live_dispatchers: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 
 
 def _deterministic_dispatch() -> bool:
-    """HF's ``Trainer.__init__`` turns torch's deterministic mode on for ``full_determinism``."""
-    return torch.are_deterministic_algorithms_enabled()
+    """HF's ``Trainer.__init__`` turns torch's deterministic mode on for ``full_determinism``;
+    ``HALO_DEEPEP_DETERMINISTIC=1`` asks for DeepEP's prefix-sum token placement alone (a fixed receive order, so the
+    experts' weight-gradient sums run in the same row order whatever the arrival timing)."""
+    return torch.are_deterministic_algorithms_enabled() or env_flag("HALO_DEEPEP_DETERMINISTIC", False)
 
 
 def _release_uninitialized_memory_fill() -> None:
@@ -54,16 +53,78 @@ def _release_uninitialized_memory_fill() -> None:
             )
 
 
+# Received rows from which a layer's forward combine is timed for the expert-gradient queue: below it the step is
+# bound by the host, and work put before a combine would only delay it.
+_SLACK_MIN_ROWS = env_int("HALO_EP_SLACK_MIN_ROWS", 8192)
+# What a combine takes with no rank to wait for, in ms: a constant and a share per received row (8x H200, NVLink:
+# 1.4 ms at 54k rows of 3,072, 2.2 at 100k).
+_COMBINE_BASE_MS = 0.4
+_COMBINE_MS_PER_ROW = 2.0e-5
+
+
+def _record_combine_wait(dispatcher, rows: int):
+    """Open a timing of this layer's forward combine when the expert-gradient queue will want it."""
+    if rows < _SLACK_MIN_ROWS or not EXPERT_GRAD_QUEUE.byte_budget or EXPERT_GRAD_QUEUE.fill <= 0.0:
+        dispatcher.combine_wait = None
+        return None
+    start = torch.cuda.Event(enable_timing=True)
+    start.record()
+    return start
+
+
+def _close_combine_wait(dispatcher, start, rows: int) -> None:
+    if start is None:
+        return
+    end = torch.cuda.Event(enable_timing=True)
+    end.record()
+    dispatcher.combine_wait = (start, end, rows)
+
+
+def _fill_combine_slack(dispatcher) -> None:
+    """Before a layer's backward combine: run queued expert gradients for as long as the layer's forward combine waited
+    on the busiest rank, which this one waits on again now. Every rank's forward ran the same combine, so each fills
+    only its own wait and none arrives later than the busiest."""
+    wait, dispatcher.combine_wait = getattr(dispatcher, "combine_wait", None), None
+    if wait is None or not EXPERT_GRAD_QUEUE.tasks:
+        return
+    start, end, rows = wait
+    if not end.query():
+        return
+    slack = start.elapsed_time(end) - (_COMBINE_BASE_MS + _COMBINE_MS_PER_ROW * rows)
+    EXPERT_GRAD_QUEUE.run_for(slack)
+
+
+def _mark_beside_transfer(rows: int):
+    """Before a backward transfer of ``rows`` received rows goes out: the queue's mark for the pieces that will run
+    beside it (:func:`_run_beside_transfer`), from the row count the combine waits are timed at; below it the step is
+    bound by the host."""
+    if rows < _SLACK_MIN_ROWS:
+        return None
+    return EXPERT_GRAD_QUEUE.mark_beside()
+
+
+def _run_beside_transfer(mark, rows: int) -> None:
+    """Once the transfer is out: queued expert weight-gradient pieces go to a side stream for about its span, where
+    the transfer's kernel leaves most of the device idle."""
+    if mark is not None:
+        EXPERT_GRAD_QUEUE.run_beside(_COMBINE_BASE_MS + _COMBINE_MS_PER_ROW * rows, mark)
+
+
 def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -> tuple[torch.Tensor, torch.Tensor]:
-    """The gradient of a dispatch: a combine over the layout cached on ``ctx.handle``. A rank that waited at the
-    layer's forward combine is early for this one too, and first runs the queued expert gradients that fit its wait
-    (``halo/distributed/expert_parallel/slack.py``)."""
+    """The gradient of a dispatch: a combine over the layout cached on ``ctx.handle``."""
     backend = ctx.dispatcher.backend
+    shadow_index = getattr(ctx.dispatcher, "shadow_index", None)
+    if shadow_index is not None:
+        # The layer's expert nodes are done: its shadow's gradients start back to their owners beside the rest of the
+        # backward (every rank reaches this point for every layer, in the same order).
+        shadow_experts().return_layer(shadow_index)
     # Rows already laid out at the wire's stride go as they are; any other gradient is packed first.
     wire_rows = backend.wire_rows_of(grad_recv_x)
     grad = grad_recv_x.contiguous() if wire_rows is None else wire_rows
-    fill_combine_slack(ctx.dispatcher)
+    _fill_combine_slack(ctx.dispatcher)
+    mark = _mark_beside_transfer(grad.shape[0])
     grad_x, grad_topk_weights = backend.dispatch_backward(grad, grad_recv_topk_weights, ctx.handle)
+    _run_beside_transfer(mark, grad.shape[0])
     if grad_x.dtype != ctx.input_dtype:
         grad_x = grad_x.to(ctx.input_dtype)
     return grad_x, grad_topk_weights
@@ -71,9 +132,13 @@ def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -
 
 def _combine_backward(ctx, grad_combined_x: torch.Tensor) -> torch.Tensor:
     """The gradient of a combine: a dispatch over the layout cached on ``ctx.handle``."""
+    grad_combined_x = grad_combined_x.contiguous()
+    rows = getattr(ctx, "wire_rows", 0)
+    mark = _mark_beside_transfer(rows)
     grad_x = ctx.dispatcher.backend.combine_backward(
-        grad_combined_x.contiguous(), ctx.handle, keep_wire_width=getattr(ctx, "wire_width_input", False)
+        grad_combined_x, ctx.handle, keep_wire_width=getattr(ctx, "wire_width_input", False)
     )
+    _run_beside_transfer(mark, rows)
     if grad_x.dtype != ctx.input_dtype:
         grad_x = grad_x.to(ctx.input_dtype)
     return grad_x
@@ -91,7 +156,6 @@ class DeepEPDispatchFunction(torch.autograd.Function):
         recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = dispatcher.backend.dispatch_forward(
             x, topk_idx, topk_weights
         )
-        record_routed_rows(dispatcher, sum(recv_counts), x.shape[0] * topk_idx.shape[-1])
         ctx.dispatcher = dispatcher
         ctx.handle = handle
         ctx.input_dtype = x.dtype
@@ -110,14 +174,15 @@ class DeepEPCombineFunction(torch.autograd.Function):
     def forward(ctx, x: torch.Tensor, topk_weights: torch.Tensor, handle: object, dispatcher):
         x = x.contiguous()
         topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
-        started = record_combine_wait(dispatcher, x.shape[0])
+        started = _record_combine_wait(dispatcher, x.shape[0])
         combined_x = dispatcher.backend.combine_forward(x, topk_weights, handle)
-        close_combine_wait(dispatcher, started, x.shape[0])
+        _close_combine_wait(dispatcher, started, x.shape[0])
         ctx.dispatcher = dispatcher
         ctx.handle = handle
         ctx.input_dtype = x.dtype
         # Rows handed over at the wire's width take their gradient back at that width.
         ctx.wire_width_input = x.shape[-1] != dispatcher.hidden_dim
+        ctx.wire_rows = x.shape[0]
         return combined_x
 
     @staticmethod

@@ -20,7 +20,8 @@ _SCAN_TILE = 2048
 # Local experts the padded expert count leaves room for beyond a rank's own. The kernels specialize on the padded count,
 # and an EP rank that takes a shadow expert (``shadow_experts.SHADOW_SLOTS``) sorts over one more than it owns: with the
 # room made up front both sorts are the same three kernels, where the shadow sort's first launch, on the step the
-# shadows start, otherwise compiled three more (each holds a 1,024-lane sort) on every rank.
+# shadows start, otherwise compiled three more (each holds a 1,024-lane sort) on every rank. (From the fleet's
+# j000122, agent-2.)
 _SPARE_EXPERT_SLOTS = env_int("HALO_ROUTE_SORT_SPARE_EXPERT_SLOTS", 1)
 RECEIVE_COUNTS_DISAGREE = "DeepEP receive counts disagree with the received expert ids"
 # At ep_size 1 no dispatch pads, so an id outside the local range came from the routing itself.

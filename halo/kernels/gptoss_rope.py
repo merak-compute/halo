@@ -5,7 +5,8 @@ Eager, with ``x1, x2`` the two halves of the head dim and every op rounding to t
 ``first = x1*cos - x2*sin`` and ``second = x2*cos + x1*sin`` (four products, a subtraction, an addition, a ``cat``),
 and on the way back ``dx1 = g1*cos + g2*sin`` and ``dx2 = g2*cos - g1*sin`` (four products and the two halves' sums,
 then the ``cat`` of the chunk's backward). The kernel does the same fp32 products and sums with the same roundings, so
-both directions return the eager bits, in one launch each per tensor.
+both directions return the eager bits, in one launch each instead of seven and ten per tensor (about 800 launches a
+step over gpt-oss-20b's 24 layers, each a host round trip on a host-bound step).
 
 The forward writes a contiguous ``[B, H, S, D]`` as the eager ``cat`` does. The backward writes the input's gradient in
 the input's own memory order (the projection's ``[B, S, H, D]`` rows, of which the rotary sees a transposed view), so
@@ -118,7 +119,7 @@ class _GptOssRope(torch.autograd.Function):
 def _dense_order(x: torch.Tensor) -> bool:
     """Whether ``x``'s strides are a permutation of a dense layout (no gaps, no overlap), so ``empty_strided`` with them
     allocates exactly its elements."""
-    sizes_strides = sorted(zip(x.stride(), x.shape, strict=True))
+    sizes_strides = sorted(zip(x.stride(), x.shape))
     expected = 1
     for stride, size in sizes_strides:
         if size != 1 and stride != expected:

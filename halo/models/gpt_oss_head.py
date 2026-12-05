@@ -1,51 +1,47 @@
-"""GptOss's output head with its training loss scored by :mod:`halo.kernels.head_ce_loss`.
+"""GptOss's causal-LM head with its training loss scored by :mod:`halo.kernels.head_ce_loss`.
 
-``GptOssForCausalLM.forward`` projects every position to the 201,088-token vocabulary in bf16, and its loss copies the
-plane to fp32 and runs a cross-entropy over it, ignored positions included; the SFT trainer then reads the plane twice
-more for the token accuracy and the entropy it logs. In a training forward with labels (and no ``shift_labels`` /
-``logits_to_keep`` to honour) the head is instead run by the fused loss over the supervised positions alone; the forward
-returns that loss with the router aux term its own forward adds, ``logits=None``, and the token accuracy and mean
-entropy the SFT trainer would have computed off the logits. Every other call runs the original forward unchanged.
-``HALO_GPT_OSS_FUSED_HEAD=0`` turns it off."""
+``GptOssForCausalLM.forward`` projects every position to the 201,088-token vocabulary in bf16, copies the plane to fp32
+and runs a cross-entropy over it, ignored positions included; the SFT trainer then reads the plane again for the token
+accuracy and the entropy it logs. In a training forward with labels (and no ``shift_labels`` / ``logits_to_keep`` to
+honour) the head is instead run by the fused head loss over the supervised positions alone: the forward returns that
+loss with the router aux term the family's own forward adds, ``logits=None``, and the token accuracy and mean entropy
+the trainer would have computed off the logits. Every other call runs the original forward unchanged.
+``HALO_FUSED_HEAD_LOSS=0`` turns it off."""
 
 from __future__ import annotations
 
 import functools
-import logging
 
 import torch
 import torch.nn as nn
 
-from halo.env import env_flag
-from halo.kernels.head_ce_loss import head_ce_loss, head_ce_loss_supported, warm_head_ce_kernels
+from halo.env import env_flag, fused_head_loss_enabled
+from halo.kernels.head_ce_loss import head_ce_loss, head_ce_loss_supported
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
-logger = logging.getLogger(__name__)
-
-_PATCHED_ATTR = "_halo_fused_head"
+_PATCHED_ATTR = "_halo_fused_head_loss"
 _CLASS_NAMES = ("GptOssForCausalLM",)
-
-
-def fused_head_enabled() -> bool:
-    return env_flag("HALO_GPT_OSS_FUSED_HEAD", True)
 
 
 def _head_serves(model: nn.Module, labels, kwargs: dict) -> bool:
     head = getattr(model, "lm_head", None)
     return (
-        fused_head_enabled()
+        fused_head_loss_enabled()
         and labels is not None
         and model.training
         and torch.is_grad_enabled()
         and labels.is_cuda
         and labels.dim() == 2
+        and labels.shape[1] > 1
         and kwargs.get("shift_labels") is None
         and kwargs.get("logits_to_keep", 0) in (0, None)
         and kwargs.get("return_dict", True) is not False
+        and not kwargs.get("output_hidden_states")
         and isinstance(head, nn.Linear)
         and type(head).forward is nn.Linear.forward
         and "forward" not in head.__dict__
         and head.bias is None
+        and head.weight.dtype in (torch.bfloat16, torch.float16)
     )
 
 
@@ -60,7 +56,8 @@ def _fused_forward(original):
         shifted[:, :-1] = labels[:, 1:]
         shifted = shifted.reshape(-1)
         rows = (shifted != LABEL_IGNORE_INDEX).nonzero().squeeze(1)
-        if rows.numel() == 0:
+        count = rows.numel()
+        if count == 0:
             return original(self, *args, **kwargs)
         targets = shifted.index_select(0, rows)
         head = self.lm_head
@@ -69,47 +66,45 @@ def _fused_forward(original):
         def score_hidden(hidden: torch.Tensor) -> torch.Tensor:
             weight = head.weight
             flat = hidden.reshape(-1, hidden.shape[-1])
-            if hidden.dim() != 3 or not head_ce_loss_supported(flat, weight):
-                return nn.functional.linear(hidden, weight)
-            loss_sum, predicted, entropy_sum = head_ce_loss(flat, weight, rows, targets)
+            if hidden.dim() != 3 or flat.shape[0] != shifted.shape[0] or not head_ce_loss_supported(flat, weight):
+                logits = nn.functional.linear(hidden, weight)
+                scored["logits"] = logits
+                return logits
+            loss_sum, predicted, entropy_sum = head_ce_loss(
+                flat.contiguous(), weight, None if count == flat.shape[0] else rows, targets
+            )
             scored.update(loss_sum=loss_sum, predicted=predicted, entropy_sum=entropy_sum)
-            # A one-column stand-in; the forward returns no logits.
+            # A one-column stand-in for the logits the original forward returns; this forward returns none.
             return hidden.new_zeros((*hidden.shape[:-1], 1))
 
         head.forward = score_hidden
         try:
-            # Without labels the original forward scores nothing and adds no aux term; both are done below.
             outputs = original(self, **{**kwargs, "labels": None})
         finally:
             del head.forward
-        aux_loss = outputs.get("aux_loss")
-        if not scored:
-            # The head ran eagerly (an unexpected dtype or layout): score its logits as the original forward does.
-            logits = outputs["logits"]
-            loss_kwargs = {key: value for key, value in kwargs.items() if key == "num_items_in_batch"}
-            loss = self.loss_function(logits, labels, self.vocab_size, **loss_kwargs)
-            if aux_loss is not None:
-                loss = loss + self.router_aux_loss_coef * aux_loss.to(loss.device)
-            fields = {key: value for key, value in outputs.items() if key != "loss"}
-            return type(outputs)(loss=loss, **fields)
-        tokens = rows.numel()
-        loss = scored["loss_sum"]
-        # As transformers' fixed_cross_entropy: the sum over the trainer's item count where it hands one, else the
-        # mean over this forward's supervised positions.
         num_items = kwargs.get("num_items_in_batch")
-        if num_items is None:
-            loss = loss / tokens
+        if "loss_sum" not in scored:
+            # The head ran eagerly (an unexpected dtype or layout): score its logits as the original forward does.
+            loss_kwargs = {} if num_items is None else {"num_items_in_batch": num_items}
+            loss = self.loss_function(scored["logits"], labels, self.vocab_size, **loss_kwargs)
+        elif num_items is None:
+            loss = scored["loss_sum"] / count
         else:
             if torch.is_tensor(num_items):
-                num_items = num_items.to(loss.device)
-            loss = loss / num_items
-        if aux_loss is not None:
+                num_items = num_items.to(scored["loss_sum"].device)
+            loss = scored["loss_sum"] / num_items
+        aux_loss = outputs.get("aux_loss")
+        if torch.is_tensor(aux_loss):
+            # As the family's own forward adds it to a labelled loss.
             loss = loss + self.router_aux_loss_coef * aux_loss.to(loss.device)
+        if "loss_sum" not in scored:
+            outputs["loss"] = loss
+            return outputs
         fields = {key: value for key, value in outputs.items() if key not in ("loss", "logits")}
         result = type(outputs)(loss=loss, **fields)
         with torch.no_grad():
-            result.token_accuracy = (scored["predicted"] == targets).sum().float() / tokens
-            result.token_entropy = scored["entropy_sum"].detach() / tokens
+            result.token_accuracy = (scored["predicted"] == targets).sum().float() / count
+            result.token_entropy = scored["entropy_sum"].detach() / count
         return result
 
     setattr(forward, _PATCHED_ATTR, True)
@@ -125,7 +120,7 @@ def _batched_load_balancing_loss(original):
     forward); its result is a sum over the layers of per-expert counts and probability sums, which one pass over the
     layers' rows stacked gives: the counts exactly, the probability sums to the fp32 order of summation, the
     gradient of every logit from the same expression. Layers of one shape, dtype and CUDA device only; anything else
-    runs the original."""
+    runs the original. (From the fleet's j000122, agent-2.)"""
 
     @functools.wraps(original)
     def load_balancing_loss_func(gate_logits, num_experts=None, top_k=2, attention_mask=None):
@@ -187,14 +182,3 @@ def install_gpt_oss_fused_head() -> None:
         if cls is None or getattr(cls.forward, _PATCHED_ATTR, False):
             continue
         cls.forward = _fused_forward(cls.forward)
-
-
-def warm_gpt_oss_head_kernels(model: nn.Module, *, dtype: torch.dtype) -> None:
-    """Compile the fused head's row kernels for a patched model, so no rank compiles them mid-step. Rank-local."""
-    if not fused_head_enabled() or not torch.cuda.is_available():
-        return
-    if not any(getattr(getattr(cls, "forward", None), _PATCHED_ATTR, False) for cls in type(model).__mro__):
-        return
-    if dtype not in (torch.bfloat16, torch.float16):
-        return
-    warm_head_ce_kernels(torch.device(f"cuda:{torch.cuda.current_device()}"), dtype)

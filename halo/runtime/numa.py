@@ -1,5 +1,6 @@
 """NUMA placement of a rank: its threads, and the memory it touches from then on, on the node its GPU hangs off, on
-physical cores no other rank of the host runs on. (Adapted from the Gemma 4 26B-A4B ep8 reference change.)
+physical cores no other rank of the host runs on. (From the fleet's j000081, agent-2, adapted there from the Gemma 4
+26B-A4B ep8 reference change.)
 
 A launcher starts every rank with the whole CPU set, so the scheduler places a rank's main and autograd threads on
 either socket, sometimes on the sibling hyperthread of another rank's busy thread, and the rank's host memory (first
