@@ -141,6 +141,15 @@ def inkling2_fused_enabled() -> bool:
     return env_flag("HALO_INKLING2_FUSED", True)
 
 
+def inkling2_fused_min_row() -> int:
+    """Row length (tokens) below which an Inkling-2-Mini call runs the family's stock forward instead of the fused
+    kernels (``halo/models/families/inkling2_loop_fused.py``), bit for bit as with ``HALO_INKLING2_FUSED=0``. On
+    rows this short the reference base is deterministic, so the kit's loss band has no width beyond its 5% floor, and a
+    few tokens of the model flip by about 10 nats on any rounding change (stock eager attention against stock Flex
+    does too): a fused call there can fail the kit with no fault of its own. 0 fuses every length."""
+    return env_non_negative_int("HALO_INKLING2_FUSED_MIN_ROW", 1024)
+
+
 def inkling2_fused_head_enabled() -> bool:
     """Whether Inkling-2-Mini's training forward scores its softcapped head through Liger's fused linear
     cross-entropy instead of materializing the fp32 ``[B, S, V]`` logits (``halo/models/families/inkling2_loop_fused.py``).

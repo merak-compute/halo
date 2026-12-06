@@ -28,6 +28,7 @@ from halo.env import (
     inkling2_cuda_graphs_enabled,
     inkling2_fused_enabled,
     inkling2_fused_head_enabled,
+    inkling2_fused_min_row,
     inkling2_lean_kept_calls_enabled,
     inkling2_moe_gather_enabled,
     inkling2_moe_tail_enabled,
@@ -60,6 +61,39 @@ _LOOP_PARAMS = (
     "cache_offset",
 )
 _PLAIN_PARAMS = ("hidden_states", "block_states", "attention_mask", "relative_distance", "conv_mask", "cache")
+
+# Whether the call running on this thread has rows shorter than inkling2_fused_min_row(): set by the head and by each
+# decoder-layer call (which a checkpoint's recompute calls again, on the backward's thread), read by every fused path.
+_ROW = threading.local()
+
+
+def _fused_on() -> bool:
+    """Whether a fused path may serve the current call: the kernels on, and its rows not below the stock length."""
+    return inkling2_fused_enabled() and not getattr(_ROW, "stock", False)
+
+
+class _row_scope:
+    """Marks the calls inside as running rows of ``length`` tokens (None: unknown, the enclosing scope stands)."""
+
+    def __init__(self, length):
+        self.stock = None if length is None else 0 < length < inkling2_fused_min_row()
+
+    def __enter__(self):
+        self.previous = getattr(_ROW, "stock", False)
+        if self.stock is not None:
+            _ROW.stock = self.stock
+        return self
+
+    def __exit__(self, *exc):
+        _ROW.stock = self.previous
+        return False
+
+
+def _row_length(tensor) -> int | None:
+    """The row length of a ``[B, S, ...]`` hidden state or ``[B, S]`` ids."""
+    if isinstance(tensor, torch.Tensor) and tensor.dim() >= 2:
+        return int(tensor.shape[1])
+    return None
 
 
 # The (text config, device) whose kernels are still to be compiled, and whether a warm-up was noted in this process.
@@ -1074,9 +1108,8 @@ def _covers(layer, bound: dict) -> bool:
 
 
 def _layer_forward(upstream, params: tuple[str, ...]):
-    @functools.wraps(upstream)
-    def forward(self, *args, **kwargs):
-        bound = _bind(params, args, kwargs) if inkling2_fused_enabled() else None
+    def call(self, *args, **kwargs):
+        bound = _bind(params, args, kwargs) if _fused_on() else None
         if bound is None or not _covers(self, bound):
             args, kwargs = _real_messages(args, kwargs)
             return upstream(self, *args, **kwargs)
@@ -1091,6 +1124,11 @@ def _layer_forward(upstream, params: tuple[str, ...]):
             position_ids,
             extra,
         )
+
+    @functools.wraps(upstream)
+    def forward(self, *args, **kwargs):
+        with _row_scope(_row_length(args[0] if args else kwargs.get("hidden_states"))):
+            return call(self, *args, **kwargs)
 
     setattr(forward, _MARK, True)
     return forward
@@ -1392,6 +1430,11 @@ def _planned_forward(inner):
         if not (self.gradient_checkpointing and self.training and torch.is_grad_enabled()):
             return inner(self, *args, **kwargs)
         hidden = args[0] if args else kwargs.get("hidden_states")
+        with _row_scope(_row_length(hidden)):
+            if not _fused_on():
+                # Rows below the stock length: every call checkpointed, as the family's own layers are.
+                args, kwargs = _real_messages(args, kwargs)
+                return self._gradient_checkpointing_func(functools.partial(inner, self, **kwargs), *args)
         if self.self_attn.layer_idx == 0 and isinstance(hidden, torch.Tensor):
             _PLAN.begin(self, hidden)
         index = _PLAN.calls
@@ -1437,7 +1480,7 @@ def _planned_forward(inner):
 
 def _residual_covers(module, block_states, partial) -> bool:
     return (
-        inkling2_fused_enabled()
+        _fused_on()
         and isinstance(partial, torch.Tensor)
         and partial.is_cuda
         and block_states.is_cuda
@@ -1506,7 +1549,7 @@ _LARGE_MOE_TOKENS = 1024
 def _tail_covers(layer, tokens: torch.Tensor, output_dtype, recv_counts) -> bool:
     """The frozen MoE tail's case: one process's grouped experts (no dispatch counts), bf16, no expert LoRA or
     low-precision path, the fused [gate | up] layout with Mini's softcapped SwiGLU and a frozen down projection."""
-    if not (inkling2_fused_enabled() and inkling2_moe_tail_enabled()):
+    if not (_fused_on() and inkling2_moe_tail_enabled()):
         return False
     if recv_counts is not None or getattr(layer, "ep_size", 1) > 1 or not getattr(layer, "_use_grouped_mm", False):
         return False
@@ -1529,7 +1572,7 @@ def _gathers_in_gemm(layer, tokens: torch.Tensor, experts: torch.Tensor, output_
     """Whether the grouped experts' one reader of the sorted rows is Halo's Triton [gate | up] GEMM (the conditions
     of ``_expert_base_proj``'s hook, known before the sort), which then gathers them itself: one process, the fused
     [gate | up] layout, no expert LoRA (its dropout reads the rows too) or low-precision path, a frozen bf16 bank."""
-    if not (inkling2_fused_enabled() and inkling2_expert_gemm_enabled() and inkling2_moe_gather_enabled()):
+    if not (_fused_on() and inkling2_expert_gemm_enabled() and inkling2_moe_gather_enabled()):
         return False
     if recv_counts is not None or getattr(layer, "ep_size", 1) > 1 or not getattr(layer, "_use_grouped_mm", False):
         return False
@@ -1556,7 +1599,7 @@ def _splits_gemm(layer, tokens: torch.Tensor, experts: torch.Tensor, output_dtyp
     """Whether the call's routed rows are sorted in the split order (large experts first) for its grouped GEMMs:
     one process, the fused [gate | up] layout over frozen bf16 banks with no expert LoRA or low-precision path, so
     every grouped GEMM of the call is ``_expert_base_proj``'s hook or the frozen tail, which know the order."""
-    if not inkling2_fused_enabled():
+    if not _fused_on():
         return False
     if recv_counts is not None or getattr(layer, "ep_size", 1) > 1 or not getattr(layer, "_use_grouped_mm", False):
         return False
@@ -1658,7 +1701,7 @@ def _expert_gemm_covers(self, x: torch.Tensor, weight, offs, out_dtype) -> bool:
     return (
         x.shape[0] <= _EXPERT_GEMM_MAX_ROWS
         and offs is not None
-        and inkling2_fused_enabled()
+        and _fused_on()
         and inkling2_expert_gemm_enabled()
         and getattr(self, "_lowp", None) is None
         and isinstance(weight, torch.Tensor)
@@ -1769,7 +1812,7 @@ def _install_router(ep_cls) -> None:
             and length >= _ROUTER_FAST_MIN_LENGTH
         )
         if not (
-            inkling2_fused_enabled()
+            _fused_on()
             and inkling2_sparse_router_enabled()
             and (fast or (torch.is_grad_enabled() and flat.requires_grad))
             and flat.is_cuda
@@ -1813,7 +1856,7 @@ def _install_glu(ep_cls) -> None:
     def _glu_combine_packed(self, gate_up):
         act = getattr(self, "act_fn", None)
         if (
-            inkling2_fused_enabled()
+            _fused_on()
             and isinstance(act, loop_modeling.Inkling2LoopSoftcappedSwiGLU)
             and gate_up.is_cuda
             and gate_up.dtype == torch.bfloat16
@@ -1828,7 +1871,8 @@ def _install_glu(ep_cls) -> None:
 def _head_covers(model, labels, logits_to_keep, pixel_values, kwargs) -> bool:
     head = getattr(model, "lm_head", None)
     return (
-        inkling2_fused_head_enabled()
+        _fused_on()
+        and inkling2_fused_head_enabled()
         and model.training
         and torch.is_grad_enabled()
         and labels is not None
@@ -1990,8 +2034,7 @@ def _head_forward(upstream):
     kernel), so neither the ``[B, S, V]`` logits nor their fp32 copies exist; the token accuracy comes with it. Every
     other call runs the model's own head."""
 
-    @functools.wraps(upstream)
-    def forward(self, input_ids=None, pixel_values=None, *args, **kwargs):
+    def call(self, input_ids=None, pixel_values=None, *args, **kwargs):
         labels = kwargs.get("labels")
         logits_to_keep = kwargs.get("logits_to_keep", 0)
         if args or not _head_covers(self, labels, logits_to_keep, pixel_values, kwargs):
@@ -2063,6 +2106,11 @@ def _head_forward(upstream):
             attentions=getattr(outputs, "attentions", None),
             router_logits=getattr(outputs, "router_logits", None),
         )
+
+    @functools.wraps(upstream)
+    def forward(self, input_ids=None, pixel_values=None, *args, **kwargs):
+        with _row_scope(_row_length(input_ids)):
+            return call(self, input_ids, pixel_values, *args, **kwargs)
 
     setattr(forward, _MARK, True)
     return forward
