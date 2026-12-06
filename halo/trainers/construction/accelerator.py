@@ -2,6 +2,7 @@
 
 import logging
 import os
+import sys
 
 import torch
 from accelerate import Accelerator
@@ -73,6 +74,11 @@ class AcceleratorMixin:
         return self.parallelism_config.needs_ep_layers and not self._accelerate_manages_wrap
 
     def create_accelerator_and_postprocess(self):
+        # The accelerator's set-up writes os.environ: no kernel warm-up thread may still be running (a C-level getenv
+        # racing the write reads freed memory). Only where the Inkling-2-Mini fused path was loaded at all.
+        fused = sys.modules.get("halo.models.families.inkling2_loop_fused")
+        if fused is not None:
+            fused.finish_inkling2_loop_fused_warm_up()
         if not self._needs_custom_accelerator():
             super().create_accelerator_and_postprocess()
             self._warn_knobs_unapplied_under_accelerate()

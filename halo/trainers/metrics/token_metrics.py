@@ -53,21 +53,40 @@ def count_attended_tokens(inputs: Mapping[str, torch.Tensor | Any]) -> torch.Ten
 
 
 class _TimedIterator:
-    """Reports the host seconds each ``next`` blocks, the end of an epoch included."""
+    """Reports the host seconds each ``next`` blocks, the end of an epoch included. :meth:`fetch_ahead` draws the
+    next item early and keeps it for that ``next`` (the same items in the same order; whatever the draw raised, the
+    end of the epoch included, is raised where the loop draws)."""
 
     def __init__(self, iterator: Iterator, report: Callable[[float], None]):
         self._iterator = iterator
         self._report = report
+        # ``(item,)`` or the exception the early draw raised.
+        self._ahead: tuple | Exception | None = None
 
     def __iter__(self):
         return self
 
-    def __next__(self):
+    def _draw(self):
         start = time.perf_counter()
         try:
             return next(self._iterator)
         finally:
             self._report(time.perf_counter() - start)
+
+    def __next__(self):
+        ahead, self._ahead = self._ahead, None
+        if ahead is None:
+            return self._draw()
+        if isinstance(ahead, Exception):
+            raise ahead
+        return ahead[0]
+
+    def fetch_ahead(self) -> None:
+        if self._ahead is None:
+            try:
+                self._ahead = (self._draw(),)
+            except Exception as error:  # noqa: BLE001 - raised by the ``next`` it stands for
+                self._ahead = error
 
 
 class TokenMetricsMixin:
@@ -94,8 +113,18 @@ class TokenMetricsMixin:
 
     def time_batch_fetches(self, epoch_iterator: Iterator) -> Iterator:
         """``epoch_iterator`` with each ``next`` timed into the step's data wait. Host clock only: a device sync would
-        hide the wait it measures."""
-        return _TimedIterator(epoch_iterator, self._add_data_wait)
+        hide the wait it measures. One wrapper per epoch iterator, so a batch fetched ahead stays with it."""
+        timed = self.__dict__.get("_timed_batches")
+        if timed is None or timed._iterator is not epoch_iterator:
+            timed = self._timed_batches = _TimedIterator(epoch_iterator, self._add_data_wait)
+        return timed
+
+    def fetch_next_batch_ahead(self) -> None:
+        """Draw the next step's first batch now, while the device runs the step just launched: drawn at the loop's
+        own ``next`` it is 0.3-0.5 ms of host time on a device the step's end has drained."""
+        timed = self.__dict__.get("_timed_batches")
+        if timed is not None:
+            timed.fetch_ahead()
 
     def _add_data_wait(self, seconds: float) -> None:
         self._data_wait_seconds += seconds

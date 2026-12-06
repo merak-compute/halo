@@ -11,7 +11,7 @@ tokens).
 Plain CUDA (no torch headers), one source per direction and query count, built by six ``nvcc`` processes at once and
 linked into a shared library called through ``ctypes``: the build starts in the background when the model's config is
 seen (:func:`start_build`), so it runs while the weights load (~10 s, done before they are), and
-:func:`finish_build` (at the first fused call) waits for it. The library is kept under /tmp by source hash for
+:func:`finish_build` (the kernel warm-up's start) waits for it. The library is kept under /tmp by source hash for
 later processes. Where nvcc, the build or the load fails, the Triton kernels serve."""
 
 from __future__ import annotations
@@ -877,7 +877,6 @@ def finish_build() -> None:
                     function.argtypes = argtypes
                     entries[(kind, 1, n)] = function
             _STATE["lib"] = entries
-            logger.info(f"Inkling-2-Mini CUDA block residual loaded ({len(entries)} kernels)")
         except Exception as error:  # noqa: BLE001 - any build problem keeps the Triton kernels
             logger.info(f"Inkling-2-Mini CUDA block residual unavailable: {type(error).__name__}: {str(error)[:300]}")
 

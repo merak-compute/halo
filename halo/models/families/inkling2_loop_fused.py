@@ -15,12 +15,14 @@ import logging
 import math
 import sys
 import threading
+import time
 
 import torch
 import torch.nn.functional as F
 import transformers.models.inkling2_loop.modeling_inkling2_loop as loop_modeling
 
 from halo.env import (
+    inkling2_attention_stash_enabled,
     inkling2_band_attention_enabled,
     inkling2_checkpoint_plan_enabled,
     inkling2_cuda_graphs_enabled,
@@ -31,8 +33,10 @@ from halo.env import (
     inkling2_moe_gather_enabled,
     inkling2_moe_tail_enabled,
     inkling2_expert_gemm_enabled,
+    inkling2_fast_router_enabled,
     inkling2_padded_head_enabled,
     inkling2_read_norm_enabled,
+    inkling2_table_cross_entropy_enabled,
     inkling2_router_top_k_enabled,
     inkling2_sparse_router_enabled,
 )
@@ -92,22 +96,32 @@ def _row_length(tensor) -> int | None:
     return None
 
 
-# The (text config, device) whose CUDA block residual build is still to be waited for, and whether one was noted in
-# this process.
+# The (text config, device) whose kernels are still to be compiled, and whether a warm-up was noted in this process.
 _WARM_PENDING: list[tuple] = []
 _WARM_NOTED: list[bool] = []
 
 
 def finish_inkling2_loop_fused_warm_up() -> None:
-    """Wait for the CUDA block residual's library, built in the background since the config was seen, and load it.
-    Called by the first fused call (:func:`_kernels`, on the main thread). The fused Triton kernels compile at their
-    first call: the time before the measured steps is not scored."""
+    """Compile the fused kernels now, on threads this one starts and waits for. The compiles must not overlap a
+    write to ``os.environ`` by the main thread (a C-level ``getenv`` racing it reads freed memory: three slow-tier
+    launches segfaulted so), and the model load and the accelerator's set-up both write it; with the main thread
+    waiting here, nothing does. Called before the trainer builds its accelerator, and by the first fused call. The
+    time before the measured steps is not scored, so nothing is gained by overlapping the load."""
     if not _WARM_PENDING:
         return
-    _WARM_PENDING.pop()
+    text, device = _WARM_PENDING.pop()
     from halo.kernels import inkling2_br_cuda  # noqa: PLC0415
 
+    # The CUDA block residual's library, built in the background since the config was seen.
     inkling2_br_cuda.finish_build()
+    threads = [
+        threading.Thread(target=_warm, args=(jobs, device), daemon=True, name="inkling2-fused-warm-up")
+        for jobs in _warm_jobs(text, device)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
 
 
 def _kernels():
@@ -118,9 +132,234 @@ def _kernels():
     return inkling2_loop_fused
 
 
+def _warm_jobs(text, device: torch.device) -> list:
+    """Every kernel variant a forward and backward of Inkling-2-Mini launches, once, on 64 tokens of zeros: the same
+    dtypes, layouts and integer divisibilities as a run whose token counts are multiples of 16."""
+    from halo.kernels import inkling2_loop_fused as k  # noqa: PLC0415
+
+    hidden = text.hidden_size
+    width = text.moe_intermediate_size
+    heads, kv_heads, head_dim = text.num_attention_heads, text.num_key_value_heads, text.head_dim
+    d_rel = text.d_rel
+    conv_k = text.conv_kernel_size
+    sconv_k = getattr(text, "sconv_kernel_size", conv_k)
+    tokens = 64
+    bf16, fp32 = torch.bfloat16, torch.float32
+
+    def z(*shape, dtype=bf16, grad=True):
+        return torch.zeros(shape, device=device, dtype=dtype, requires_grad=grad)
+
+    def run(out, inputs):
+        # The node's own backward, on this thread: its kernels are all the warm-up is after, the autograd engine
+        # would run it on its device thread (one for every warm-up thread), and no backward of the warm-up then
+        # runs there while the main thread sets the run up.
+        out.grad_fn.apply(torch.zeros_like(out))
+
+    def swiglu():
+        gu = z(tokens, 2 * width)
+        run(k.softcapped_swiglu_packed(gu, text.mlp_gate_softcap, text.mlp_up_softcap), [gu])
+        # The router's backward over the selected experts.
+        experts = getattr(text, "num_experts", None) or 128
+        flat = z(tokens, hidden)
+        logits = k.router_logits(flat, z(experts, hidden, dtype=fp32, grad=False))
+        logits.grad_fn.indices = torch.zeros((tokens, text.num_experts_per_tok), device=device, dtype=torch.int64)
+        run(logits, [flat])
+        # The tensor-core logits of the steps above 4,096 tokens (both tiles).
+        for large in (False, True):
+            k.router_fast(flat.detach(), z(experts, hidden, dtype=fp32, grad=False), large)
+
+    def residuals():
+        combos = [(0, True, 1, fp32)]
+        for n in range(1, 5):
+            combos += [(n, False, 1, bf16), (n, False, 1, fp32), (n, False, 3, bf16), (n, True, 1, fp32)]
+        for n, extra, queries, partial_dtype in combos:
+            blocks = z(1, tokens, n, hidden)
+            ext = z(1, tokens, hidden) if extra else None
+            partial = z(1, tokens, hidden, dtype=partial_dtype)
+            out = k.block_residual(blocks, ext, partial, z(queries, hidden, grad=False), 1e-6)
+            run(out, [t for t in (blocks, ext, partial) if t is not None])
+        # The message read: one finished block of a three-block stack, against the previous pass's hidden state.
+        stack = z(1, tokens, 3, hidden)
+        partial = z(1, tokens, hidden)
+        run(k.block_residual(stack[..., 2:, :], None, partial, z(4, hidden, grad=False), 1e-6), [stack, partial])
+
+    def convolutions():
+        weight = z(hidden, conv_k, grad=False)
+        x, add, residual = z(1, tokens, hidden), z(1, tokens, hidden), z(1, tokens, hidden, dtype=fp32)
+        run(k.conv_residual_fp32(x, weight, add), [x, add])
+        run(k.conv_residual_fp32(x, weight, None), [x])
+        run(k.conv_residual_out(x, weight, residual), [x, residual])
+        normed = z(1, tokens, hidden, dtype=fp32)
+        run(k.rms_norm_cast(normed, z(hidden, grad=False), 1e-6, bf16), [normed])
+        run(k.rms_norm_cast(normed, z(hidden, grad=False), 1e-6, bf16, "out"), [normed])
+
+    def head_norms():
+        position_scale = torch.ones(tokens, device=device, dtype=fp32)
+        for dim in (head_dim, d_rel):
+            x = z(1, tokens, heads * dim)
+            scale = z(heads, dim, grad=False)
+            run(k.head_norm(x, heads, k.NORM_L2_CLIP, scale=scale, threshold=1.0), [x])
+            run(k.head_norm(x, heads, k.NORM_L2_CLIP, scale=scale, position_scale=position_scale, threshold=1.0), [x])
+            run(k.head_norm(x, heads, k.NORM_L2_CLIP, scale=scale, threshold=1.0, from_out=True), [x])
+        weight = z(kv_heads * head_dim, sconv_k, grad=False)
+        x = z(1, tokens, kv_heads * head_dim)
+        for from_out in (False, True):
+            run(k.head_norm(x, kv_heads, k.NORM_L2_CLIP, conv_weight=weight, threshold=1.0, from_out=from_out), [x])
+            run(k.head_norm(x, kv_heads, k.NORM_RMS, conv_weight=weight, eps=1e-6, from_out=from_out), [x])
+        static = z(sconv_k, kv_heads * head_dim, grad=False)
+        dynamic = z(1, tokens, kv_heads * sconv_k)
+        for norm, kwargs in ((k.NORM_L2_CLIP, {"threshold": 1.0}), (k.NORM_RMS, {"eps": 1e-6})):
+            out = k.head_norm(x, kv_heads, norm, conv_weight=static, dynamic_weight=dynamic, **kwargs)
+            run(out, [x, dynamic])
+
+    def gates():
+        attn, gate = z(1, tokens, heads * head_dim), z(1, tokens, heads * head_dim)
+        run(k.gated_output(attn, gate), [attn, gate])
+        hidden_states = z(1, tokens, hidden, dtype=fp32)
+        messages = z(1, tokens, 4, hidden, dtype=fp32)
+        run(k.message_norm_cat(hidden_states, messages.select(-2, 1), 1e-6, bf16), [hidden_states, messages])
+        projected = z(1, tokens, 2 * hidden)
+        out = k.message_combine(projected, hidden_states, messages.select(-2, 1))
+        run(out, [projected, hidden_states, messages])
+        # The one-node gate the layers run (its fused backward kernel).
+        down, stacked = z(64, 2 * hidden, grad=False), z(2 * hidden, 64, grad=False)
+        weight = z(hidden, grad=False)
+        for relaxed in (False, True):
+            gate_args = (hidden_states, messages.select(-2, 1), down, stacked, weight, 1e-6, 1e-6, bf16)
+            run(k.message_gate_norm(*gate_args, relaxed=relaxed), [])
+        # Two gates of one hidden row: the second's backward adds the first's gradient in its kernel.
+        sink = k.RowSink()
+        pair = [k.message_gate_norm(*gate_args, relaxed=True, h_sink=sink) for _ in range(2)]
+        run(pair[1], [])
+        run(pair[0], [])
+
+    def band():
+        if not inkling2_band_attention_enabled():
+            return
+        from halo.kernels.inkling2_band_attention import band_attention  # noqa: PLC0415
+
+        extent = text.rel_extent
+        # One length per forward tile config (at most LARGE_TOKENS tokens, and above it with the far part).
+        for length, full in ((extent, False), (extent + 128, False), (extent + 128, True)):
+            if full and not _fa3_available():
+                continue
+            q = z(1, length, heads, head_dim)
+            k_, v_ = z(1, length, kv_heads, head_dim), z(1, length, kv_heads, head_dim)
+            rel_states, sinks = z(1, length, heads, d_rel), z(1, length, heads)
+            proj = z(d_rel, extent, grad=False)
+            out = band_attention(q, k_, v_, rel_states, proj, sinks, head_dim**-0.5, extent, full)
+            run(out, [q, k_, v_, rel_states, sinks])
+
+    def moe_tail():
+        if not inkling2_moe_tail_enabled():
+            return
+        from halo.kernels.moe_permute import build_inv_map  # noqa: PLC0415
+
+        top_k, rows_per_token = text.num_experts_per_tok, tokens
+        routed = rows_per_token * top_k
+        gate_up = z(routed, 2 * width)
+        down = z(2, width, hidden, grad=False)
+        offs = torch.tensor([routed // 2, routed], device=device, dtype=torch.int32)
+        weights = z(routed)
+        sorted_token_idx = torch.arange(routed, device=device) % rows_per_token
+        inv_map = build_inv_map(sorted_token_idx, rows_per_token, top_k)
+        out = k.frozen_moe_tail(
+            gate_up, down, offs, weights, sorted_token_idx, inv_map, text.mlp_gate_softcap, text.mlp_up_softcap
+        )
+        run(out, [gate_up, weights])
+        from halo.kernels.moe_permute import gather_rows  # noqa: PLC0415
+
+        gather_rows(torch.zeros(rows_per_token, hidden, device=device, dtype=bf16), sorted_token_idx)
+
+    def expert_gemm():
+        if not inkling2_expert_gemm_enabled():
+            return
+        from halo.kernels import inkling2_expert_gemm as eg  # noqa: PLC0415
+
+        # One binary per kernel serves every K, N divisible by 16 (the expert count is compiled in).
+        experts = getattr(text, "num_experts", None) or getattr(text, "n_routed_experts", None) or 128
+        weight = torch.zeros((experts, 128, 256), device=device, dtype=bf16)
+        offs = torch.arange(1, experts + 1, device=device, dtype=torch.int32)
+        eg.gmm(torch.zeros((experts, 128), device=device, dtype=bf16), weight, offs)
+        eg.gmm(torch.zeros((experts, 128), device=device, dtype=bf16), weight, offs, index=torch.arange(experts, device=device))
+        eg.gmm_t(torch.zeros((experts, 256), device=device, dtype=bf16), weight, offs)
+        wide = torch.zeros((experts, 256, 256), device=device, dtype=bf16)
+        eg.gmm_t(torch.zeros((experts, 256), device=device, dtype=bf16), wide, offs, eg.BWD_CONFIG_WIDE)
+        eg.gmm_t(torch.zeros((experts, 256), device=device, dtype=bf16), weight, offs, eg.BWD_CONFIG_SMALL)
+
+    def head():
+        if not inkling2_fused_head_enabled():
+            return
+        _install_flce_backward_without_sync()
+        import liger_kernel.ops.fused_linear_cross_entropy as flce  # noqa: PLC0415
+
+        grad = torch.zeros(tokens, hidden, device=device, dtype=bf16)
+        flce.fused_linear_cross_entropy_backward(torch.ones((), device=device), grad, None, None)
+
+    def relaxed_read(queries, n, extra, partial_dtype, added, summed):
+        """One block-residual backward variant of the steps above _EXACT_MAX_TOKENS: split rows for several queries,
+        a linked gradient ``added`` in the kernel, the block states' gradient ``summed`` onto a sink's."""
+        ext = z(1, tokens, hidden) if extra else None
+        link = [torch.zeros(tokens, hidden, device=device, dtype=bf16)] if added else None
+        sink = k.GradSink().register()
+        if summed:
+            sink.register().buffer = torch.zeros(1, tokens, n, hidden, device=device, dtype=bf16)
+        partial = z(1, tokens, hidden, dtype=partial_dtype)
+        query = z(queries, hidden, grad=False)
+        out = k.block_residual(z(1, tokens, n, hidden), ext, partial, query, 1e-6, link, queries > 1, sink, True)
+        rows = out if queries > 1 else (out,)
+        rows[0].grad_fn.apply(*[torch.zeros_like(row) for row in rows])
+
+    def relaxed_inputs():
+        # The attention input's reads: one query (sliding) with and without the linked hidden-state gradient, three
+        # (full); and the message reads' four.
+        for n in (2, 4):
+            for summed in (False, True):
+                relaxed_read(1, n, False, bf16, False, summed)
+                relaxed_read(1, n, False, bf16, True, summed)
+                relaxed_read(3, n, False, bf16, True, summed)
+        for summed in (False, True):
+            relaxed_read(4, 2, False, bf16, False, summed)
+
+    def relaxed_mlp():
+        # The MLP input's reads, with the linked residual gradient.
+        for n in (2, 4):
+            for extra in (False, True):
+                for summed in (False, True):
+                    relaxed_read(1, n, extra, fp32, True, summed)
+
+    # One group a thread. The jobs of a group share kernel functions; of the groups only the first and the last two
+    # do (other variants of the block-residual backward kernel). Timed with three threads running together: residuals
+    # 11.7 s, band 5.8, convolutions 4.6, head_norms 4.0, the rest ~1 each; the weights load in ~18 s.
+    return [
+        [residuals],
+        [convolutions, head_norms, gates],
+        [band, expert_gemm, swiglu, moe_tail, head],
+        [relaxed_inputs],
+        [relaxed_mlp],
+    ]
+
+
+def _warm(jobs: list, device: torch.device) -> None:
+    started = time.perf_counter()
+    try:
+        with torch.cuda.device(device):
+            for job in jobs:
+                try:
+                    job()
+                except Exception as error:  # noqa: BLE001 - a failed warm-up leaves the compile to the first call
+                    logger.info(f"Inkling-2-Mini fused warm-up: {job.__name__} raised {type(error).__name__}: {error}")
+            torch.cuda.synchronize(device)
+    except Exception as error:  # noqa: BLE001 - as above
+        logger.info(f"Inkling-2-Mini fused warm-up skipped: {type(error).__name__}: {error}")
+        return
+    names = ", ".join(job.__name__ for job in jobs)
+    logger.info(f"Inkling-2-Mini fused kernels ({names}) compiled in {time.perf_counter() - started:.1f} s")
+
+
 def start_inkling2_loop_fused_warm_up(config) -> None:
-    """Start the CUDA block residual's build for an Inkling-2-Mini config on CUDA, once per process;
-    :func:`finish_inkling2_loop_fused_warm_up` waits for it."""
+    """Note an Inkling-2-Mini config on CUDA whose fused kernels to compile, once per process;
+    :func:`finish_inkling2_loop_fused_warm_up` compiles them (five threads, ~13 s; one thread took 24 s)."""
     if _WARM_NOTED or not inkling2_fused_enabled() or not torch.cuda.is_available():
         return
     text = config.get_text_config() if hasattr(config, "get_text_config") else config
@@ -560,6 +799,10 @@ def _attention(attn, q_in, k_in, v_in, attention_mask, position_ids, extra, hold
     if _band_covers(attn, query, attention_mask, rel.proj.shape[-1]):
         from halo.kernels.inkling2_band_attention import band_attention  # noqa: PLC0415
 
+        # A checkpointed call's recompute takes the attention output its first pass left in the call's recompute
+        # scope instead of running the attention again; the backward reads it as it would the recomputed one.
+        scope = active_recompute_scope() if inkling2_attention_stash_enabled() else None
+        stash = scope.slot(attn, "band_attention") if scope is not None and scope.grad_enabled else None
         out = band_attention(
             query,
             key_states.transpose(1, 2),
@@ -570,6 +813,7 @@ def _attention(attn, q_in, k_in, v_in, attention_mask, position_ids, extra, hold
             attn.scaling,
             rel.rel_extent,
             full,
+            stash,
             hold,
         )
         out = out.reshape(batch, length, -1)
@@ -808,6 +1052,7 @@ def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, p
             block_states, extra_block, residual, mlp_input.query, post_norm.weight, post_norm.variance_epsilon, dtype,
             mlp_input.norm.eps, link=link, sink=mlp_sink,
         )
+        _ROUTE_SHAPE[0] = (hidden_states.shape[0], hidden_states.shape[1])
         moe_out = layer.mlp(moe_in)
         return k.conv_residual_out(moe_out, _conv_weight(layer.post_mlp_convolution), residual, link)
     mlp_h = _only_row(k.block_residual(*mlp_args, link=link, sink=mlp_sink, relaxed=relaxed))
@@ -825,6 +1070,7 @@ def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, p
         )
     else:
         moe_in = _norm_cast(layer.post_attention_layernorm, mlp_h, dtype, row(mlp_lazy, 0), norm_out)
+    _ROUTE_SHAPE[0] = (hidden_states.shape[0], hidden_states.shape[1])
     moe_out = layer.mlp(moe_in)
     return k.conv_residual_out(moe_out, _conv_weight(layer.post_mlp_convolution), residual, link)
 
@@ -1428,6 +1674,7 @@ def _install_moe_tail(ep_cls) -> None:
         )
         with torch.amp.autocast("cuda", dtype=output_dtype):
             gate_up = self._expert_base_proj(sorted_tokens, "gate_up_proj", offs, output_dtype)
+        stash = None
         act = self.act_fn
         return _kernels().frozen_moe_tail(
             gate_up.contiguous(),
@@ -1438,6 +1685,7 @@ def _install_moe_tail(ep_cls) -> None:
             inv_map,
             act.gate_softcap.softcap,
             act.up_softcap.softcap,
+            stash,
         )
 
     setattr(_compute_experts_grouped, _MARK, True)
@@ -1551,11 +1799,22 @@ def _install_router(ep_cls) -> None:
         # these logits, so their gradient is zero at every other expert.
         gate = getattr(self, "gate", None)
         weight = getattr(gate, "weight", None)
+        # Above ROUTER_FAST_MIN_TOKENS the node's tensor-core logits serve every call, with a graph or not: a
+        # checkpointed call's first pass and its recompute route alike (agent-1, j000260). Only for rows longer than
+        # _ROUTER_FAST_MIN_LENGTH: at 1024x16 these logits raised the losses of steps 5-8 by 1-2% (0.9848 against
+        # 0.9749 over steps 2-8), where 2048x8, 4096x5, 8192x1/2 and 16384x1 moved by 0.1%.
+        batch, length = _ROUTE_SHAPE[0]
+        fast = (
+            inkling2_fast_router_enabled()
+            and flat.dim() == 2
+            and flat.shape[0] > _kernels().ROUTER_FAST_MIN_TOKENS
+            and batch * length == flat.shape[0]
+            and length >= _ROUTER_FAST_MIN_LENGTH
+        )
         if not (
             _fused_on()
             and inkling2_sparse_router_enabled()
-            and torch.is_grad_enabled()
-            and flat.requires_grad
+            and (fast or (torch.is_grad_enabled() and flat.requires_grad))
             and flat.is_cuda
             and flat.dim() == 2
             and isinstance(weight, torch.Tensor)
@@ -1565,7 +1824,7 @@ def _install_router(ep_cls) -> None:
             and type(self)._router_logits is _ROUTER_LOGITS[0]
         ):
             return upstream(self, flat, **kwargs)
-        logits = _kernels().router_logits(flat, weight)
+        logits = _kernels().router_logits(flat, weight, fast)
         indices, weights = _route_tokens(self, logits)
         if logits.grad_fn is not None and indices.dim() == 2:
             logits.grad_fn.indices = indices
@@ -1581,6 +1840,10 @@ def _install_router(ep_cls) -> None:
 # The ``_router_logits`` the node above stands for (``F.linear(flat.float(), gate.weight.float())``): a subclass that
 # overrides it keeps its own.
 _ROUTER_LOGITS: list = [None]
+# (batch, length) of the fused decoder call whose MLP is running (set by _fused_layer), and the row length from which
+# its router may take the tensor-core logits.
+_ROUTE_SHAPE: list = [(0, 0)]
+_ROUTER_FAST_MIN_LENGTH = 2048
 _ROUTE_ATTR = "_halo_route"
 
 
@@ -1819,6 +2082,7 @@ def _head_forward(upstream):
                 labels,
                 text.final_logit_softcapping,
                 targets=targets,
+                table=inkling2_table_cross_entropy_enabled(),
             )
         else:
             result = LigerForCausalLMLoss(

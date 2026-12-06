@@ -123,6 +123,18 @@ def weight_sync_gather_ahead() -> int:
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
 
 
+def batch_fetch_ahead_enabled() -> bool:
+    """Whether a trainer draws the next optimizer step's first batch once the current step's last backward is
+    launched (the same batches in the same order), instead of between the steps, where the device waits for it."""
+    return env_flag("HALO_BATCH_FETCH_AHEAD", True)
+
+
+def deferred_progress_enabled() -> bool:
+    """Whether transformers' progress bar updates and writes its log line while the device runs the next step
+    (the same output, a fraction of a step later), instead of between the steps."""
+    return env_flag("HALO_DEFERRED_PROGRESS", True)
+
+
 def inkling2_fused_enabled() -> bool:
     """Whether Inkling-2-Mini's decoder layers run their per-token elementwise chains as the fused kernels of
     ``halo/kernels/inkling2_loop_fused.py`` (``halo/models/families/inkling2_loop_fused.py``)."""
@@ -152,6 +164,12 @@ def inkling2_band_attention_enabled() -> bool:
     return env_flag("HALO_INKLING2_BAND_ATTENTION", True)
 
 
+def inkling2_attention_stash_enabled() -> bool:
+    """Whether a checkpointed Inkling-2-Mini call's recompute reuses the banded attention output (and log-normalizer)
+    its first pass computed, held in the call's recompute scope, instead of running the attention kernels again."""
+    return env_flag("HALO_INKLING2_ATTENTION_STASH", True)
+
+
 def inkling2_moe_tail_enabled() -> bool:
     """Whether Inkling-2-Mini's grouped experts over frozen banks run SwiGLU, down projection and weighted combine as one
     autograd node holding only the [gate | up] projection (not the down projection's output too), in the calls that
@@ -170,6 +188,20 @@ def inkling2_sparse_router_enabled() -> bool:
     """Whether the backward of Inkling-2-Mini's router logits adds each token's top-k weight rows, in the order the
     dense fp32 GEMM over all experts meets them (the logits' gradient is zero at the others): the same bits."""
     return env_flag("HALO_INKLING2_SPARSE_ROUTER", True)
+
+
+def inkling2_fast_router_enabled() -> bool:
+    """Whether, above 4096 tokens a step, Inkling-2-Mini's fp32 router logits run on the tensor cores (bf16 input
+    times the fp32 weight split into two bf16 parts, fp32 accumulation) instead of the fp32 GEMM on the input's fp32
+    copy (``halo/kernels/inkling2_loop_fused.py``)."""
+    return env_flag("HALO_INKLING2_FAST_ROUTER", False)
+
+
+def inkling2_table_cross_entropy_enabled() -> bool:
+    """Whether, above 1,024 tokens a step, Inkling-2-Mini's padded head runs its softcapped cross-entropy in Halo's
+    kernel (vector loads and stores, the softcap and the exponential from a table over the bf16 values) instead of
+    Liger's (``halo/kernels/inkling2_padded_head.py``)."""
+    return env_flag("HALO_INKLING2_TABLE_CROSS_ENTROPY", True)
 
 
 def inkling2_br_cuda_enabled() -> bool:
