@@ -50,6 +50,7 @@ from halo.kernels.seeded_dropout import (
     seeded_dropouts,
 )
 from halo.kernels.seeded_swiglu import can_fuse_lora_swiglu, lora_swiglu_dropout_, swiglu_backward_, swiglu_dropout
+from halo.models.attention.selection import flash_attention_deterministic
 
 logger = logging.getLogger(__name__)
 
@@ -359,7 +360,8 @@ def _attention_pass(state: _LayerState, run: BlockRun, hidden, cos, sin, kwargs:
     token_major = fa3 is not None
     if token_major:
         # FlashAttention 3 on the token-major [B, S, heads, head_dim] views, the span transformers' wrapper attends:
-        # causal, and (window - 1) tokens back on a sliding layer.
+        # causal, and (window - 1) tokens back on a sliding layer; deterministic where the run asks for it, as that
+        # wrapper reads FLASH_ATTENTION_DETERMINISTIC.
         q = q.view(batch, length, -1, head_dim)
         k = k.view(batch, length, -1, head_dim)
         v = v.view(batch, length, -1, head_dim)
@@ -367,7 +369,10 @@ def _attention_pass(state: _LayerState, run: BlockRun, hidden, cos, sin, kwargs:
         window_size = (window - 1, window - 1) if window is not None and length > window else (-1, -1)
         with torch.enable_grad():
             q_leaf, k_leaf, v_leaf = (tensor.detach().requires_grad_(True) for tensor in (q, k, v))
-            out = fa3(q_leaf, k_leaf, v_leaf, softmax_scale=attention.scaling, causal=True, window_size=window_size)
+            out = fa3(
+                q_leaf, k_leaf, v_leaf, softmax_scale=attention.scaling, causal=True, window_size=window_size,
+                deterministic=flash_attention_deterministic(),
+            )
             if isinstance(out, tuple):
                 out = out[0]
     else:
