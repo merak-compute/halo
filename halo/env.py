@@ -123,6 +123,10 @@ def weight_sync_gather_ahead() -> int:
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
 
 
+# Rows shorter than this skip the lean step's Glimmer blocks (:func:`lean_step_blocks_min_row_length`).
+BLOCKS_MIN_ROW_LENGTH = 1024
+
+
 def lean_step_enabled() -> bool:
     """Whether a one-GPU SFT run takes the lean step (``halo/trainers/lean_sft_step.py``) where it applies."""
     return env_flag("HALO_LEAN_STEP", True)
@@ -143,6 +147,14 @@ def lean_step_blocks_enabled() -> bool:
     """Whether the lean step runs a decoder layer it recognizes as two hand-written blocks
     (``halo/models/lean_glimmer_blocks.py``), each keeping or recomputing its own activations."""
     return env_flag("HALO_LEAN_STEP_BLOCKS", True)
+
+
+def lean_step_blocks_min_row_length() -> int:
+    """The shortest row the lean step runs through the Glimmer blocks: a batch of shorter rows runs the decoder layers'
+    own forward (PEFT's LoRA layers, whose dropouts draw torch's masks as the stock step does). The blocks' seeded
+    masks are a different sample from torch's, and on rows this short one fixed sample moves the mean loss past the
+    kit's tolerance. ``0`` runs every row through the blocks."""
+    return env_non_negative_int("HALO_LEAN_STEP_BLOCKS_MIN_ROW", BLOCKS_MIN_ROW_LENGTH)
 
 
 def lean_step_fa3_enabled() -> bool:

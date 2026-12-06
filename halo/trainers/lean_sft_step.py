@@ -33,6 +33,7 @@ from peft.tuners.tuners_utils import BaseTunerLayer
 
 from halo.env import (
     lean_step_blocks_enabled,
+    lean_step_blocks_min_row_length,
     lean_step_budget_fraction,
     lean_step_defer_log_enabled,
     lean_step_deferred_clip_enabled,
@@ -440,6 +441,9 @@ class LeanSFTStep:
         self._text_entry = self._resolve_text_entry()
         self._blocks = install_lean_blocks(self._layers) if lean_step_blocks_enabled() else None
         self._block_run: BlockRun | None = None
+        self._blocks_min_row = lean_step_blocks_min_row_length()
+        # Whether the batch in hand runs through the blocks: its rows are at least ``_blocks_min_row`` long.
+        self._blocks_live = self._blocks is not None
         if self._blocks is not None:
             generator = torch.Generator().manual_seed(int(trainer.args.seed))
             seed = torch.randint(0, 2**31 - 1, (1,), dtype=torch.int64, generator=generator)
@@ -616,7 +620,8 @@ class LeanSFTStep:
             param.grad = None
 
     def _step(self, trainer, model, raw_inputs, num_items_in_batch) -> torch.Tensor | None:
-        if self._blocks is None or not model.training or not all(layer.training for layer in self._layers):
+        self._blocks_live = self._blocks is not None and raw_inputs["input_ids"].shape[-1] >= self._blocks_min_row
+        if not self._blocks_live or not model.training or not all(layer.training for layer in self._layers):
             model.train()
         if callable(getattr(trainer.optimizer, "train", None)):
             trainer.optimizer.train()
@@ -631,7 +636,7 @@ class LeanSFTStep:
         launched = len(bounds) == 1 and self._launch_captured_forward(backbone_inputs)
         groups, trained = _shifted_targets(host_labels, labels.device, bounds)
         if trained == 0:
-            if launched and self._block_run is not None:
+            if launched and self._blocks_live:
                 self._block_run.seed.sub_(1)
             return None
         inv_denominator = self._inv_loss_denominator(trainer, num_items_in_batch, trained, input_ids.device)
@@ -719,7 +724,7 @@ class LeanSFTStep:
 
     def _decoder_hidden(self, backbone_inputs: dict, plan: _Plan) -> torch.Tensor:
         layers = self._layers
-        if self._blocks is not None:
+        if self._blocks_live:
             run = self._block_run
             run.keep(plan.kept_attention, plan.kept_mlp)
             run.offloader = None
@@ -767,7 +772,7 @@ class LeanSFTStep:
 
     def _eager_step(self, backbone_inputs, targets, inv_denominator, plan: _Plan) -> _HeadSums:
         hidden = self._decoder_hidden(backbone_inputs, plan)
-        run = self._block_run
+        run = self._block_run if self._blocks_live else None
         if run is not None and run.offloader is not None:
             # The last offloaded layer's set comes back while the head runs.
             run.offloader.prefetch(len(self._layers) - 1 - plan.kept_mlp)
@@ -791,7 +796,7 @@ class LeanSFTStep:
         layers = self._layers
         checkpointed = _Plan(free_layers=0, graphs=False)
         if not layers or not all(layer.gradient_checkpointing for layer in layers):
-            plan = checkpointed if self._blocks is None or any(layer.gradient_checkpointing for layer in layers) else (
+            plan = checkpointed if not self._blocks_live or any(layer.gradient_checkpointing for layer in layers) else (
                 self._unchecked_plan()
             )
             self._remember_plan(key, plan)
@@ -799,7 +804,7 @@ class LeanSFTStep:
         gc.collect()
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
-        if self._blocks is not None:
+        if self._blocks_live:
             run = self._block_run
             run.attention_bytes = run.mlp_bytes = 0
             self._start_offload_pool(backbone_inputs["input_ids"].numel())
@@ -811,7 +816,13 @@ class LeanSFTStep:
             sums = self._eager_step(backbone_inputs, targets, inv_denominator, checkpointed)
         finally:
             probe.close()
-        self._remember_plan(key, self._resolve_plan(trainer, probe))
+        plan = self._resolve_plan(trainer, probe)
+        if self._blocks is not None and not self._blocks_live:
+            # Rows too short for the blocks: their LoRA dropouts draw from torch's generator, so a capture would be
+            # refused (:meth:`_draws_seeded_masks_only`) and graphs turned off for the run's longer shapes as well.
+            # This shape runs eagerly instead.
+            plan = _Plan(free_layers=plan.free_layers, graphs=False)
+        self._remember_plan(key, plan)
         return sums
 
     def _budget(self, fraction: float) -> int:
@@ -997,7 +1008,7 @@ class LeanSFTStep:
         return self._eager_step(backbone_inputs, targets, inv_denominator, self._unchecked_plan())
 
     def _draws_seeded_masks_only(self) -> bool:
-        if self._blocks is None or self._block_run is None:
+        if not self._blocks_live or self._block_run is None:
             return False
         owned = set()
         for layer in self._layers:
@@ -1025,7 +1036,7 @@ class LeanSFTStep:
         )
 
     def _unchecked_hidden(self, backbone_inputs: dict) -> torch.Tensor:
-        if self._blocks is not None:
+        if self._blocks_live:
             return self._decoder_hidden(backbone_inputs, self._unchecked_plan())
         flags = [layer.gradient_checkpointing for layer in self._layers]
         for layer in self._layers:
