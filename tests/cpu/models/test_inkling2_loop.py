@@ -35,6 +35,7 @@ from halo.models.families.inkling2 import (
     _router_forward,
     apply_inkling2_patches,
 )
+from halo.models.families.inkling2_loop_fused import _MARK as _FUSED_MARK
 from halo.models.introspection.loops import layer_passes, parameter_calls
 from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP, find_moe_family_spec
 from halo.models.mtp.spec import require_mtp_head_spec
@@ -81,10 +82,20 @@ def test_the_family_claims_minis_spellings_and_block():
     assert not INKLING2_LOOP.supports_routing_replay
 
 
+def _below_fused(forward):
+    """``forward`` beneath the fused wrappers ``apply_inkling2_patches`` puts over the family's patches when
+    ``HALO_INKLING2_FUSED`` is on (each keeps the forward it wraps as ``__wrapped__``)."""
+    while getattr(forward, _FUSED_MARK, False):
+        forward = forward.__wrapped__
+    return forward
+
+
 def test_the_patches_reach_minis_copies():
     assert loop_modeling.Inkling2LoopTopKRouter.forward is _router_forward
-    assert loop_modeling.Inkling2LoopBlockAttentionResidual.forward is _block_attention_residual_forward
-    assert loop_modeling.Inkling2LoopMessageAttentionResidual.forward is _message_attention_residual_forward
+    block = loop_modeling.Inkling2LoopBlockAttentionResidual.forward
+    message = loop_modeling.Inkling2LoopMessageAttentionResidual.forward
+    assert _below_fused(block) is _block_attention_residual_forward
+    assert _below_fused(message) is _message_attention_residual_forward
     assert loop_modeling.get_relative_distance is not UPSTREAM_LOOP_GET_RELATIVE_DISTANCE
 
 
