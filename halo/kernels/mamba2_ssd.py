@@ -15,6 +15,8 @@ PyTorch ops, so autograd carries their gradients back to ``dt`` and ``A``.
 
 from __future__ import annotations
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
@@ -53,6 +55,15 @@ _STATE_STAGES = 2
 
 def _stages(value) -> dict:
     return {} if value is None else {"num_stages": value}
+
+
+@functools.cache
+def _flat_scalar_sum(device_index: int) -> bool:
+    """Blackwell (sm_100+): Triton 3.6's ``TritonNvidiaGPUOptimizeTMemLayoutsPass`` aborts on nested 2D->1D->0D
+    reductions over TMEM-derived tensors (``SliceEncodingAttr`` requires parent rank >= 2). Single 2D->0D sums avoid
+    the crash on sm_100+ while leaving Hopper (sm_90) PTX/cubin bit-identical; on sm_100+ the fp32 reduction order of
+    those three scalar sums differs by rounding only."""
+    return torch.cuda.get_device_capability(device_index)[0] >= 10
 
 
 # torch's softplus threshold (beta 1): above it the input passes through.
@@ -221,7 +232,7 @@ def _dstate_pass_bwd(
     DY, Cm, ACS, SEG, ST, DECAY, DST, DDEC, T, Tp, nc,
     s_cb, s_ct, s_cg, s_cn,
     H: tl.constexpr, G: tl.constexpr, P: tl.constexpr, N: tl.constexpr, Q: tl.constexpr, BN: tl.constexpr,
-    PREC: tl.constexpr,
+    PREC: tl.constexpr, FLAT_SCALAR_SUM: tl.constexpr = False,
 ):  # fmt: skip
     """:func:`_dstate_local_bwd` and :func:`_state_pass_bwd` in one pass, last chunk first, per head and block of
     state dims: each chunk's slot takes the gradient of the state leaving it, ``DDEC`` [b, chunks, H, N // BN] this
@@ -252,7 +263,10 @@ def _dstate_pass_bwd(
         state = tl.load(ST + slot)
         d = tl.load(DECAY + (b * nc + c) * H + h)
         tl.store(DST + slot, carry)
-        tl.store(DDEC + ((b * nc + c) * H + h) * nblk + nb, tl.sum(tl.sum(carry * state, axis=1), axis=0))
+        if FLAT_SCALAR_SUM:
+            tl.store(DDEC + ((b * nc + c) * H + h) * nblk + nb, tl.sum(carry * state))
+        else:
+            tl.store(DDEC + ((b * nc + c) * H + h) * nblk + nb, tl.sum(tl.sum(carry * state, axis=1), axis=0))
         carry = local + d * carry
 
 
@@ -361,6 +375,7 @@ def _chunk_bwd_x(
     DX, DDT, DACS, DD, T, Tp, nc,
     s_xb, s_xt, s_xh, s_xp, s_bb, s_bt, s_bg, s_bn,
     H: tl.constexpr, G: tl.constexpr, P: tl.constexpr, N: tl.constexpr, Q: tl.constexpr, PREC: tl.constexpr,
+    FLAT_SCALAR_SUM: tl.constexpr = False,
 ):  # fmt: skip
     """Per chunk and head: the gradients of ``x``, of ``dt`` where it scales a token's input, the chunk's share of
     ``D``'s, and of ``acs`` all but the term the state entering the chunk adds, which ``_chunk_bwd_bc`` writes from
@@ -402,11 +417,17 @@ def _chunk_bwd_x(
     dacs = tl.sum(wm, axis=1) - tl.sum(wm, axis=0)
     u = dt * w2 * xv
     dacs = dacs - u
-    dacs = dacs + tl.where(q == Q - 1, tl.sum(u, axis=0), 0.0)
+    if FLAT_SCALAR_SUM:
+        dacs = dacs + tl.where(q == Q - 1, tl.sum((dt * w2)[:, None] * x * v), 0.0)
+    else:
+        dacs = dacs + tl.where(q == Q - 1, tl.sum(u, axis=0), 0.0)
     tl.store(DX + ((b * T + t[:, None]) * H + h) * P + p[None, :], dx.to(DX.dtype.element_ty), mask=valid[:, None])
     tl.store(DDT + (b * T + t) * H + h, ddt, mask=valid)
     tl.store(DACS + (b * Tp + t) * H + h, dacs)
-    tl.store(DD + (b * nc + c) * H + h, tl.sum(tl.sum(dy * x, axis=1), axis=0))
+    if FLAT_SCALAR_SUM:
+        tl.store(DD + (b * nc + c) * H + h, tl.sum(dy * x))
+    else:
+        tl.store(DD + (b * nc + c) * H + h, tl.sum(tl.sum(dy * x, axis=1), axis=0))
 
 
 @triton.jit(do_not_specialize=["nbatch"])
@@ -617,6 +638,7 @@ def _scan_backward(dy, x, dt, acs, decay, B, C, D, seg, cb, states):
     padded = acs.shape[1]
     chunks = padded // CHUNK
     prec = _backward_precision()
+    flat_sum = _flat_scalar_sum(x.device.index if x.device.index is not None else torch.cuda.current_device())
     dy = dy.contiguous().float()
     dstates = torch.empty_like(states)
     if _FUSED_STATE_BWD:
@@ -624,8 +646,8 @@ def _scan_backward(dy, x, dt, acs, decay, B, C, D, seg, cb, states):
         ddecay = torch.empty(batch, chunks, heads, state // block_n, device=x.device, dtype=torch.float32)
         _dstate_pass_bwd[(batch * heads, state // block_n)](
             dy, C, acs, seg, states, decay, dstates, ddecay, length, padded, chunks, *C.stride(),
-            H=heads, G=groups, P=head_dim, N=state, Q=CHUNK, BN=block_n, PREC=prec, num_warps=_STATE_WARPS,
-            **_stages(_STATE_STAGES),
+            H=heads, G=groups, P=head_dim, N=state, Q=CHUNK, BN=block_n, PREC=prec, FLAT_SCALAR_SUM=flat_sum,
+            num_warps=_STATE_WARPS, **_stages(_STATE_STAGES),
         )  # fmt: skip
     else:
         _dstate_local_bwd[(chunks, batch * heads)](
@@ -645,7 +667,8 @@ def _scan_backward(dy, x, dt, acs, decay, B, C, D, seg, cb, states):
     _chunk_bwd_x[(chunks, batch * heads)](
         x, dy, B, cb, dt, acs, seg, dstates, D, dx, ddt, dacs, dd, length, padded, chunks,
         *x.stride(), *B.stride(),
-        H=heads, G=groups, P=head_dim, N=state, Q=CHUNK, PREC=prec, num_warps=_X_WARPS, **_stages(_X_STAGES),
+        H=heads, G=groups, P=head_dim, N=state, Q=CHUNK, PREC=prec, FLAT_SCALAR_SUM=flat_sum,
+        num_warps=_X_WARPS, **_stages(_X_STAGES),
     )  # fmt: skip
     db = torch.empty(B.shape, device=x.device, dtype=B.dtype)
     dc = torch.empty(C.shape, device=x.device, dtype=C.dtype)
