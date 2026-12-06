@@ -151,6 +151,20 @@ def gc_freeze_after_first_step() -> bool:
     return env_flag("HALO_GC_FREEZE_AFTER_FIRST_STEP", True)
 
 
+# Row length below which Gemma 4 per-call custom kernels (FA2 sliding window, fused softcap head, exact RoPE, MLP
+# overlap) step aside for the stock paths. Gemma 4's scaling=1.0 QK-normed sliding attention plus 128-expert MoE
+# routing makes short rows (<1024 tokens) highly sensitive to attention/head rounding (pure stock eager misses step-2
+# loss_band at 128x1/1000x1 and misses check_loss_mean by -2.74% at 64x1 against stock Flex/SDPA). From 1024 tokens
+# up, all custom paths stay active unchanged.
+GEMMA4_SHORT_ROW_MIN_SEQ = 1024
+
+
+def gemma4_short_row_min_seq() -> int:
+    """Minimum per-row sequence length for Gemma 4's per-call custom kernels (``HALO_GEMMA4_SHORT_ROW_MIN_SEQ``,
+    default ``1024``). Shorter rows run the stock paths so short-sequence checks match base; ``0`` disables the gate."""
+    return env_non_negative_int("HALO_GEMMA4_SHORT_ROW_MIN_SEQ", GEMMA4_SHORT_ROW_MIN_SEQ)
+
+
 def ep_defer_reserve() -> bool:
     """Whether the deferred weight gradients' byte budget is reserved in the device allocator once, at the first step
     that defers (``halo/trainers/distributed_trainer.py``); ``HALO_EP_DEFER_RESERVE=0`` lets the pool grow as steps

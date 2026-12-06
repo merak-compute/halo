@@ -15,7 +15,7 @@ import logging
 import torch
 import torch.nn as nn
 
-from halo.env import env_flag
+from halo.env import env_flag, gemma4_short_row_min_seq
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.softcap_head_loss import softcap_head_loss, warm_softcap_head_kernels
 
@@ -44,6 +44,7 @@ def _head_serves(model: nn.Module, labels, kwargs: dict) -> bool:
         and torch.is_grad_enabled()
         and labels.is_cuda
         and labels.dim() == 2
+        and labels.shape[1] >= gemma4_short_row_min_seq()
         and kwargs.get("num_items_in_batch") is None
         and kwargs.get("shift_labels") is None
         and kwargs.get("logits_to_keep", 0) in (0, None)

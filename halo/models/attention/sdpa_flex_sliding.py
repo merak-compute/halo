@@ -10,7 +10,7 @@ from torch.nn.attention.flex_attention import BlockMask, flex_attention
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, sdpa_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
-from halo.env import env_flag, env_int
+from halo.env import env_flag, env_int, env_non_negative_int, gemma4_short_row_min_seq
 from halo.hardware import is_blackwell_gpu
 from halo.kernels.flash_window_attention import (
     FLASH_WINDOW_MAX_HEAD_DIM,
@@ -426,7 +426,13 @@ def _wide_causal_serves(
     """Whether a wide-head call past the matmul budget is plain causal self-attention (no mask, or a boolean mask that
     is one causal document per row), which :func:`wide_causal_attention` serves in place of mem-efficient SDPA."""
     causal = getattr(module, "is_causal", False) if is_causal is None else is_causal
-    if not (causal and wide_causal_enabled() and query.shape[-1] > FLASH_MAX_HEAD_DIM and query.shape[-2] > 1):
+    if not (
+        causal
+        and wide_causal_enabled()
+        and query.shape[-1] > FLASH_MAX_HEAD_DIM
+        and query.shape[-2] > 1
+        and query.shape[-2] >= gemma4_short_row_min_seq()
+    ):
         return False
     if not wide_causal_supported(*to_autocast_dtype(query, key, value)):
         return False
@@ -445,6 +451,15 @@ def _wide_causal_serves(
 
 def flash_window_enabled() -> bool:
     return env_flag("HALO_FLASH_WINDOW_ATTENTION", True)
+
+
+def flash_window_min_seq() -> int:
+    """Minimum per-row sequence length for FlashAttention-2 sliding-window attention (``HALO_FLASH_WINDOW_MIN_SEQ``,
+    defaulting to :func:`gemma4_short_row_min_seq` = 1024). Below this threshold each call falls back to the stock
+    ``sdpa_flex_sliding`` path (mem-efficient SDPA / FlexAttention) because short Gemma 4 rows are sensitive to
+    attention-kernel rounding (pure stock eager fails step-2 ``loss_band`` at 128x1/1000x1 and ``loss_mean`` at 64x1);
+    at ``>= 1024`` tokens per row, FA2 stays active unchanged."""
+    return env_non_negative_int("HALO_FLASH_WINDOW_MIN_SEQ", gemma4_short_row_min_seq())
 
 
 # On a sliding mask: the window it was found to be a plain causal window of on every row, or 0 for none.
@@ -489,6 +504,7 @@ def _flash_window_serves(
         and flash_window_available()
         and not torch.are_deterministic_algorithms_enabled()
         and query.shape[-2] > 1
+        and query.shape[-2] >= flash_window_min_seq()
     ):
         return False
     if not flash_window_supported(*to_autocast_dtype(query, key, value)):
@@ -624,6 +640,7 @@ def resolve_flex_sliding_attn_implementation(model_config, attn_implementation: 
 
 def _flash_window_takes_every_call(calls: set[AttentionCall]) -> bool:
     """Whether every masked call FlexAttention would compile for is a sliding window FlashAttention-2 serves."""
+    min_seq = flash_window_min_seq()
     return (
         flash_window_enabled()
         and env_flag("HALO_FLEX_SKIP_WHEN_FLASH", True)
@@ -631,6 +648,7 @@ def _flash_window_takes_every_call(calls: set[AttentionCall]) -> bool:
         and not torch.are_deterministic_algorithms_enabled()
         and all(
             call.window
+            and min_seq <= max(call.window, _TILE)
             and call.softcap is None
             and call.head_dim == call.v_head_dim
             and call.head_dim <= FLASH_WINDOW_MAX_HEAD_DIM

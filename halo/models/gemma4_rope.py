@@ -7,7 +7,7 @@ import functools
 
 import torch
 
-from halo.env import env_flag
+from halo.env import env_flag, gemma4_short_row_min_seq
 from halo.kernels.rope_exact import exact_rope, exact_rope_supported
 
 _PATCHED_ATTR = "_halo_exact_rope"
@@ -20,7 +20,12 @@ def exact_rope_enabled() -> bool:
 def _wrap(original):
     @functools.wraps(original)
     def apply_rotary_pos_emb(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, unsqueeze_dim: int = 1):
-        if exact_rope_enabled() and exact_rope_supported(x, cos, sin, unsqueeze_dim):
+        if (
+            exact_rope_enabled()
+            and x.dim() == 4
+            and x.shape[1] >= gemma4_short_row_min_seq()
+            and exact_rope_supported(x, cos, sin, unsqueeze_dim)
+        ):
             return exact_rope(x, cos, sin)
         return original(x, cos, sin, unsqueeze_dim)
 

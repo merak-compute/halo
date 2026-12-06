@@ -14,7 +14,7 @@ import functools
 
 import torch
 
-from halo.env import env_flag, env_int
+from halo.env import env_flag, env_int, gemma4_short_row_min_seq
 
 _PATCHED_ATTR = "_halo_mlp_overlap"
 _side_streams: dict[int, torch.cuda.Stream] = {}
@@ -79,6 +79,7 @@ def _overlapped_forward(original):
             or not hidden_states.is_cuda
             or not gemma4_mlp_overlap_enabled()
             or hidden_states.shape[:-1].numel() < gemma4_mlp_overlap_min_tokens()
+            or (hidden_states.dim() >= 3 and hidden_states.shape[-2] < gemma4_short_row_min_seq())
             or torch.cuda.is_current_stream_capturing()
         ):
             return original(
