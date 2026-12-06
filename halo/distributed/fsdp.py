@@ -25,6 +25,7 @@ from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
 from halo.env import env_int
+from halo.models.gemma4_overlap import wait_mlp_overlap_stream
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
@@ -326,6 +327,22 @@ def _agree_grad_presence_before_reducing(module: nn.Module) -> None:
     group.post_backward = agreeing_post_backward
 
 
+def _wait_mlp_overlap_before_reducing(module: nn.Module) -> None:
+    """Make the current stream wait on any Gemma 4 MLP overlap side stream before ``module``'s FSDP2 group
+    reduces, accumulates, or reshards, so dense MLP weight gradients written on the side stream are visible before
+    FSDP2 reads or frees them."""
+    group = module._get_fsdp_state()._fsdp_param_group if isinstance(module, FSDPModule) else None
+    if group is None:
+        return
+    post_backward = group.post_backward
+
+    def synced_post_backward(*unused) -> None:
+        wait_mlp_overlap_stream(group.device)
+        post_backward(*unused)
+
+    group.post_backward = synced_post_backward
+
+
 def apply_fsdp2_per_layer(
     model: nn.Module,
     dp_mesh: DeviceMesh,
@@ -388,7 +405,9 @@ def apply_fsdp2_per_layer(
                 split_off += [type(module).__name__ for module in splits[index]]
                 for module in splits[index]:
                     _shard(module, reserved=root_reserved)
+                    _wait_mlp_overlap_before_reducing(module)
             _shard(*unit_layers, reserved=root_reserved)
+            _wait_mlp_overlap_before_reducing(unit_layers[0])
             if len(unit_layers) > 1:
                 _install_unit_hooks(unit_layers)
             for index in unit:
