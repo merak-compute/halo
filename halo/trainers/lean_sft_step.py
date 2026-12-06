@@ -93,6 +93,11 @@ _MAX_CAPTURES = 6
 _MIN_GRADIENT_COSINE = 0.999
 _MAX_GRADIENT_NORM_RATIO = 1.02
 _MAX_LOSS_DEVIATION = 1e-4
+# Where two eager passes over the same batch differ by themselves (a backend whose backward is not deterministic), a
+# capture is held to these instead: the backend's own noise, up to about 2% in norm at 1024 tokens with FA4 on a B200,
+# fits well inside, and a capture that reads or writes the wrong buffer misses by far more.
+_MIN_NOISY_GRADIENT_COSINE = 0.995
+_MAX_NOISY_GRADIENT_NORM_RATIO = 1.05
 
 
 @dataclass(frozen=True)
@@ -1101,45 +1106,86 @@ class LeanSFTStep:
         )
         return captured, sums
 
-    def _disagreement_with_eager(self, captured, backbone_inputs, targets, inv_denominator, sums, same_masks=False):
+    def _eager_reference(self, captured, backbone_inputs, targets, inv_denominator, same_masks: bool):
+        """One eager pass over the batch the capture took: its head sums and its gradients for the captured params."""
         if same_masks:
             hidden = self._decoder_hidden(backbone_inputs, _Plan(free_layers=0, graphs=False))
         else:
             hidden = self._unchecked_hidden(backbone_inputs)
         grad_hidden = torch.zeros_like(hidden)
-        reference_sums = self._head(hidden, targets, inv_denominator, grad_hidden)
-        reference_grads = torch.autograd.grad([hidden], captured.params, [grad_hidden], allow_unused=True)
-        device = hidden.device
+        sums = self._head(hidden, targets, inv_denominator, grad_hidden)
+        grads = torch.autograd.grad([hidden], captured.params, [grad_hidden], allow_unused=True)
+        return sums, grads
+
+    @staticmethod
+    def _gradient_agreement(grads, reference_grads, nll, reference_nll, device):
+        """``(cosine, norm ratio, loss deviation)`` of ``grads`` against ``reference_grads``, or a reason they can't
+        be compared."""
         dot = torch.zeros((), device=device, dtype=torch.float64)
-        captured_sq = torch.zeros((), device=device, dtype=torch.float64)
+        grads_sq = torch.zeros((), device=device, dtype=torch.float64)
         reference_sq = torch.zeros((), device=device, dtype=torch.float64)
         unmatched = 0
-        for grad, reference in zip(captured.grads, reference_grads, strict=True):
+        for grad, reference in zip(grads, reference_grads, strict=True):
             if grad is None or reference is None:
                 unmatched += (grad is None) != (reference is None)
                 continue
             grad64, reference64 = grad.double().flatten(), reference.double().flatten()
             dot += torch.dot(grad64, reference64)
-            captured_sq += torch.dot(grad64, grad64)
+            grads_sq += torch.dot(grad64, grad64)
             reference_sq += torch.dot(reference64, reference64)
-        dot, captured_sq, reference_sq, nll, reference_nll = torch.stack(
-            [dot, captured_sq, reference_sq, sums.nll, reference_sums.nll]
+        dot, grads_sq, reference_sq, nll, reference_nll = torch.stack(
+            [dot, grads_sq, reference_sq, nll, reference_nll]
         ).tolist()
         if unmatched:
             return f"{unmatched} parameters take a gradient in only one of the capture and the eager pass"
-        if not all(math.isfinite(value) for value in (dot, captured_sq, reference_sq, nll, reference_nll)):
+        if not all(math.isfinite(value) for value in (dot, grads_sq, reference_sq, nll, reference_nll)):
             return "the capture or the eager pass gave a non-finite loss or gradient"
-        if captured_sq <= 0 or reference_sq <= 0:
+        if grads_sq <= 0 or reference_sq <= 0:
             return "the capture or the eager pass gave a zero gradient"
-        cosine = dot / math.sqrt(captured_sq * reference_sq)
-        norm_ratio = math.sqrt(captured_sq / reference_sq)
+        cosine = dot / math.sqrt(grads_sq * reference_sq)
+        norm_ratio = math.sqrt(grads_sq / reference_sq)
         loss_deviation = abs(nll - reference_nll) / max(abs(reference_nll), 1e-12)
-        verdict = f"gradient cosine {cosine:.6f}, norm ratio {norm_ratio:.5f}, loss deviation {loss_deviation:.2e}"
-        agrees = (
-            cosine >= _MIN_GRADIENT_COSINE
-            and 1 / _MAX_GRADIENT_NORM_RATIO <= norm_ratio <= _MAX_GRADIENT_NORM_RATIO
-            and loss_deviation <= _MAX_LOSS_DEVIATION
+        return cosine, norm_ratio, loss_deviation
+
+    def _disagreement_with_eager(self, captured, backbone_inputs, targets, inv_denominator, sums, same_masks=False):
+        """Why the captured step can't stand in for the eager one, or ``None``. A capture within the fixed tolerances
+        passes. One outside them gets a second eager pass over the same batch and masks: if the two eager passes differ
+        by themselves, the backend's backward is not deterministic (FA4 accumulates dQ with atomics unless
+        FLASH_ATTENTION_DETERMINISTIC=1), and the capture is held to :data:`_MIN_NOISY_GRADIENT_COSINE` and
+        :data:`_MAX_NOISY_GRADIENT_NORM_RATIO` instead. Where they agree to the bit the fixed tolerances stand. The
+        loss, a forward value, is held to its fixed tolerance either way."""
+        reference_sums, reference_grads = self._eager_reference(
+            captured, backbone_inputs, targets, inv_denominator, same_masks
         )
+        device = reference_sums.nll.device
+        measured = self._gradient_agreement(captured.grads, reference_grads, sums.nll, reference_sums.nll, device)
+        if isinstance(measured, str):
+            return measured
+        cosine, norm_ratio, loss_deviation = measured
+        verdict = f"gradient cosine {cosine:.6f}, norm ratio {norm_ratio:.5f}, loss deviation {loss_deviation:.2e}"
+        min_cosine, max_ratio = _MIN_GRADIENT_COSINE, _MAX_GRADIENT_NORM_RATIO
+        within = cosine >= min_cosine and 1 / max_ratio <= norm_ratio <= max_ratio
+        if not within and loss_deviation <= _MAX_LOSS_DEVIATION:
+            second_sums, second_grads = self._eager_reference(
+                captured, backbone_inputs, targets, inv_denominator, same_masks
+            )
+            noise = self._gradient_agreement(
+                second_grads, reference_grads, second_sums.nll, reference_sums.nll, device
+            )
+            identical = all(
+                (grad is None and reference is None)
+                or (grad is not None and reference is not None and torch.equal(grad, reference))
+                for grad, reference in zip(second_grads, reference_grads, strict=True)
+            )
+            del second_grads
+            if not isinstance(noise, str) and not identical:
+                min_cosine, max_ratio = _MIN_NOISY_GRADIENT_COSINE, _MAX_NOISY_GRADIENT_NORM_RATIO
+                verdict += (
+                    f"; two eager passes differ by themselves (cosine {noise[0]:.6f}, norm ratio {noise[1]:.5f}), so "
+                    f"the capture is held to cosine {min_cosine}, norm ratio {max_ratio}"
+                )
+                within = cosine >= min_cosine and 1 / max_ratio <= norm_ratio <= max_ratio
+        agrees = within and loss_deviation <= _MAX_LOSS_DEVIATION
         masks = "the same masks" if same_masks else "dropout off"
         if is_global_main_process():
             logger.info(f"Lean SFT step: CUDA graphs against an eager pass over the same batch, {masks}: {verdict}.")
