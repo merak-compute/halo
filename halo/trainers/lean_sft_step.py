@@ -70,6 +70,10 @@ _BACKBONE_KEYS = frozenset({"input_ids", "cu_seq_lens_q", "cu_seq_lens_k", "max_
 _BATCH_KEYS = _BACKBONE_KEYS | {"labels", "attention_mask"}
 # bf16 head outputs of one chunk; the chunk's working set is about twice this.
 _HEAD_CHUNK_BYTES = 1 << 30
+# The blocks' dropout seed: one key per (optimizer step, micro-batch, row group), within 31 bits.
+_SEED_RANGE = 1 << 31
+_SEEDS_PER_MICRO_BATCH = 1 << 8
+_SEEDS_PER_STEP = 1 << 16
 # Leading rows of the first chunk the fused head kernel is checked on.
 _FUSED_CHECK_ROWS = 64
 # Left free beside a captured shape's two activation sets (the graphs' pool and the eager pass that checks them).
@@ -447,6 +451,8 @@ class LeanSFTStep:
         if self._blocks is not None:
             generator = torch.Generator().manual_seed(int(trainer.args.seed))
             seed = torch.randint(0, 2**31 - 1, (1,), dtype=torch.int64, generator=generator)
+            self._seed_origin = int(seed.item())
+            self._seed_step = self._seed_micro = -1
             self._block_run = BlockRun(seed.to(head_weight.device), len(self._layers))
             if is_global_main_process():
                 logger.info(
@@ -633,18 +639,19 @@ class LeanSFTStep:
         backbone_inputs = {name: value for name, value in inputs.items() if name in _BACKBONE_KEYS}
         bounds = self._row_groups(backbone_inputs)
         host_labels = labels.detach().to("cpu")
+        self._advance_micro_batch(trainer)
+        self._set_seed(0)
         launched = len(bounds) == 1 and self._launch_captured_forward(backbone_inputs)
         groups, trained = _shifted_targets(host_labels, labels.device, bounds)
         if trained == 0:
-            if launched and self._blocks_live:
-                self._block_run.seed.sub_(1)
             return None
         inv_denominator = self._inv_loss_denominator(trainer, num_items_in_batch, trained, input_ids.device)
 
         nll = entropy = correct = None
-        for (start, stop), targets in zip(bounds, groups, strict=True):
+        for group, ((start, stop), targets) in enumerate(zip(bounds, groups, strict=True)):
             if targets is None:
                 continue
+            self._set_seed(group)
             group_inputs = backbone_inputs if len(bounds) == 1 else self._group_inputs(input_ids, start, stop)
             sums = self._group_step(
                 trainer, group_inputs, targets, inv_denominator, graphs=len(bounds) == 1, launched=launched
@@ -656,6 +663,24 @@ class LeanSFTStep:
 
         self._pending_sums.append((torch.stack((correct.to(torch.float64), entropy)), trained, input_ids.numel()))
         return (nll * inv_denominator).to(torch.float32)
+
+    def _advance_micro_batch(self, trainer) -> None:
+        """Count this call's place in its optimizer step: the blocks' dropout seed is a function of the optimizer
+        step, the micro-batch within it and the row group, never of how many decoder passes ran before (a capture's
+        check or a refused capture runs extra ones), so every launch of a run draws the same masks."""
+        if self._block_run is None:
+            return
+        step = int(trainer.state.global_step)
+        self._seed_micro = self._seed_micro + 1 if step == self._seed_step else 0
+        self._seed_step = step
+
+    def _set_seed(self, group: int) -> None:
+        """Point the blocks' device seed at this optimizer step's micro-batch and row group (a stream-ordered fill a
+        captured graph reads at replay; kept under 2**31 so the dropouts' salts above bit 32 stay apart)."""
+        if self._block_run is None:
+            return
+        key = (self._seed_step * _SEEDS_PER_STEP + self._seed_micro * _SEEDS_PER_MICRO_BATCH + group) % _SEED_RANGE
+        self._block_run.seed.fill_((self._seed_origin + key) % _SEED_RANGE)
 
     def record_metrics(self, metrics) -> None:
         pending, self._pending_sums = self._pending_sums, []
@@ -734,7 +759,6 @@ class LeanSFTStep:
                 self._offloader.reset()
                 self._offloader.assign(list(range(count - plan.kept_mlp - 1, first - 1, -1)))
                 run.offloader = self._offloader
-            run.seed.add_(1)
             with running_blocks(layers, self._blocks, run):
                 return self._backbone_hidden(backbone_inputs)
         relaxed = [layer for layer in layers[len(layers) - plan.free_layers :] if layer.gradient_checkpointing]
@@ -1002,9 +1026,6 @@ class LeanSFTStep:
         self._drop_gradients(trainer)
         gc.collect()
         torch.cuda.empty_cache()
-        if self._block_run is not None:
-            # The failed capture's forward advanced the seed; this step's eager pass draws its own masks.
-            pass
         return self._eager_step(backbone_inputs, targets, inv_denominator, self._unchecked_plan())
 
     def _draws_seeded_masks_only(self) -> bool:
@@ -1082,7 +1103,6 @@ class LeanSFTStep:
 
     def _disagreement_with_eager(self, captured, backbone_inputs, targets, inv_denominator, sums, same_masks=False):
         if same_masks:
-            self._block_run.seed.sub_(1)
             hidden = self._decoder_hidden(backbone_inputs, _Plan(free_layers=0, graphs=False))
         else:
             hidden = self._unchecked_hidden(backbone_inputs)
