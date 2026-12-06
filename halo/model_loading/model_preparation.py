@@ -194,7 +194,7 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # Else its router matmuls fp32 hidden states against the weight the run dtype cast to bf16.
     if model_type_matches(model_config, "inkling2"):
         apply_inkling2_patches()
-        # Inkling-2-Mini's fused kernels compile on a side thread while the weights load.
+        # Inkling-2-Mini's CUDA block residual builds in a process of its own while the weights load.
         from halo.models.families.inkling2_loop_fused import start_inkling2_loop_fused_warm_up  # noqa: PLC0415
 
         start_inkling2_loop_fused_warm_up(model_config)

@@ -752,6 +752,8 @@ def _far_forward(q, k, v, scale, extent):
 def _far_backward(q, k, v, d_out, out, lse, scale, extent):
     from flash_attn_interface import _flash_attn_backward  # noqa: PLC0415
 
+    from halo.models.attention.selection import flash_attention_deterministic  # noqa: PLC0415
+
     qf, kf, vf = q[:, extent:].contiguous(), k[:, :-extent].contiguous(), v[:, :-extent].contiguous()
     dq, dk, dv = torch.empty_like(qf), torch.empty_like(kf), torch.empty_like(vf)
     _flash_attn_backward(
@@ -766,28 +768,23 @@ def _far_backward(q, k, v, d_out, out, lse, scale, extent):
         dv=dv,
         softmax_scale=scale,
         is_causal=True,
+        # The run's determinism switch, as transformers' FA3 wrapper reads it (off by default: FA3's atomic dQ).
+        deterministic=flash_attention_deterministic(),
     )
     return dq, dk, dv
 
 
 class _BandAttention(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, k, v, rel_states, proj, sinks, scale, window, far, stash, hold):
+    def forward(ctx, q, k, v, rel_states, proj, sinks, scale, window, far, hold):
         """``q`` ``[B, S, H, D]``, ``k``/``v`` ``[B, S, KV, D]``, the relative logits ``rel_states @ proj``
         (``[B, S, H, R] @ [R, E]``), ``sinks`` ``[B, S, H]``. The ``[B, S, H, E]`` logits are rebuilt in the backward
-        rather than held, unless ``hold``. ``stash`` (a dict) carries a checkpointed call's output from its first pass
-        to its recompute, which then runs no attention kernel: the first pass fills it, the recompute takes it."""
+        rather than held, unless ``hold``."""
         extent = proj.shape[-1]
         length = q.shape[1]
         sinks = sinks.contiguous()
         use_far = far and length > extent
         ctx.bias = None
-        recorded = stash.pop("band", None) if stash is not None else None
-        if recorded is not None:
-            out, lse = recorded
-            ctx.save_for_backward(q, k, v, rel_states, proj, sinks, out, lse)
-            ctx.meta = (scale, window, use_far)
-            return out
         bias = _relative_logits(rel_states, proj)
         if hold:
             ctx.bias = bias
@@ -806,8 +803,6 @@ class _BandAttention(torch.autograd.Function):
         if not hold:
             bias.release()
         del bias
-        if stash is not None and not torch.is_grad_enabled():
-            stash["band"] = (out, lse)
         ctx.save_for_backward(q, k, v, rel_states, proj, sinks, out, lse)
         ctx.meta = (scale, window, use_far)
         return out
@@ -831,7 +826,7 @@ class _BandAttention(torch.autograd.Function):
             dk[:, :-extent] += dk_far
             dv[:, :-extent] += dv_far
         d_rel = _sheared_rel_grad(dbias, proj) if ctx.needs_input_grad[3] else None
-        return dq, dk, dv, d_rel, None, d_sink, None, None, None, None, None
+        return dq, dk, dv, d_rel, None, d_sink, None, None, None, None
 
 
 # Tokens per step up to which a call with a graph holds its relative logits for the backward (0.45 GB per call at
@@ -850,19 +845,17 @@ def band_attention(
     scale: float,
     window: int,
     full: bool,
-    stash: dict | None = None,
     hold: bool | None = None,
 ) -> torch.Tensor:
     """``[B, S, H, D]``: the band (distances below ``window``, which is the bias extent) with the relative logits
     ``rel_states @ proj`` (``[B, S, H, R] @ [R, E]``), the far part (``full``) without, and the sink, in one softmax.
-    ``q`` ``[B, S, H, D]``, ``k``/``v`` ``[B, S, KV, D]``, ``sinks`` ``[B, S, H]``. ``stash``: a checkpointed call's
-    slot, filled by its no-grad first pass and taken by its recompute."""
+    ``q`` ``[B, S, H, D]``, ``k``/``v`` ``[B, S, KV, D]``, ``sinks`` ``[B, S, H]``."""
     if proj.shape[-1] != window:
         raise ValueError(f"the band covers the bias extent: window {window}, extent {proj.shape[-1]}")
     if hold is None:
         hold = q.shape[0] * q.shape[1] <= HOLD_BIAS_TOKENS
     hold = bool(hold) and torch.is_grad_enabled()
-    return _BandAttention.apply(q, k, v, rel_states, proj, sinks, float(scale), int(window), bool(full), stash, hold)
+    return _BandAttention.apply(q, k, v, rel_states, proj, sinks, float(scale), int(window), bool(full), hold)
 
 
 def head_dim_supported(dim: int) -> bool:

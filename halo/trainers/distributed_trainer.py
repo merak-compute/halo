@@ -57,7 +57,6 @@ from halo.optimizers.registry import (
 )
 from halo.runtime.collectives import barrier
 from halo.runtime.filesystem import verify_output_filesystem_sharing
-from halo.env import batch_fetch_ahead_enabled
 from halo.runtime.ranks import (
     get_global_rank,
     is_global_main_process,
@@ -671,10 +670,6 @@ class DistributedTrainerMixin(
         self._finish_fsdp2_backward(model)
         if self.accelerator.sync_gradients:
             free_retired_ep_buffers()
-            # The window's last micro-batch is launched: the next step's batch is drawn while the device runs it
-            # (not after the last step, whose loop draws none).
-            if batch_fetch_ahead_enabled() and self.state.global_step + 1 < self.state.max_steps:
-                self.fetch_next_batch_ahead()
         return loss
 
     def _account_batch(self, inputs) -> None:

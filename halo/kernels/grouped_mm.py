@@ -35,10 +35,7 @@ class _GroupedMMFunction(Function):
     def forward(ctx, mat_a, mat_b, offs):
         if offs is not None:
             offs = offs.to(torch.int32)
-        # Each operand only for the other's gradient: a frozen expert bank takes none, so its input (the permuted tokens,
-        # the GLU output) is not held from the forward to the backward.
-        needs_a, needs_b = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
-        ctx.save_for_backward(mat_a if needs_b else None, mat_b if needs_a else None, offs)
+        ctx.save_for_backward(mat_a, mat_b, offs)
         return F.grouped_mm(mat_a, mat_b, offs=offs)
 
     @staticmethod
