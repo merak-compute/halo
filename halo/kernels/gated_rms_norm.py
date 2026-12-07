@@ -1,10 +1,8 @@
-"""Nemotron-H's gated group RMSNorm (``NemotronHRMSNormGated``) as one Triton kernel each way.
-
-Upstream runs ``x * silu(gate)``, the per-group mean of squares, the scale and the weight as about ten fp32 passes
-over ``[tokens, intermediate]`` and as many again in the backward. These compute the same fp32 values per element,
-the group's sum of squares in another order, and write the result in the dtype the mixer casts it to before
-``out_proj``, rounding as that cast does.
-"""
+"""Nemotron-H's gated group RMSNorm (``NemotronHRMSNormGated``) as one Triton kernel each way."""
+# Upstream runs ``x * silu(gate)``, the per-group mean of squares, the scale and the weight as about ten fp32 passes
+# over ``[tokens, intermediate]`` and as many again in the backward. These compute the same fp32 values per element,
+# the group's sum of squares in another order, and write the result in the dtype the mixer casts it to before
+# ``out_proj``, rounding as that cast does.
 
 from __future__ import annotations
 

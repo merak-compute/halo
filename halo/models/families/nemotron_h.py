@@ -268,7 +268,7 @@ def _patch_gated_norm() -> None:
             )
         return original_forward(self, hidden_states, gate)
 
-    norm_cls.forward = forward
+    patch_layer_forward(norm_cls, forward)
 
 
 def _patch_output_skips() -> None:
@@ -303,7 +303,7 @@ def _patch_mlp() -> None:
             return self.down_proj(relu_squared(self.up_proj(x)))
         return original_forward(self, x)
 
-    mlp_cls.forward = forward
+    patch_layer_forward(mlp_cls, forward)
 
 
 def _require_peft_mamba_target_check():

@@ -24,3 +24,7 @@ def test_flat_scalar_sum_capability_gate(capability: tuple[int, int], expected: 
     with mock.patch.object(torch.cuda, "get_device_capability", return_value=capability):
         assert mamba2_ssd._flat_scalar_sum(0) is expected
     mamba2_ssd._flat_scalar_sum.cache_clear()
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -1,17 +1,15 @@
-"""Mamba-2's chunked scan (SSD) as Triton kernels, forward and backward, in fp32 throughout.
-
-Every packed document scans from a zero state: each token carries its document index (``seq_idx``), and a term
-crosses from token ``s`` to token ``l`` only where both read the same index. That is the recurrence the per-document
-PyTorch scan in ``halo/models/families/nemotron_h.py`` computes, without splitting the row: the chunks here are cut
-from the row's first token, a chunk's boundary changing only the order of fp32 sums.
-
-Letters as the upstream scan: ``b`` batch, ``T`` tokens, ``H`` heads of ``P`` channels, ``G`` groups of ``N`` state
-dims. ``x`` [b, T, H, P], ``dt`` [b, T, H] after its softplus, ``B``/``C`` [b, T, G, N], ``A`` [H] < 0, ``D`` [H].
-The kernels take ``acs``, the cumulative sum of ``dt * A`` inside each chunk of ``CHUNK`` tokens (zero past ``T``),
-and ``decay`` [b, chunks, H], the factor a state entering a chunk keeps at its end: ``exp(acs[last])`` where the
-chunk's last token reads the document of the previous chunk's last token, else 0. Both come from differentiable
-PyTorch ops, so autograd carries their gradients back to ``dt`` and ``A``.
-"""
+"""Mamba-2's chunked scan (SSD) as Triton kernels, forward and backward, in fp32 throughout."""
+# Every packed document scans from a zero state: each token carries its document index (``seq_idx``), and a term
+# crosses from token ``s`` to token ``l`` only where both read the same index. That is the recurrence the per-document
+# PyTorch scan in ``halo/models/families/nemotron_h.py`` computes, without splitting the row: the chunks here are cut
+# from the row's first token, a chunk's boundary changing only the order of fp32 sums.
+#
+# Letters as the upstream scan: ``b`` batch, ``T`` tokens, ``H`` heads of ``P`` channels, ``G`` groups of ``N`` state
+# dims. ``x`` [b, T, H, P], ``dt`` [b, T, H] after its softplus, ``B``/``C`` [b, T, G, N], ``A`` [H] < 0, ``D`` [H].
+# The kernels take ``acs``, the cumulative sum of ``dt * A`` inside each chunk of ``CHUNK`` tokens (zero past ``T``),
+# and ``decay`` [b, chunks, H], the factor a state entering a chunk keeps at its end: ``exp(acs[last])`` where the
+# chunk's last token reads the document of the previous chunk's last token, else 0. Both come from differentiable
+# PyTorch ops, so autograd carries their gradients back to ``dt`` and ``A``.
 
 from __future__ import annotations
 
@@ -594,7 +592,7 @@ def _dt_prep_bwd(
 
 
 def _scan_forward(x, dt, acs, decay, B, C, D, seg):
-    """The four forward kernels: ``(y, cb, states)``."""
+    """The forward kernels: ``(y, cb, states)``."""
     batch, length, heads, head_dim = x.shape
     groups, state = B.shape[2:]
     padded = acs.shape[1]
@@ -632,7 +630,7 @@ def _scan_forward(x, dt, acs, decay, B, C, D, seg):
 
 
 def _scan_backward(dy, x, dt, acs, decay, B, C, D, seg, cb, states):
-    """The five backward kernels: ``(dx, ddt, dacs, ddecay per block [b, chunks, H, blocks], db, dc, dd per chunk)``."""
+    """The backward kernels: ``(dx, ddt, dacs, ddecay per block [b, chunks, H, blocks], db, dc, dd per chunk)``."""
     batch, length, heads, head_dim = x.shape
     groups, state = B.shape[2:]
     padded = acs.shape[1]
@@ -699,8 +697,8 @@ class _Mamba2ChunkScan(torch.autograd.Function):
 
 
 class _Mamba2PreppedScan(torch.autograd.Function):
-    """The scan with its time-step preparation in the same node: :func:`_dt_prep_fwd`, the four scan kernels, and
-    backward the five scan kernels then :func:`_dt_prep_bwd`. Takes the raw time step and its bias, not ``dt``."""
+    """The scan with its time-step preparation in the same node: :func:`_dt_prep_fwd`, the scan kernels, and
+    backward the scan kernels then :func:`_dt_prep_bwd`. Takes the raw time step and its bias, not ``dt``."""
 
     @staticmethod
     def forward(ctx, x, dt_raw, dt_bias, A, B, C, D, seg, lo, hi, softplus):

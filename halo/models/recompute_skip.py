@@ -1,11 +1,11 @@
-"""Linear projections that a reentrant checkpoint's recompute runs without their forward GEMM.
-
-A reentrant recompute reruns a block's forward only to rebuild the autograd graph its backward walks; the block's
-output values are the roots of that backward and are never read. A projection whose output reaches the block output
-through ops that keep none of their inputs (residual adds, casts, views) therefore needs only its autograd node in the
-recompute: the input and weight it keeps, and the two gradient GEMMs it runs. :class:`OutputlessLinear` is that node,
-returning an uninitialized output; its backward runs the GEMMs ``aten::linear``'s own backward runs, on the same
-operands. Outside a recompute (an unchecked layer, the no-grad first pass) the projection runs as it always does."""
+"""Linear projections that a reentrant checkpoint's recompute runs without their forward GEMM."""
+# A reentrant recompute reruns a block's forward only to rebuild the autograd graph its backward walks; the block's
+# output values are the roots of that backward and are never read. A projection whose output reaches the block output
+# through ops that keep none of their inputs (residual adds, casts, views) therefore needs only its autograd node in
+# the recompute: the input and weight it keeps, and the two gradient GEMMs it runs. :class:`OutputlessLinear` is that
+# node, returning an uninitialized output; its backward runs the GEMMs ``aten::linear``'s own backward runs, on the
+# same operands. Outside a recompute (an unchecked layer, the no-grad first pass) the projection runs as it always
+# does.
 
 from __future__ import annotations
 

@@ -1,14 +1,13 @@
-"""The causal-LM head and its summed cross-entropy in a few wide chunks, the gradients written in the forward.
-
-Liger's fused linear cross-entropy sizes its chunks so the logits plane stays near the head weight's size, which for a
-131,072-token vocabulary over a 2,688-wide hidden state is about 32 chunks however short the batch: each ends in a GEMM
-that reads and rewrites the whole ``[vocab, hidden]`` weight gradient, about 24 ms a step on an H100 before any row's
-own work. Here a chunk is up to :data:`CHUNK_ROWS` rows, so a short batch writes that plane once.
-
-Per row the kernel is an online softmax in fp32 over the logits in their own dtype, as Liger's: the negative
-log-likelihood, whether the arg-max is the target, and in place of the logits ``softmax - onehot`` (zeros for an
-ignored row), Liger's gradient under ``reduction="sum"``. The weight gradient accumulates over chunks in the weight's
-dtype, as Liger's does, over a handful of chunks instead of about 32."""
+"""The causal-LM head and its summed cross-entropy in a few wide chunks, the gradients written in the forward."""
+# Liger's fused linear cross-entropy sizes its chunks so the logits plane stays near the head weight's size, which for
+# a 131,072-token vocabulary over a 2,688-wide hidden state is about 32 chunks however short the batch: each ends in a
+# GEMM that reads and rewrites the whole ``[vocab, hidden]`` weight gradient, about 24 ms a step on an H100 before any
+# row's own work. Here a chunk is up to :data:`CHUNK_ROWS` rows, so a short batch writes that plane once.
+#
+# Per row the kernel is an online softmax in fp32 over the logits in their own dtype, as Liger's: the negative
+# log-likelihood, whether the arg-max is the target, and in place of the logits ``softmax - onehot`` (zeros for an
+# ignored row), Liger's gradient under ``reduction="sum"``. The weight gradient accumulates over chunks in the weight's
+# dtype, as Liger's does, over a handful of chunks instead of about 32.
 
 from __future__ import annotations
 

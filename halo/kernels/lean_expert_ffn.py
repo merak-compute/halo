@@ -1,22 +1,20 @@
 """A gateless ``relu²`` expert FFN as one autograd node, for the routed experts (grouped GEMM over expert-sorted rows)
-and for a dense MLP (the shared expert).
-
-The eager chain keeps, for the backward, the sorted rows, the up projection's output, the activation's output and the
-down projection's output. The backward needs two of them: the up projection's input (its weight gradient) and its
-output ``u``, from which ``relu(u)²`` and ``2·relu(u)`` are a multiply away. The down projection's output is read only
-by the gate weights' gradient, ``<grad_out, h @ W_down>``, which is ``<grad_out @ W_downᵀ, h>``: the product the
-backward forms anyway. So each node saves its input rows and ``u`` and nothing else.
-
-Nothing past the down projection is read by this node's backward either. A checkpoint recompute, whose outputs
-only carry the graph, can therefore stop at ``u`` (``skip_output``): it returns an uninitialised tensor of the output's
-shape and skips the activation, the down GEMM and the weighted unpermute. A caller passes ``skip_output`` only where
-nothing after the node saves a value computed from its output.
-
-Rounding: the forward runs the eager chain's kernels on the same operands, so its output has the eager bits. The
-backward runs the eager backward's GEMMs on the eager operands too (the weighted gradient rows, ``relu(u)²`` and
-``2·relu(u)`` rebuilt from the saved ``u`` as the eager kernels compute them), so the gradients of the rows and of
-both weights have the eager bits; the gate weights' gradient is the same sum in another order of products.
-"""
+and for a dense MLP (the shared expert)."""
+# The eager chain keeps, for the backward, the sorted rows, the up projection's output, the activation's output and the
+# down projection's output. The backward needs two of them: the up projection's input (its weight gradient) and its
+# output ``u``, from which ``relu(u)²`` and ``2·relu(u)`` are a multiply away. The down projection's output is read
+# only by the gate weights' gradient, ``<grad_out, h @ W_down>``, which is ``<grad_out @ W_downᵀ, h>``: the product the
+# backward forms anyway. So each node saves its input rows and ``u`` and nothing else.
+#
+# Nothing past the down projection is read by this node's backward either. A checkpoint recompute, whose outputs only
+# carry the graph, can therefore stop at ``u`` (``skip_output``): it returns an uninitialised tensor of the output's
+# shape and skips the activation, the down GEMM and the weighted unpermute. A caller passes ``skip_output`` only where
+# nothing after the node saves a value computed from its output.
+#
+# Rounding: the forward runs the eager chain's kernels on the same operands, so its output has the eager bits. The
+# backward runs the eager backward's GEMMs on the eager operands too (the weighted gradient rows, ``relu(u)²`` and
+# ``2·relu(u)`` rebuilt from the saved ``u`` as the eager kernels compute them), so the gradients of the rows and of
+# both weights have the eager bits; the gate weights' gradient is the same sum in another order of products.
 
 from __future__ import annotations
 

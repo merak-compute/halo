@@ -1,10 +1,8 @@
-"""Nemotron-H's Triton kernels compiled on side threads while the weights load, instead of inside the first step.
-
-Every kernel is launched once, forward and backward, on zeros of the checkpoint's widths and in the layout a training
-forward hands it (the conv's channel-first output transposed), so Triton specializes them as the training launches
-do. A kernel this misses, or a failure here, costs only the compile the first step would have paid anyway. One H100:
-a cold first mixer forward and backward took 8.7 s, 0.3 s after the warm-up.
-"""
+"""Nemotron-H's Triton kernels compiled on side threads while the weights load, instead of inside the first step."""
+# Every kernel is launched once, forward and backward, on zeros of the checkpoint's widths and in the layout a training
+# forward hands it (the conv's channel-first output transposed), so Triton specializes them as the training launches
+# do. A kernel this misses, or a failure here, costs only the compile the first step would have paid anyway. One H100:
+# a cold first mixer forward and backward took 8.7 s, 0.3 s after the warm-up.
 
 from __future__ import annotations
 

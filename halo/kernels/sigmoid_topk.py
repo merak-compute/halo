@@ -1,14 +1,12 @@
 """DeepSeek-V3 style routing after the router's fp32 logits, as one Triton kernel each way: ``sigmoid``, the
 selection-only biases, top-k, the gather of the unbiased scores at the picks, their renormalization and the routed
 scaling. The eager chain is about eight kernels forward and as many backward per MoE layer, which at short rows is
-mostly launch time.
-
-The values are the eager ones: ``sigmoid`` as ``1 / (1 + exp(-x))`` with an IEEE divide, the biases added in the
-eager order, the renormalizing sum over the picks, an IEEE divide and the scaling; the backward is autograd's chain
-in its order of operations. The picks come out in descending order of their biased score, the lowest expert index
-first on a tie, where ``torch.topk`` (unsorted) hands the same set in an order of its own: only the order the later
-sums over a token's experts add in can differ.
-"""
+mostly launch time."""
+# The values are the eager ones: ``sigmoid`` as ``1 / (1 + exp(-x))`` with an IEEE divide, the biases added in the
+# eager order, the renormalizing sum over the picks, an IEEE divide and the scaling; the backward is autograd's chain
+# in its order of operations. The picks come out in descending order of their biased score, the lowest expert index
+# first on a tie, where ``torch.topk`` (unsorted) hands the same set in an order of its own: only the order the later
+# sums over a token's experts add in can differ.
 
 from __future__ import annotations
 
