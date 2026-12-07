@@ -18,7 +18,6 @@ from halo.distributed.fsdp import (
 from halo.distributed.grad_reduce import agree_grad_presence, reduce_grads_bucketed
 from halo.distributed.mesh import MeshDim, mesh_dim_names, tp_group
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, per_head_norm_param_names
-from halo.env import ep_fold_expert_divide
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.parallelism.ep_layers import require_ep_config
 from halo.trainers.parallelism.grad_clipping import is_clipping_enabled
@@ -57,19 +56,6 @@ def claim_optimizer_step(trainer, marker_attr: str) -> bool:
         return False
     setattr(trainer, marker_attr, (state, state.global_step))
     return True
-
-
-def _folds_expert_divide(optimizer, divisor) -> bool:
-    """Whether ``optimizer`` takes the expert divide inside its step: one that defers per-parameter gradient units
-    (AdamWBF16), a whole power of two above one (so the fold is exact), and ``HALO_EP_FOLD_EXPERT_DIVIDE`` not 0."""
-    return (
-        optimizer is not None
-        and hasattr(optimizer, "defer_grad_units")
-        and isinstance(divisor, int)
-        and divisor > 1
-        and divisor & (divisor - 1) == 0
-        and ep_fold_expert_divide()
-    )
 
 
 class GradientSyncMixin:
@@ -170,14 +156,10 @@ class GradientSyncMixin:
         grads = [p.grad for p in agree_grad_presence(params)]
         reduce_grads_bucketed(grads, op=dist.ReduceOp.AVG, fp32=self.parallelism_config.fp32_grad_reduce)
 
-    def _run_deferred_grad_sweep(self, fold_into=None) -> None:
+    def _run_deferred_grad_sweep(self) -> None:
         """COLLECTIVE, once per optimizer step. Deferred because in-backward hooks would race the EP group's DeepEP
         combine, re-fire per microbatch (PP), or re-fire per nested backward of a reentrant recompute, which the expert
-        divide cannot absorb. ``fold_into`` is the optimizer the caller's clip defers its coefficient to, if any: a
-        single EP group's expert divide by a power of two is then left to its step too (``defer_grad_units``) instead
-        of a pass over every expert gradient here, and ``_folded_expert_divisor`` tells the clip's norm what these
-        gradients are still to be divided by. (Fold from the fleet's j000171, agent-0.)"""
-        self._folded_expert_divisor = 1
+        divide cannot absorb."""
         ep_cfg = require_ep_config(self._ep_config)
         if not ep_cfg.runs_post_backward_sweep:
             return
@@ -198,14 +180,8 @@ class GradientSyncMixin:
             # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
             # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
             # grads train with.
-            owed = [param for param in expert_params if param.grad is not None]
-            if owed and _folds_expert_divide(fold_into, expert_divisor):
-                # Exact in the step: a power of two commutes with the clip's roundings (AdamWBF16.defer_grad_units).
-                fold_into.defer_grad_units(owed, 1.0 / expert_divisor)
-                self._folded_expert_divisor = expert_divisor
-                return
-            for param in owed:
-                param.grad.div_(expert_divisor)
+            for grad in (param.grad for param in expert_params if param.grad is not None):
+                grad.div_(expert_divisor)
             return
 
         if replica_group is not None:

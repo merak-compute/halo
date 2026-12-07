@@ -1,16 +1,16 @@
 """``x * cos + rotate_half(x) * sin`` (transformers' ``apply_rotary_pos_emb`` over ``[B, S, H, D]`` with ``[B, S, D]``
-cos/sin) in one kernel each way, with the eager ops' bits.
+cos/sin) in one kernel each way, with the eager ops' bits."""
 
-Eager, each op rounds to the half dtype: ``a = x*cos``, ``b = rotate_half(x)*sin``, ``out = a + b``. Its backward
-rounds ``g*cos`` and ``g*sin`` and adds the two paths' contributions to ``x``: for the first half
-``g[j]*cos[j] + g[j+D/2]*sin[j+D/2]``, for the second ``g[j+D/2]*cos[j+D/2] - g[j]*sin[j]``, each product rounded, then
-the sum (adding the zeros the slice backward pads with is exact). The kernel does the same fp32 products and sums with
-the same roundings, so forward and backward return the eager bits; it launches once instead of five and seven times.
-
-A program takes a block of positions with every head of each, the tile padded to powers of two of the head count and
-half width (one binary per pair; the direction is a runtime argument): each position's cos/sin row is loaded once for
-all its heads, and no lane idles on a padded half (a fixed 256-lane half left half of every head-256 row idle and ran
-the ~13 GB a step moves at 8,192 tokens at ~1 TB/s)."""
+# Eager, each op rounds to the half dtype: ``a = x*cos``, ``b = rotate_half(x)*sin``, ``out = a + b``. Its backward
+# rounds ``g*cos`` and ``g*sin`` and adds the two paths' contributions to ``x``: for the first half ``g[j]*cos[j] +
+# g[j+D/2]*sin[j+D/2]``, for the second ``g[j+D/2]*cos[j+D/2] - g[j]*sin[j]``, each product rounded, then the sum
+# (adding the zeros the slice backward pads with is exact). The kernel does the same fp32 products and sums with the
+# same roundings, so forward and backward return the eager bits; it launches once instead of five and seven times.
+#
+# A program takes a block of positions with every head of each, the tile padded to powers of two of the head count and
+# half width (one binary per pair; the direction is a runtime argument): each position's cos/sin row is loaded once for
+# all its heads, and no lane idles on a padded half (a fixed 256-lane half left half of every head-256 row idle and ran
+# the ~13 GB a step moves at 8,192 tokens at ~1 TB/s).
 
 from __future__ import annotations
 

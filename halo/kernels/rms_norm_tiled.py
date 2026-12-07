@@ -1,13 +1,12 @@
-"""RMSNorm with torch's fused forward and a row-tiled one-pass backward.
+"""RMSNorm with torch's fused forward and a row-tiled one-pass backward."""
 
-``F.rms_norm`` on CUDA runs ``aten._fused_rms_norm``, whose backward is two kernels (``layer_norm_grad_input`` and
-``GammaBetaBackward``), each reading the input and the output gradient again; on an H200 they take ~0.16 ms for
-8,192 rows of 2,816 and ~0.3 ms for 131,072 rows of 256 (Gemma 4's q/k norms), several times what the bytes cost. Here
-the forward is that same op (the same output bits and its saved ``rstd``), and the backward is one Triton pass: each
-program takes tiles of ``BLOCK_M`` whole rows, writes ``dx = rstd * (w*dy - x_hat * mean(x_hat * w*dy))`` and keeps
-its share of ``dw = sum(dy * x_hat)`` in fp32, the shares summed once at the end. The gradients are the eager
-expression in another fp32 order. (An earlier one-row-a-step version, ``rms_norm_backward.py``, was latency-bound and
-slower than torch's.)"""
+# ``F.rms_norm`` on CUDA runs ``aten._fused_rms_norm``, whose backward is two kernels (``layer_norm_grad_input`` and
+# ``GammaBetaBackward``), each reading the input and the output gradient again; on an H200 they take ~0.16 ms for 8,192
+# rows of 2,816 and ~0.3 ms for 131,072 rows of 256 (Gemma 4's q/k norms), several times what the bytes cost. Here the
+# forward is that same op (the same output bits and its saved ``rstd``), and the backward is one Triton pass: each
+# program takes tiles of ``BLOCK_M`` whole rows, writes ``dx = rstd * (w*dy - x_hat * mean(x_hat * w*dy))`` and keeps
+# its share of ``dw = sum(dy * x_hat)`` in fp32, the shares summed once at the end. The gradients are the eager
+# expression in another fp32 order.
 
 from __future__ import annotations
 

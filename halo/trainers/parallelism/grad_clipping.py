@@ -96,9 +96,9 @@ class GradientClippingMixin:
             )
         require_ep_config(self._ep_config)
 
-        def sync(params: list, fold_into=None) -> None:
+        def sync(params: list) -> None:
             # Before the norm, so the clip runs on fully-synced grads and matches on every rank.
-            self._run_deferred_grad_sweep(fold_into=fold_into)
+            self._run_deferred_grad_sweep()
             # EP+TP: TP-average replicated grads first, else norms / the shared expert drift across the TP axis.
             if self.parallelism_config.is_tp_mode:
                 self._sync_tp_replicated_grads(self._non_expert_params(params))
@@ -133,25 +133,12 @@ class GradientClippingMixin:
             # Structural, never grad-presence: the sync and the norm issue collectives.
             if not params:
                 return torch.tensor(0.0, device=current_device())
-            self._folded_expert_divisor = 1
-            candidate = None
-            if defer_to_optimizer and is_clipping_enabled(max_norm):
-                # The optimizer that will take the coefficient inside its step can take the sync's divide there too.
-                candidate = self._grad_scale_deferring_optimizer(params)
-                sync(params, candidate)
-            else:
-                sync(params)
+            sync(params)
             global_norm = self._compute_global_grad_norm(params)
             # Device-resident: reading the norm back stalls the launch queue.
             if not is_clipping_enabled(max_norm):
                 return global_norm
-            if not defer_to_optimizer:
-                deferred = None
-            elif self._folded_expert_divisor != 1:
-                # A sync that folded its divide reduced nothing, so the candidate was judged on these gradients.
-                deferred = candidate
-            else:
-                deferred = self._grad_scale_deferring_optimizer(params)
+            deferred = self._grad_scale_deferring_optimizer(params) if defer_to_optimizer else None
             if deferred is not None:
                 deferred.defer_grad_scale(clip_coefficient(float(max_norm), global_norm))
             else:
@@ -211,11 +198,6 @@ class GradientClippingMixin:
         ep_cfg = self._ep_config
         if ep_cfg is not None:
             expert_norm_sq = norm_sq["expert"]
-            folded = getattr(self, "_folded_expert_divisor", 1)
-            if folded != 1:
-                # The sync left these gradients for the optimizer to divide by a power of two: the divided ones'
-                # squared norm is this one over its square, to the bit.
-                expert_norm_sq = expert_norm_sq / float(folded * folded)
             if ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
                 dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)
             if ep_cfg.dispatch_ep_group is not None:

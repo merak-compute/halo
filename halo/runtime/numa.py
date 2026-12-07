@@ -1,14 +1,14 @@
 """NUMA placement of a rank: its threads, and the memory it touches from then on, on the node its GPU hangs off, on
-physical cores no other rank of the host runs on. (Taken from the fleet's j000153, agent-0.)
+physical cores no other rank of the host runs on. (Taken from the fleet's j000153, agent-0.)"""
 
-A launcher starts every rank with the whole CPU set, so the scheduler places a rank's main and autograd threads on
-either socket, sometimes on the sibling hyperthread of another rank's busy thread, and the rank's host memory (first
-touched by whichever thread got there) ends up split between the sockets. Every rank waits for the slowest at each
-collective, so one badly placed thread sets the step for all of them. On a 2-socket 8x H200 node (Gemma 4 26B-A4B,
-ep8, 1,024 tokens a rank, a host-bound step): a rank's pages were 21% to 92% on node 0 whichever node its GPU sits
-on, and a memory-bound loop over the other node's memory ran 1.5x slower; a step took 265 to 270 ms against 249 to
-255 with each rank on its GPU's node; and about one launch in five ran 330 to 400 ms from its first step to its last,
-two ranks' busy threads having landed on one core, which a guest that hides its hyperthreads cannot avoid."""
+# A launcher starts every rank with the whole CPU set, so the scheduler places a rank's main and autograd threads on
+# either socket, sometimes on the sibling hyperthread of another rank's busy thread, and the rank's host memory (first
+# touched by whichever thread got there) ends up split between the sockets. Every rank waits for the slowest at each
+# collective, so one badly placed thread sets the step for all of them. On a 2-socket 8x H200 node (Gemma 4 26B-A4B,
+# ep8, 1,024 tokens a rank, a host-bound step): a rank's pages were 21% to 92% on node 0 whichever node its GPU sits
+# on, and a memory-bound loop over the other node's memory ran 1.5x slower; a step took 265 to 270 ms against 249 to
+# 255 with each rank on its GPU's node; and about one launch in five ran 330 to 400 ms from its first step to its last,
+# two ranks' busy threads having landed on one core, which a guest that hides its hyperthreads cannot avoid.
 
 from __future__ import annotations
 

@@ -1,12 +1,12 @@
-"""Cross-entropy of a softcapped output head over the supervised rows alone, with no fp32 logit plane.
+"""Cross-entropy of a softcapped output head over the supervised rows alone, with no fp32 logit plane."""
 
-The eager head this replaces computes, in the half dtype, ``logits = h @ W.T``, ``a = logits / cap``, ``t = tanh(a)``,
-``z = t * cap`` (each op rounding to the half dtype), copies ``z`` to fp32 and runs a cross-entropy over every
-position, ignored ones included. Here the head GEMM covers only the rows whose shifted label is supervised, one row
-kernel reproduces that rounding chain and computes the row's loss, log-sum-exp, arg-max and entropy, and writes the
-gradient of the loss with respect to the half-precision logits in place, through the same rounding chain the eager
-backward takes (fp32 -> half cast, ``* cap``, ``tanh`` backward over the saved half output, ``/ cap``). The backward is
-the two GEMMs the eager head's ``F.linear`` backward runs, over those rows."""
+# The eager head this replaces computes, in the half dtype, ``logits = h @ W.T``, ``a = logits / cap``, ``t =
+# tanh(a)``, ``z = t * cap`` (each op rounding to the half dtype), copies ``z`` to fp32 and runs a cross-entropy over
+# every position, ignored ones included. Here the head GEMM covers only the rows whose shifted label is supervised, one
+# row kernel reproduces that rounding chain and computes the row's loss, log-sum-exp, arg-max and entropy, and writes
+# the gradient of the loss with respect to the half-precision logits in place, through the same rounding chain the
+# eager backward takes (fp32 -> half cast, ``* cap``, ``tanh`` backward over the saved half output, ``/ cap``). The
+# backward is the two GEMMs the eager head's ``F.linear`` backward runs, over those rows.
 
 from __future__ import annotations
 

@@ -1,12 +1,12 @@
 """Causal self-attention for heads wider than every fused kernel takes (Gemma 4's head_dim-512 global layers), where
-the only stock path past the matmul-attention budget is mem-efficient SDPA with a manual KV repeat.
+the only stock path past the matmul-attention budget is mem-efficient SDPA with a manual KV repeat."""
 
-The queries are taken in chunks of positions. Each chunk's fp32 scores come from one tensor-core GEMM against the keys
-up to the chunk's end (the causal triangle above it is never computed), a row kernel softmaxes them into 16-bit
-probabilities and their log-sum-exp, and a second GEMM weighs the values. Nothing quadratic is saved: the backward
-recomputes each chunk's scores from the saved log-sum-exp, as flash attention does, and accumulates the key and value
-gradients in fp32 across chunks. A KV head's query group stacks on the row axis (row = position * group + head), so
-the keys and values are never repeated."""
+# The queries are taken in chunks of positions. Each chunk's fp32 scores come from one tensor-core GEMM against the
+# keys up to the chunk's end (the causal triangle above it is never computed), a row kernel softmaxes them into 16-bit
+# probabilities and their log-sum-exp, and a second GEMM weighs the values. Nothing quadratic is saved: the backward
+# recomputes each chunk's scores from the saved log-sum-exp, as flash attention does, and accumulates the key and value
+# gradients in fp32 across chunks. A KV head's query group stacks on the row axis (row = position * group + head), so
+# the keys and values are never repeated.
 
 from __future__ import annotations
 

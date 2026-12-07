@@ -136,15 +136,6 @@ def ep_defer_weight_grads() -> bool:
     return env_flag("HALO_EP_DEFER_WEIGHT_GRADS", True)
 
 
-def ep_fold_expert_divide() -> bool:
-    """``HALO_EP_FOLD_EXPERT_DIVIDE=1`` has a single EP group's data-parallel divide of its expert gradients (by a
-    power of two) ride the optimizer's deferred clip scale instead of a pass over them after every backward
-    (``halo/trainers/parallelism/grad_sync.py``). Off by default: exact on paper, but on Gemma 4 26B-A4B at ep8
-    (4096x2 / 8192x1) its step-5 losses ran ~0.05 above the pass's over 6 vs 5 launches (j000194-j000197), for ~2 ms
-    a step."""
-    return env_flag("HALO_EP_FOLD_EXPERT_DIVIDE", False)
-
-
 def gc_freeze_after_first_step() -> bool:
     """Whether a distributed trainer freezes the objects alive after its first step out of the garbage collector's
     walks (``halo/trainers/distributed_trainer.py``); ``HALO_GC_FREEZE_AFTER_FIRST_STEP=0`` leaves them in."""

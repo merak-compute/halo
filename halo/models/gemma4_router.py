@@ -1,10 +1,10 @@
-"""Gemma 4's router with the per-expert scale gathered through a one-hot product in the backward.
+"""Gemma 4's router with the per-expert scale gathered through a one-hot product in the backward."""
 
-Upstream reads ``per_expert_scale[top_k_index]``, whose backward is an accumulating ``index_put_``: a sort of every
-(token, slot) index and a segmented sum, ~0.35 ms a layer at 8,192 tokens for 128 output values. Here the forward is
-the same gather (``index_select`` of the same values) and the backward sums each expert's gradient with one fp32 product
-of a one-hot matrix, as ``MoEExpertBiasGather`` does for expert biases; only the order of the fp32 additions differs.
-Everything else is upstream's forward, op for op. ``HALO_GEMMA4_ROUTER_SCALE_GATHER=0`` turns it off."""
+# Upstream reads ``per_expert_scale[top_k_index]``, whose backward is an accumulating ``index_put_``: a sort of every
+# (token, slot) index and a segmented sum, ~0.35 ms a layer at 8,192 tokens for 128 output values. Here the forward is
+# the same gather (``index_select`` of the same values) and the backward sums each expert's gradient with one fp32
+# product of a one-hot matrix, as ``MoEExpertBiasGather`` does for expert biases; only the order of the fp32 additions
+# differs. Everything else is upstream's forward, op for op. ``HALO_GEMMA4_ROUTER_SCALE_GATHER=0`` turns it off.
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import torch
 import torch.nn as nn
 
 from halo.env import env_flag
+from halo.models.gradient_checkpointing import patch_layer_forward
 
 _PATCHED_ATTR = "_halo_router_scale_gather"
 _MIN_TOKENS = 4096
@@ -76,4 +77,4 @@ def install_gemma4_router_scale_gather() -> None:
     cls = getattr(modeling_gemma4, "Gemma4TextRouter", None)
     if cls is None or getattr(cls.forward, _PATCHED_ATTR, False):
         return
-    cls.forward = _router_forward(cls.forward)
+    patch_layer_forward(cls, _router_forward(cls.forward))

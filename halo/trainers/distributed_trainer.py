@@ -22,7 +22,7 @@ from halo.distributed.parallelism_rules import (
     reject_custom_parallelism_under_accelerate,
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
-from halo.env import env_flag, ep_defer_reserve, ep_defer_weight_grads, gc_freeze_after_first_step
+from halo.env import ep_defer_reserve, ep_defer_weight_grads, gc_freeze_after_first_step
 from halo.kernels.grouped_mm import deferring_weight_grads
 from halo.model_loading.liger.dispatch import (
     sanitize_liger_config,
@@ -705,23 +705,12 @@ class DistributedTrainerMixin(
         Gemma 4 26B-A4B at ep8: 5% of the run at 1,024 tokens a rank; agent-0, j000171). Frozen objects are never
         walked again; what the steps allocate from here on still is. ``HALO_GC_FREEZE_AFTER_FIRST_STEP=0`` leaves the
         collector as it is."""
-        if getattr(self, "_long_lived_frozen", False):
-            if getattr(self, "_gc_at_step_start", False):
-                # Every rank at the same point of its step: no young-generation pass lands mid-step on one rank
-                # while the others wait for it at the next collective.
-                gc.collect(1)
-                if self.state.global_step % 64 == 0:
-                    gc.collect()
-            return
-        if self.state.global_step < 1:
+        if getattr(self, "_long_lived_frozen", False) or self.state.global_step < 1:
             return
         self._long_lived_frozen = True
         if gc_freeze_after_first_step():
             gc.collect()
             gc.freeze()
-            if env_flag("HALO_GC_AT_STEP_START", False):
-                gc.disable()
-                self._gc_at_step_start = True
 
     def _warn_once_on_thin_memory_margin(self):
         """After the first optimizer step, where weights, grads, optimizer state and a backward's activations first

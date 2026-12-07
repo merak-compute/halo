@@ -429,8 +429,6 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         require_param_names(self.param_groups, type(self).__name__)
         self._use_triton = use_triton
         self._grad_scale: Tensor | None = None
-        # By parameter id: the power of two the next step multiplies that parameter's gradient by.
-        self._grad_units: dict[int, float] = {}
 
     def defer_grad_scale(self, scale: Tensor) -> None:
         """Multiply every gradient by ``scale`` (a device fp32 scalar) once, inside the next :meth:`step`. Each is
@@ -438,22 +436,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         bit for bit and bf16 rounding absorbs the coefficient's last-bit run-to-run noise as the in-place clip does."""
         self._grad_scale = scale.detach().to(dtype=torch.float32).reshape(())
 
-    def defer_grad_units(self, params: Iterable[Tensor], unit: float) -> None:
-        """Multiply the gradient of each of ``params`` by ``unit``, a power of two, once, inside the next
-        :meth:`step`, in place of a pass over them now (expert parallelism's data-parallel divide). The fused step
-        folds it into the deferred clip scale of those parameters' launches: a power of two commutes with every
-        rounding on the way (the scale's and the product's to the gradient's dtype), so the step matches
-        ``grad.mul_(unit)`` followed by the clip bit for bit. A parameter outside the fused step, or a step with no
-        clip scale, takes the multiply in place. (From the fleet's j000171, agent-0.)"""
-        if unit <= 0.0 or math.frexp(unit)[0] != 0.5:
-            raise ValueError(f"defer_grad_units takes a power of two, got {unit}")
-        for param in params:
-            self._grad_units[id(param)] = float(unit)
-
     def zero_grad(self, set_to_none: bool = True) -> None:
         # A scale deferred for gradients that are being discarded must not reach the next step's.
         self._grad_scale = None
-        self._grad_units = {}
         super().zero_grad(set_to_none=set_to_none)
 
     @torch.no_grad()
@@ -464,15 +449,6 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 loss = closure()
 
         grad_scale, self._grad_scale = self._grad_scale, None
-        grad_units, self._grad_units = self._grad_units, {}
-        # The clip scale times each unit in use, built once.
-        unit_scales: dict[float, Tensor | None] = {1.0: grad_scale}
-
-        def scale_of(unit: float) -> Tensor | None:
-            if unit not in unit_scales:
-                unit_scales[unit] = grad_scale * unit
-            return unit_scales[unit]
-
         skip = self._take_step_skip(self.param_groups)
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
@@ -493,18 +469,12 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 if p.grad is None:
                     continue
 
-                unit = grad_units.get(id(p), 1.0) if grad_units else 1.0
-                fused = p.dtype == torch.bfloat16 and self._use_triton and p.is_cuda
-                if unit != 1.0 and not (fused and grad_scale is not None):
-                    # No launch scale to carry it: the multiply the caller left to this step, now.
-                    to_local(p.grad).mul_(unit)
-                    unit = 1.0
-                if fused:
+                if p.dtype == torch.bfloat16 and self._use_triton and p.is_cuda:
                     fused_params.append(p)
                     update = _fused_update(p, name, state, group, hparams_by_step)
                     if not update.tensors[0].numel():
                         continue
-                    key = (update.group_key, unit)
+                    key = update.group_key
                     launch = pending[key]
                     launch.append(update)
                     pending_elements[key] += update.tensors[0].numel()
@@ -512,7 +482,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         len(launch) == _tensors_per_launch(update.tensors[0].device)
                         or pending_elements[key] >= _EARLY_LAUNCH_ELEMENTS
                     ):
-                        _fused_adam_bf16_step(launch, scale_of(unit), skip)
+                        _fused_adam_bf16_step(launch, grad_scale, skip)
                         launch.clear()
                         pending_elements[key] = 0
                     continue
@@ -557,9 +527,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 denom = (exp_avg_sq.sqrt() / bc2_sqrt).add_(denom_eps)
                 p_data.addcdiv_(exp_avg, denom, value=-step_size)
 
-        for (_key, unit), launch in pending.items():
+        for launch in pending.values():
             if launch:
-                _fused_adam_bf16_step(launch, scale_of(unit), skip)
+                _fused_adam_bf16_step(launch, grad_scale, skip)
         if fused_params:
             torch.autograd.graph.increment_version(fused_params)
         return loss

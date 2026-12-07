@@ -1,10 +1,10 @@
-"""Compile the Triton kernels Halo's Gemma 4 path adds while the weights load, on a side thread.
+"""Compile the Triton kernels Halo's Gemma 4 path adds while the weights load, on a side thread."""
 
-A fresh process compiles each Triton kernel on first use, a second or so apiece, and that is start-up time every
-launch pays. The kernels here (chunked wide-head attention, the fused softcap head, the exact RoPE, the multi-tensor
-AdamWBF16 step) need no model state, so they compile on a daemon thread started before the checkpoint loads, beside
-the load's I/O; the post-load warm-up joins it, so no rank compiles one mid-step. A failure is logged and the kernel
-compiles at first use instead. ``HALO_GEMMA4_BACKGROUND_WARMUP=0`` turns the thread off."""
+# A fresh process compiles each Triton kernel on first use, a second or so apiece, and that is start-up time every
+# launch pays. The kernels here (chunked wide-head attention, the fused softcap head, the exact RoPE, the multi-tensor
+# AdamWBF16 step) need no model state, so they compile on a daemon thread started before the checkpoint loads, beside
+# the load's I/O; the post-load warm-up joins it, so no rank compiles one mid-step. A failure is logged and the kernel
+# compiles at first use instead. ``HALO_GEMMA4_BACKGROUND_WARMUP=0`` turns the thread off.
 
 from __future__ import annotations
 

@@ -107,3 +107,7 @@ def test_gemma4_mlp_overlap_respects_short_row_gate(monkeypatch):
     wrapped = gemma4_overlap._overlapped_forward(lambda self, h, *a, **kw: "orig")
     with mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=False):
         assert wrapped(layer, hidden) == "orig"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

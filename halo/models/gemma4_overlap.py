@@ -1,12 +1,12 @@
-"""Gemma 4's decoder layer with its dense MLP beside the routed experts' communication.
+"""Gemma 4's decoder layer with its dense MLP beside the routed experts' communication."""
 
-Every Gemma 4 MoE layer runs a dense ``Gemma4TextMLP`` and the routed experts on the same normed input, and adds their
-post-normed outputs. Upstream runs the MLP first, then the router, the DeepEP dispatch, the expert FFN and the combine;
-the dispatch and combine leave most SMs idle. Here the MLP and its post-norm run on a side stream, launched right
-before the router, so they fill those SMs. Autograd runs each backward node on the stream its forward ran on, so the
-MLP's backward also runs beside the experts' (the combine's backward is a dispatch, the dispatch's a combine). Every
-op takes the same inputs in the same dtype as upstream, so the results are the same. ``HALO_GEMMA4_MLP_OVERLAP=0`` turns
-it off."""
+# Every Gemma 4 MoE layer runs a dense ``Gemma4TextMLP`` and the routed experts on the same normed input, and adds
+# their post-normed outputs. Upstream runs the MLP first, then the router, the DeepEP dispatch, the expert FFN and the
+# combine; the dispatch and combine leave most SMs idle. Here the MLP and its post-norm run on a side stream, launched
+# right before the router, so they fill those SMs. Autograd runs each backward node on the stream its forward ran on,
+# so the MLP's backward also runs beside the experts' (the combine's backward is a dispatch, the dispatch's a combine).
+# Every op takes the same inputs in the same dtype as upstream, so the results are the same.
+# ``HALO_GEMMA4_MLP_OVERLAP=0`` turns it off.
 
 from __future__ import annotations
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import types
 from unittest import mock
 
+import pytest
 import torch
 import torch.nn as nn
 from torch.distributed.fsdp import FSDPModule
@@ -69,3 +70,7 @@ def test_wait_mlp_overlap_before_reducing_orders_wait_before_post_backward():
         group.post_backward("arg1")
 
     assert events == ["wait:cuda:0", "post_backward:('arg1',)"]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
