@@ -1,21 +1,19 @@
 """Inkling 2's text attention as a banded Triton kernel with the relative logits read in place, plus FlashAttention-3
-for the bias-free far part of a full-attention layer.
-
-Every query attends to the keys at distances ``0 .. extent - 1`` with ``position_bias[b, q, h, q - kv]`` added to its
-scaled score (the band), and, on a full-attention layer, to the keys at distances ``>= extent`` with no bias (the far
-part, a causal FA3 call on the shifted rows). The sink logit joins the softmax as one more key whose value is zero, so
-the output is the sink-free attention scaled by ``sigmoid(lse - sink)``, as ``inkling2_relative_flex`` computes it.
-
-The band's bias tile is an affine load (each row's distances are consecutive), and its gradient is written once per
-element by the dQ kernel, with no atomics: the FlexAttention kernel gathers the bias per score and scatters its
-gradient atomically, which made a 16k-token layer 4-6x slower than its matmuls. The backward runs every part against
-the merged output and log-normalizer (the ring-attention identity), so the parts' gradients are the merged softmax's.
-
-Covers one document per row with no padding; the caller keeps FlexAttention for anything else."""
+for the bias-free far part of a full-attention layer."""
+# Every query attends to the keys at distances ``0 .. extent - 1`` with ``position_bias[b, q, h, q - kv]`` added to its
+# scaled score (the band), and, on a full-attention layer, to the keys at distances ``>= extent`` with no bias (the far
+# part, a causal FA3 call on the shifted rows). The sink logit joins the softmax as one more key whose value is zero,
+# so the output is the sink-free attention scaled by ``sigmoid(lse - sink)``, as ``inkling2_relative_flex`` computes
+# it.
+#
+# The band's bias tile is an affine load (each row's distances are consecutive), and its gradient is written once per
+# element by the dQ kernel, with no atomics: the FlexAttention kernel gathers the bias per score and scatters its
+# gradient atomically, which made a 16k-token layer 4-6x slower than its matmuls. The backward runs every part against
+# the merged output and log-normalizer (the ring-attention identity), so the parts' gradients are the merged softmax's.
+#
+# Covers one document per row with no padding; the caller keeps FlexAttention for anything else.
 
 from __future__ import annotations
-
-import math
 
 import torch
 import triton
@@ -313,7 +311,7 @@ LEND = [False]
 def pooled_logits() -> list:
     """The free logits buffers and the projection tables. A CUDA graph captured over them reads and writes their
     addresses on every replay, so whoever keeps the graph keeps this list with it."""
-    return list(_LOGITS_POOL["free"]) + [entry[2] for entry in _PROJ_TABLES.values()]
+    return list(_LOGITS_POOL["free"]) + [entry[2] for entry in _proj_tables.values()]
 
 
 def drop_pooled_logits() -> None:
@@ -344,14 +342,14 @@ REL_GRAD_CONFIG = (32, 64, 2)  # the same for the relative logits' gradient (too
 # bits (a mask that varies along a row makes Triton load and store it element by element).
 SHEAR_BUILD_FAST_CONFIG = (16, 1024, 4)
 _TABLE_PAD = 64  # columns before distance ``aligned`` in the table: >= the gradient's column block, and 16
-_PROJ_TABLES: dict = {}
+_proj_tables: dict = {}
 
 
 def _shifted_proj(proj: torch.Tensor) -> torch.Tensor:
     """``[8, R, E + 2 * _TABLE_PAD]``: for each residue of a query modulo 8, the (frozen) projection from distance
     ``aligned - _TABLE_PAD`` on with zeros outside ``[0, E)``, so the column blocks a kernel reads for that residue
     start on 16-byte boundaries. Built once per projection tensor (kept with it, by identity and version)."""
-    hit = _PROJ_TABLES.get(id(proj))
+    hit = _proj_tables.get(id(proj))
     if hit is not None and hit[0] is proj and hit[1] == proj._version:
         return hit[2]
     rank, extent = proj.shape
@@ -360,9 +358,9 @@ def _shifted_proj(proj: torch.Tensor) -> torch.Tensor:
     inside = (idx >= 0) & (idx < extent)
     table = proj.detach()[:, idx.clamp(0, extent - 1)].permute(1, 0, 2)
     table = torch.where(inside[:, None, :], table, torch.zeros((), device=proj.device, dtype=proj.dtype)).contiguous()
-    if len(_PROJ_TABLES) >= 256:
-        _PROJ_TABLES.clear()
-    _PROJ_TABLES[id(proj)] = (proj, proj._version, table)
+    if len(_proj_tables) >= 256:
+        _proj_tables.clear()
+    _proj_tables[id(proj)] = (proj, proj._version, table)
     return table
 
 
@@ -864,6 +862,3 @@ def band_attention(
     hold = bool(hold) and torch.is_grad_enabled()
     return _BandAttention.apply(q, k, v, rel_states, proj, sinks, float(scale), int(window), bool(full), stash, hold)
 
-
-def head_dim_supported(dim: int) -> bool:
-    return dim in (64, 128) and math.log2(dim).is_integer()

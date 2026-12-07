@@ -77,3 +77,7 @@ def test_scope_is_restored_when_the_call_raises(monkeypatch):
     assert fused._fused_on()
     with fused._row_scope(None):
         assert fused._fused_on()
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

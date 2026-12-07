@@ -1,12 +1,12 @@
 """The softcapped cross-entropy of a frozen output head whose vocabulary width is not a multiple of 8, through
 Liger's own cross-entropy kernel on row chunks, as Liger's fused linear cross-entropy runs it, with both head GEMMs
-on a zero-padded copy of the weight.
-
-Inkling-2-Mini's head is ``[200058, H]``: a ``[rows, 200058]`` bf16 GEMM output has a leading dimension no aligned
-kernel takes, and cuBLAS falls back to a generic one that ran at a third of the aligned rate. Here the chunk's logits
-are ``[rows, Vp]`` (``Vp`` the next multiple of 64), the kernel reads and rewrites its first ``V`` columns through the
-row stride, and the padding columns hold exactly zero (zero weight rows), so they add nothing to the input gradient
-GEMM that runs on the padded weight too. The loss, its gradient and the token accuracy are Liger's, chunk for chunk."""
+on a zero-padded copy of the weight."""
+# Inkling-2-Mini's head is ``[200058, H]``: a ``[rows, 200058]`` bf16 GEMM output has a leading dimension no aligned
+# kernel takes, and cuBLAS falls back to a generic one that ran at a third of the aligned rate. Here the chunk's logits
+# are ``[rows, Vp]`` (``Vp`` the next multiple of 64), the kernel reads and rewrites its first ``V`` columns through
+# the row stride, and the padding columns hold exactly zero (zero weight rows), so they add nothing to the input
+# gradient GEMM that runs on the padded weight too. The loss, its gradient and the token accuracy are Liger's, chunk
+# for chunk.
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ CE_TABLE_MIN_ROWS = 1024
 CE_TABLE_CONFIG = (2048, 8)
 # exp(-softcap) must stay a normal fp32 (the target's 1 - tanh^2 is read as a quotient of two table entries).
 _CE_TABLE_MAX_SOFTCAP = 80.0
-_CE_TABLES: dict = {}
+_ce_tables: dict = {}
 
 
 @triton.jit
@@ -118,13 +118,13 @@ def _ce_table(softcap: float, device: torch.device) -> torch.Tensor:
     """``[65536, 2]`` fp32 over the bf16 bit patterns ``x``: ``exp(softcap * tanh(x / softcap))`` and that times
     ``1 - tanh(x / softcap)^2``, computed in fp64 (a NaN pattern holds zeros)."""
     key = (softcap, device)
-    table = _CE_TABLES.get(key)
+    table = _ce_tables.get(key)
     if table is None:
         bits = torch.arange(65536, dtype=torch.int32, device=device).to(torch.int16)
         tanh = torch.tanh(bits.view(torch.bfloat16).double() / softcap)
         capped = torch.exp(softcap * tanh)
         table = torch.nan_to_num(torch.stack((capped, capped * (1.0 - tanh * tanh)), dim=1).float(), nan=0.0)
-        table = _CE_TABLES[key] = table.contiguous()
+        table = _ce_tables[key] = table.contiguous()
     return table
 
 

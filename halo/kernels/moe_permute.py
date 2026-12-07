@@ -190,15 +190,15 @@ def gather_reduce_rows(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.T
 # kernel that gathers its row tiles) sets DEFER_GATHER[0] around the sort: the node then returns its output unwritten
 # and leaves ``(output, tokens, sorted_token_idx)`` here for that reader (:func:`deferred_gather`).
 DEFER_GATHER = [False]
-_DEFERRED: list = []
+_deferred: list = []
 
 
 def deferred_gather(rows: torch.Tensor):
     """``(tokens, sorted_token_idx)`` when ``rows`` is the unwritten output of a deferred gather, else None."""
-    if _DEFERRED:
-        out = _DEFERRED[0][0]
+    if _deferred:
+        out = _deferred[0][0]
         if out is rows or (out.shape == rows.shape and out.dtype == rows.dtype and out.data_ptr() == rows.data_ptr()):
-            return _DEFERRED[0][1], _DEFERRED[0][2]
+            return _deferred[0][1], _deferred[0][2]
     return None
 
 
@@ -206,7 +206,7 @@ def materialize_gather(rows: torch.Tensor | None) -> None:
     """Write a deferred gather's output after all (its reader could not gather in place) and forget it; ``None``
     only forgets it (its reader did)."""
     source = deferred_gather(rows) if rows is not None else None
-    _DEFERRED.clear()
+    _deferred.clear()
     if source is not None:
         gather_rows(source[0], source[1], out=rows)
 
@@ -239,11 +239,11 @@ class MoEGatherPermute(torch.autograd.Function):
     def forward(ctx, tokens: torch.Tensor, sorted_token_idx: torch.Tensor, inv_map: torch.Tensor):
         ctx.save_for_backward(inv_map)
         ctx.link, GATHER_LINK[0] = GATHER_LINK[0], None
-        _DEFERRED.clear()
+        _deferred.clear()
         if tokens.is_cuda and tokens.dim() == 2 and tokens.is_floating_point() and sorted_token_idx.dtype == torch.long:
             if DEFER_GATHER[0]:
                 out = torch.empty((sorted_token_idx.shape[0], tokens.shape[-1]), device=tokens.device, dtype=tokens.dtype)
-                _DEFERRED.append((out, tokens.detach(), sorted_token_idx))
+                _deferred.append((out, tokens.detach(), sorted_token_idx))
                 return out
             return gather_rows(tokens, sorted_token_idx)
         return tokens.index_select(0, sorted_token_idx)

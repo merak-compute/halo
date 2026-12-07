@@ -1,18 +1,17 @@
 """The block / message attention residual (:func:`halo.kernels.inkling2_loop_fused.block_residual`), forward and
-backward, as CUDA kernels that read each token's rows once.
-
-The Triton kernels make two passes over a token's rows (the norms and dots, then the outputs); at 16,384 tokens the
-second pass comes from DRAM, not L2 (their rate over both passes, ~3.8 TB/s, is the device's). Here one block of 288
-threads takes one token, stages its rows (and in the backward its output gradients) in shared memory as they are,
-reduces the norms and dots, and writes the outputs from shared memory, 16 bytes a thread at a time. Another reduction
-order than the Triton kernels', so only for the steps that need not keep the exact one (``relaxed``, above 1,024
-tokens).
-
-Plain CUDA (no torch headers), one source per direction and query count, built by six ``nvcc`` processes at once and
-linked into a shared library called through ``ctypes``: the build starts in the background when the model's config is
-seen (:func:`start_build`), so it runs while the weights load (~10 s, done before they are), and
-:func:`finish_build` (the kernel warm-up's start) waits for it. The library is kept under /tmp by source hash for
-later processes. Where nvcc, the build or the load fails, the Triton kernels serve."""
+backward, as CUDA kernels that read each token's rows once."""
+# The Triton kernels make two passes over a token's rows (the norms and dots, then the outputs); at 16,384 tokens the
+# second pass comes from DRAM, not L2 (their rate over both passes, ~3.8 TB/s, is the device's). Here one block of 288
+# threads takes one token, stages its rows (and in the backward its output gradients) in shared memory as they are,
+# reduces the norms and dots, and writes the outputs from shared memory, 16 bytes a thread at a time. Another reduction
+# order than the Triton kernels', so only for the steps that need not keep the exact one (``relaxed``, above 1,024
+# tokens).
+#
+# Plain CUDA (no torch headers), one source per direction and query count, built by six ``nvcc`` processes at once and
+# linked into a shared library called through ``ctypes``: the build starts in the background when the model's config is
+# seen (:func:`start_build`), so it runs while the weights load (~10 s, done before they are), and :func:`finish_build`
+# (the kernel warm-up's start) waits for it. The library is kept under /tmp by source hash for later processes. Where
+# nvcc, the build or the load fails, the Triton kernels serve.
 
 from __future__ import annotations
 

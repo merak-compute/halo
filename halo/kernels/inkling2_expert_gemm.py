@@ -1,11 +1,10 @@
-"""Grouped GEMMs over a frozen bf16 expert bank for steps with few routed rows per expert.
-
-At a few dozen to a few hundred rows per expert a grouped expert GEMM streams its whole bank (Inkling-2-Mini's
-gate/up bank is 1.36 GB) and the device's read rate bounds it; torch's grouped GEMM (CUTLASS) reads it at ~3.1 TB/s.
-Here one program takes one row tile of one expert (found from the group ends) and one column tile, the row tiles of an
-expert launched next to each other so they share its weight tile in L2. Each output is accumulated in fp32 over the
-reduction dim in order, as CUTLASS does: the outputs are bit for bit F.grouped_mm's (checked at every shape and tile
-they run)."""
+"""Grouped GEMMs over a frozen bf16 expert bank for steps with few routed rows per expert."""
+# At a few dozen to a few hundred rows per expert a grouped expert GEMM streams its whole bank (Inkling-2-Mini's
+# gate/up bank is 1.36 GB) and the device's read rate bounds it; torch's grouped GEMM (CUTLASS) reads it at ~3.1 TB/s.
+# Here one program takes one row tile of one expert (found from the group ends) and one column tile, the row tiles of
+# an expert launched next to each other so they share its weight tile in L2. Each output is accumulated in fp32 over
+# the reduction dim in order, as CUTLASS does: the outputs are bit for bit F.grouped_mm's (checked at every shape and
+# tile they run).
 
 from __future__ import annotations
 

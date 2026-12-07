@@ -1,11 +1,10 @@
-"""Inkling-2-Mini's decoder layers on the fused kernels of :mod:`halo.kernels.inkling2_loop_fused`.
-
-The layer, its attention and the block / message residuals compute what the family's patched forwards compute
-(:mod:`halo.models.families.inkling2`), with each per-token elementwise chain (norms, clips, the short convolutions
-and the residual adds around them, the message gates, the output gate, the softcapped SwiGLU) one kernel forward and
-one backward. A call the kernels do not cover (a KV cache, a padding or convolution mask, packed documents, an eager
-attention, a trained weight the kernels hold frozen, a dtype other than bf16) runs the patched forward it wraps.
-``HALO_INKLING2_FUSED=0`` leaves every class as the family's patches left it."""
+"""Inkling-2-Mini's decoder layers on the fused kernels of :mod:`halo.kernels.inkling2_loop_fused`."""
+# The layer, its attention and the block / message residuals compute what the family's patched forwards compute
+# (:mod:`halo.models.families.inkling2`), with each per-token elementwise chain (norms, clips, the short convolutions
+# and the residual adds around them, the message gates, the output gate, the softcapped SwiGLU) one kernel forward and
+# one backward. A call the kernels do not cover (a KV cache, a padding or convolution mask, packed documents, an eager
+# attention, a trained weight the kernels hold frozen, a dtype other than bf16) runs the patched forward it wraps.
+# ``HALO_INKLING2_FUSED=0`` leaves every class as the family's patches left it.
 
 from __future__ import annotations
 
@@ -33,7 +32,6 @@ from halo.env import (
     inkling2_moe_gather_enabled,
     inkling2_moe_tail_enabled,
     inkling2_expert_gemm_enabled,
-    inkling2_fast_router_enabled,
     inkling2_padded_head_enabled,
     inkling2_read_norm_enabled,
     inkling2_table_cross_entropy_enabled,
@@ -97,8 +95,8 @@ def _row_length(tensor) -> int | None:
 
 
 # The (text config, device) whose kernels are still to be compiled, and whether a warm-up was noted in this process.
-_WARM_PENDING: list[tuple] = []
-_WARM_NOTED: list[bool] = []
+_warm_pending: list[tuple] = []
+_warm_noted: list[bool] = []
 
 
 def finish_inkling2_loop_fused_warm_up() -> None:
@@ -107,9 +105,9 @@ def finish_inkling2_loop_fused_warm_up() -> None:
     launches segfaulted so), and the model load and the accelerator's set-up both write it; with the main thread
     waiting here, nothing does. Called before the trainer builds its accelerator, and by the first fused call. The
     time before the measured steps is not scored, so nothing is gained by overlapping the load."""
-    if not _WARM_PENDING:
+    if not _warm_pending:
         return
-    text, device = _WARM_PENDING.pop()
+    text, device = _warm_pending.pop()
     from halo.kernels import inkling2_br_cuda  # noqa: PLC0415
 
     # The CUDA block residual's library, built in the background since the config was seen.
@@ -127,7 +125,7 @@ def finish_inkling2_loop_fused_warm_up() -> None:
 def _kernels():
     from halo.kernels import inkling2_loop_fused  # noqa: PLC0415 - Triton loads with the first fused call
 
-    if _WARM_PENDING and threading.current_thread() is threading.main_thread():
+    if _warm_pending and threading.current_thread() is threading.main_thread():
         finish_inkling2_loop_fused_warm_up()
     return inkling2_loop_fused
 
@@ -164,9 +162,6 @@ def _warm_jobs(text, device: torch.device) -> list:
         logits = k.router_logits(flat, z(experts, hidden, dtype=fp32, grad=False))
         logits.grad_fn.indices = torch.zeros((tokens, text.num_experts_per_tok), device=device, dtype=torch.int64)
         run(logits, [flat])
-        # The tensor-core logits of the steps above 4,096 tokens (both tiles).
-        for large in (False, True):
-            k.router_fast(flat.detach(), z(experts, hidden, dtype=fp32, grad=False), large)
 
     def residuals():
         combos = [(0, True, 1, fp32)]
@@ -360,13 +355,13 @@ def _warm(jobs: list, device: torch.device) -> None:
 def start_inkling2_loop_fused_warm_up(config) -> None:
     """Note an Inkling-2-Mini config on CUDA whose fused kernels to compile, once per process;
     :func:`finish_inkling2_loop_fused_warm_up` compiles them (five threads, ~13 s; one thread took 24 s)."""
-    if _WARM_NOTED or not inkling2_fused_enabled() or not torch.cuda.is_available():
+    if _warm_noted or not inkling2_fused_enabled() or not torch.cuda.is_available():
         return
     text = config.get_text_config() if hasattr(config, "get_text_config") else config
     if getattr(text, "model_type", None) != "inkling2_loop_text":
         return
-    _WARM_NOTED.append(True)
-    _WARM_PENDING.append((text, torch.device("cuda", torch.cuda.current_device())))
+    _warm_noted.append(True)
+    _warm_pending.append((text, torch.device("cuda", torch.cuda.current_device())))
     from halo.kernels import inkling2_br_cuda  # noqa: PLC0415
 
     # nvcc in a process of its own while the weights load (see inkling2_br_cuda).
@@ -476,18 +471,18 @@ def _message_gate(gate, hidden: torch.Tensor, message: torch.Tensor) -> torch.Te
 
 
 _ALL_ONES_ATTR = "_halo_fused_all_ones"
-_FA3: list[bool] = []
+_fa3: list[bool] = []
 
 
 def _fa3_available() -> bool:
-    if not _FA3:
+    if not _fa3:
         try:
             from flash_attn_interface import _flash_attn_backward, _flash_attn_forward  # noqa: F401, PLC0415
 
-            _FA3.append(torch.cuda.get_device_capability()[0] == 9)
+            _fa3.append(torch.cuda.get_device_capability()[0] == 9)
         except Exception:  # noqa: BLE001 - no FA3 build: full layers keep FlexAttention
-            _FA3.append(False)
-    return _FA3[0]
+            _fa3.append(False)
+    return _fa3[0]
 
 
 def _band_covers(attn, query: torch.Tensor, attention_mask, extent: int) -> bool:
@@ -1052,7 +1047,6 @@ def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, p
             block_states, extra_block, residual, mlp_input.query, post_norm.weight, post_norm.variance_epsilon, dtype,
             mlp_input.norm.eps, link=link, sink=mlp_sink,
         )
-        _ROUTE_SHAPE[0] = (hidden_states.shape[0], hidden_states.shape[1])
         moe_out = layer.mlp(moe_in)
         return k.conv_residual_out(moe_out, _conv_weight(layer.post_mlp_convolution), residual, link)
     mlp_h = _only_row(k.block_residual(*mlp_args, link=link, sink=mlp_sink, relaxed=relaxed))
@@ -1070,7 +1064,6 @@ def _fused_layer(layer, hidden_states, block_states, messages, attention_mask, p
         )
     else:
         moe_in = _norm_cast(layer.post_attention_layernorm, mlp_h, dtype, row(mlp_lazy, 0), norm_out)
-    _ROUTE_SHAPE[0] = (hidden_states.shape[0], hidden_states.shape[1])
     moe_out = layer.mlp(moe_in)
     return k.conv_residual_out(moe_out, _conv_weight(layer.post_mlp_convolution), residual, link)
 
@@ -1674,7 +1667,6 @@ def _install_moe_tail(ep_cls) -> None:
         )
         with torch.amp.autocast("cuda", dtype=output_dtype):
             gate_up = self._expert_base_proj(sorted_tokens, "gate_up_proj", offs, output_dtype)
-        stash = None
         act = self.act_fn
         return _kernels().frozen_moe_tail(
             gate_up.contiguous(),
@@ -1685,7 +1677,6 @@ def _install_moe_tail(ep_cls) -> None:
             inv_map,
             act.gate_softcap.softcap,
             act.up_softcap.softcap,
-            stash,
         )
 
     setattr(_compute_experts_grouped, _MARK, True)
@@ -1799,22 +1790,11 @@ def _install_router(ep_cls) -> None:
         # these logits, so their gradient is zero at every other expert.
         gate = getattr(self, "gate", None)
         weight = getattr(gate, "weight", None)
-        # Above ROUTER_FAST_MIN_TOKENS the node's tensor-core logits serve every call, with a graph or not: a
-        # checkpointed call's first pass and its recompute route alike (agent-1, j000260). Only for rows longer than
-        # _ROUTER_FAST_MIN_LENGTH: at 1024x16 these logits raised the losses of steps 5-8 by 1-2% (0.9848 against
-        # 0.9749 over steps 2-8), where 2048x8, 4096x5, 8192x1/2 and 16384x1 moved by 0.1%.
-        batch, length = _ROUTE_SHAPE[0]
-        fast = (
-            inkling2_fast_router_enabled()
-            and flat.dim() == 2
-            and flat.shape[0] > _kernels().ROUTER_FAST_MIN_TOKENS
-            and batch * length == flat.shape[0]
-            and length >= _ROUTER_FAST_MIN_LENGTH
-        )
         if not (
             _fused_on()
             and inkling2_sparse_router_enabled()
-            and (fast or (torch.is_grad_enabled() and flat.requires_grad))
+            and torch.is_grad_enabled()
+            and flat.requires_grad
             and flat.is_cuda
             and flat.dim() == 2
             and isinstance(weight, torch.Tensor)
@@ -1824,7 +1804,7 @@ def _install_router(ep_cls) -> None:
             and type(self)._router_logits is _ROUTER_LOGITS[0]
         ):
             return upstream(self, flat, **kwargs)
-        logits = _kernels().router_logits(flat, weight, fast)
+        logits = _kernels().router_logits(flat, weight)
         indices, weights = _route_tokens(self, logits)
         if logits.grad_fn is not None and indices.dim() == 2:
             logits.grad_fn.indices = indices
@@ -1840,10 +1820,6 @@ def _install_router(ep_cls) -> None:
 # The ``_router_logits`` the node above stands for (``F.linear(flat.float(), gate.weight.float())``): a subclass that
 # overrides it keeps its own.
 _ROUTER_LOGITS: list = [None]
-# (batch, length) of the fused decoder call whose MLP is running (set by _fused_layer), and the row length from which
-# its router may take the tensor-core logits.
-_ROUTE_SHAPE: list = [(0, 0)]
-_ROUTER_FAST_MIN_LENGTH = 2048
 _ROUTE_ATTR = "_halo_route"
 
 
@@ -1904,9 +1880,9 @@ class _TextStack(torch.nn.Module):
         return self.text(inputs_embeds=embeds, position_ids=self.position_ids, use_cache=False).last_hidden_state
 
 
-_GRAPHED: dict = {}
-_GRAPH_BUFFERS: dict = {}
-_GRAPHS_OFF: list[str] = []
+_graphed: dict = {}
+_graph_buffers: dict = {}
+_graphs_off: list[str] = []
 # A captured shape's activations stay in its graph pool for the run; past this many tokens a step is device-bound.
 _GRAPH_MAX_TOKENS = 4096
 
@@ -1925,11 +1901,11 @@ def _graph_position_ids(batch: int, length: int, device: torch.device) -> torch.
 def _release_graphs() -> None:
     """Drop the captured graphs and return their pool. A graphed module's forward closure refers back to the module,
     so only the cycle collector frees it, and with it the pool's activations."""
-    if _GRAPHED:
+    if _graphed:
         from halo.kernels.inkling2_band_attention import drop_pooled_logits  # noqa: PLC0415
 
-        _GRAPHED.clear()
-        _GRAPH_BUFFERS.clear()
+        _graphed.clear()
+        _graph_buffers.clear()
         drop_pooled_logits()
         gc.collect()
         torch.cuda.empty_cache()
@@ -1942,13 +1918,13 @@ def _graphed_stack(model, input_ids, kwargs):
     """A graphed ``input_ids -> last hidden state`` for this batch, or None for the eager forward. Only for a shape
     whose checkpoint plan keeps every decoder call (no checkpoint to replay), a step bound by the host (few tokens),
     and a batch with no padding; the capture is held to the eager forward of the same batch bit for bit."""
-    if _GRAPHS_OFF or not inkling2_cuda_graphs_enabled():
+    if _graphs_off or not inkling2_cuda_graphs_enabled():
         return None
     if input_ids is None or input_ids.dim() != 2 or not input_ids.is_cuda:
         return None
     batch, length = input_ids.shape
     key = (batch, length)
-    if _GRAPHED and key not in _GRAPHED:
+    if _graphed and key not in _graphed:
         # Another shape: its graph pool would sit in this shape's memory plan.
         _release_graphs()
     if key not in _PLAN.final or _PLAN.plans.get(key) != _PLAN.total or _PLAN.total == 0:
@@ -1963,7 +1939,7 @@ def _graphed_stack(model, input_ids, kwargs):
     mask = kwargs.get("attention_mask")
     if mask is not None and not bool(mask.bool().all()):
         return None
-    graphed = _GRAPHED.get(key)
+    graphed = _graphed.get(key)
     if graphed is not None:
         return graphed
     try:
@@ -1977,17 +1953,17 @@ def _graphed_stack(model, input_ids, kwargs):
         if not agrees:
             raise RuntimeError("the captured forward differs from the eager one")
     except Exception as error:  # noqa: BLE001 - any capture problem keeps the eager step
-        _GRAPHS_OFF.append(f"{type(error).__name__}: {error}")
-        logger.warning(f"Inkling-2-Mini CUDA graphs off: {_GRAPHS_OFF[0][:300]}")
+        _graphs_off.append(f"{type(error).__name__}: {error}")
+        logger.warning(f"Inkling-2-Mini CUDA graphs off: {_graphs_off[0][:300]}")
         _release_graphs()
         return None
     logger.info(f"Inkling-2-Mini decoder captured as CUDA graphs at batch x length {key}")
     from halo.kernels.inkling2_band_attention import pooled_logits  # noqa: PLC0415
 
-    _GRAPHED[key] = graphed
+    _graphed[key] = graphed
     # The graphs replay over the band attention's pooled logits buffers and the routers' cached fp32 weights: held
     # for as long as the graphs are.
-    _GRAPH_BUFFERS[key] = pooled_logits() + _kernels().fp32_weights()
+    _graph_buffers[key] = pooled_logits() + _kernels().fp32_weights()
     return graphed
 
 
@@ -2148,4 +2124,4 @@ def install_inkling2_loop_fused() -> None:
     _install_expert_gemm(EPInkling2LoopMoELayer)
     head_cls = loop_modeling.Inkling2LoopForConditionalGeneration
     if not getattr(head_cls.forward, _MARK, False):
-        head_cls.forward = _head_forward(head_cls.forward)
+        patch_layer_forward(head_cls, _head_forward(head_cls.forward))

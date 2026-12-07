@@ -1,10 +1,9 @@
-"""transformers' progress bar with its per-step work moved off the gap between optimizer steps.
-
-``ProgressCallback`` updates the bar at every step end and writes every log line as it is logged: 0.15 ms and 0.2 ms of
-host time (formatting, a terminal write, a redraw) at the one point of a step where the device has nothing queued, since
-the step's end has just drained it. Here both are queued and run once the next step's backward is launched (or at the
-next event that is not part of a step: evaluation, a save, an epoch's or the run's end, interpreter exit), so the same
-lines appear in the same order, a fraction of a step later."""
+"""transformers' progress bar with its per-step work moved off the gap between optimizer steps."""
+# ``ProgressCallback`` updates the bar at every step end and writes every log line as it is logged: 0.15 ms and 0.2 ms
+# of host time (formatting, a terminal write, a redraw) at the one point of a step where the device has nothing queued,
+# since the step's end has just drained it. Here both are queued and run once the next step's backward is launched (or
+# at the next event that is not part of a step: evaluation, a save, an epoch's or the run's end, interpreter exit), so
+# the same lines appear in the same order, a fraction of a step later.
 
 from __future__ import annotations
 

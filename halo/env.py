@@ -190,13 +190,6 @@ def inkling2_sparse_router_enabled() -> bool:
     return env_flag("HALO_INKLING2_SPARSE_ROUTER", True)
 
 
-def inkling2_fast_router_enabled() -> bool:
-    """Whether, above 4096 tokens a step, Inkling-2-Mini's fp32 router logits run on the tensor cores (bf16 input
-    times the fp32 weight split into two bf16 parts, fp32 accumulation) instead of the fp32 GEMM on the input's fp32
-    copy (``halo/kernels/inkling2_loop_fused.py``)."""
-    return env_flag("HALO_INKLING2_FAST_ROUTER", False)
-
-
 def inkling2_table_cross_entropy_enabled() -> bool:
     """Whether, above 1,024 tokens a step, Inkling-2-Mini's padded head runs its softcapped cross-entropy in Halo's
     kernel (vector loads and stores, the softcap and the exponential from a table over the bf16 values) instead of

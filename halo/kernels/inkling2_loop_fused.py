@@ -1,20 +1,18 @@
-"""Fused Triton kernels for Inkling-2-Mini's per-token elementwise chains, forward and backward.
-
-Each op computes what the upstream module chain computes, in the same precision (fp32 math, the same bf16 roundings
-at the same places), as one kernel instead of a dozen eager ones:
-
-- :func:`softcapped_swiglu_packed`: ``Inkling2LoopSoftcappedSwiGLU`` over a fused ``[gate | up]`` expert output.
-- :func:`block_residual`: ``Inkling2LoopBlockAttentionResidual`` / ``Inkling2LoopMessageAttentionResidual`` (the
-  normalized block states attended by learned queries), without materializing the concatenated stack.
-- :func:`conv_residual_fp32` / :func:`conv_residual_out`: a frozen ``Inkling2LoopShortConvolution`` fused with the
-  decoder layer's residual add before and after it.
-- :func:`head_norm`: the per-head L2 clip / scaled L2 clip / log-scaled clip / unweighted RMS norm of the attention
-  projections, optionally after the K/V short convolution.
-- :func:`gated_output`: ``sigmoid(gate) * attn`` of ``Inkling2LoopGatedOutputProjection``.
-- :func:`message_norm_cat` / :func:`message_combine`: the elementwise halves of ``Inkling2LoopMessageGate``.
-
-Every frozen weight (conv taps, scales, queries) takes no gradient here; callers fall back to the eager modules when one
-requires it."""
+"""Fused Triton kernels for Inkling-2-Mini's per-token elementwise chains, forward and backward."""
+# Each op computes what the upstream module chain computes, in the same precision (fp32 math, the same bf16 roundings
+# at the same places), as one kernel instead of a dozen eager ones:
+#
+# - :func:`softcapped_swiglu_packed`: ``Inkling2LoopSoftcappedSwiGLU`` over a fused ``[gate | up]`` expert output. -
+# :func:`block_residual`: ``Inkling2LoopBlockAttentionResidual`` / ``Inkling2LoopMessageAttentionResidual`` (the
+# normalized block states attended by learned queries), without materializing the concatenated stack. -
+# :func:`conv_residual_fp32` / :func:`conv_residual_out`: a frozen ``Inkling2LoopShortConvolution`` fused with the
+# decoder layer's residual add before and after it. - :func:`head_norm`: the per-head L2 clip / scaled L2 clip /
+# log-scaled clip / unweighted RMS norm of the attention projections, optionally after the K/V short convolution. -
+# :func:`gated_output`: ``sigmoid(gate) * attn`` of ``Inkling2LoopGatedOutputProjection``. - :func:`message_norm_cat` /
+# :func:`message_combine`: the elementwise halves of ``Inkling2LoopMessageGate``.
+#
+# Every frozen weight (conv taps, scales, queries) takes no gradient here; callers fall back to the eager modules when
+# one requires it.
 
 from __future__ import annotations
 
@@ -178,7 +176,7 @@ def _weighted_gather_kernel(g_ptr, idx_ptr, w_ptr, out_ptr, rows_total, H: tl.co
 
 class _FrozenMoETail(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, gate_up, down, offs, weights, sorted_token_idx, inv_map, gate_cap, up_cap, stash, small):
+    def forward(ctx, gate_up, down, offs, weights, sorted_token_idx, inv_map, gate_cap, up_cap, small):
         from halo.kernels.inkling2_expert_gemm import forward_mm  # noqa: PLC0415
         from halo.kernels.moe_permute import gather_reduce_rows  # noqa: PLC0415
 
@@ -186,20 +184,14 @@ class _FrozenMoETail(torch.autograd.Function):
         # A split sort's small ends (halo.kernels.inkling2_expert_gemm.small_ends), for both grouped GEMMs.
         ctx.small = small
         weights = weights.contiguous()
-        recorded = stash.pop("moe", None) if stash is not None else None
-        if recorded is not None:
-            out = recorded
-        else:
-            m = gate_up.shape[-1] // 2
-            activation = torch.empty((gate_up.shape[0], m), device=gate_up.device, dtype=gate_up.dtype)
-            total = activation.numel()
-            if total:
-                _swiglu_fwd_kernel[(triton.cdiv(total, _ELEMENTWISE_BLOCK),)](
-                    gate_up, activation, total, m, gate_cap, up_cap, BLOCK=_ELEMENTWISE_BLOCK, num_warps=4
-                )
-            out = gather_reduce_rows(forward_mm(activation, down, offs, small=small).contiguous(), inv_map, weights)
-            if stash is not None and not torch.is_grad_enabled():
-                stash["moe"] = out
+        m = gate_up.shape[-1] // 2
+        activation = torch.empty((gate_up.shape[0], m), device=gate_up.device, dtype=gate_up.dtype)
+        total = activation.numel()
+        if total:
+            _swiglu_fwd_kernel[(triton.cdiv(total, _ELEMENTWISE_BLOCK),)](
+                gate_up, activation, total, m, gate_cap, up_cap, BLOCK=_ELEMENTWISE_BLOCK, num_warps=4
+            )
+        out = gather_reduce_rows(forward_mm(activation, down, offs, small=small).contiguous(), inv_map, weights)
         ctx.save_for_backward(gate_up, down, offs, weights, sorted_token_idx.contiguous())
         ctx.caps = (gate_cap, up_cap)
         return out
@@ -232,20 +224,18 @@ class _FrozenMoETail(torch.autograd.Function):
                 gate_up, grad_activation, weights, d_gate_up, d_weights, rows, M=m, GATE_CAP=gate_cap,
                 UP_CAP=up_cap, ROWS=8, BLOCK=128, num_warps=4,
             )
-        return d_gate_up, None, None, d_weights.to(weights.dtype), None, None, None, None, None, None
+        return d_gate_up, None, None, d_weights.to(weights.dtype), None, None, None, None, None
 
 
-def frozen_moe_tail(gate_up, down, offs, weights, sorted_token_idx, inv_map, gate_cap, up_cap, stash=None):
+def frozen_moe_tail(gate_up, down, offs, weights, sorted_token_idx, inv_map, gate_cap, up_cap):
     """``out[token] = sum_k w[j] * (swiglu(gate_up[j]) @ down[expert(j)])`` over the token's routed rows ``j`` (sorted by
     expert, ``offs`` their int32 group ends, ``inv_map`` each token's rows): the forward of the SwiGLU, grouped GEMM
     and weighted unpermute it replaces, bit for bit. Holds only ``gate_up`` for the backward, which takes the routing
-    weights' gradient ``<grad_out @ down.T, activation>`` from the transposed GEMM it runs anyway. ``down`` frozen.
-    ``stash``: a checkpointed call's slot; the recompute takes the first pass's output and runs none of the three."""
+    weights' gradient ``<grad_out @ down.T, activation>`` from the transposed GEMM it runs anyway. ``down`` frozen."""
     from halo.kernels.inkling2_expert_gemm import small_ends  # noqa: PLC0415
 
     return _FrozenMoETail.apply(
-        gate_up, down, offs, weights, sorted_token_idx, inv_map, float(gate_cap), float(up_cap), stash,
-        small_ends(offs),
+        gate_up, down, offs, weights, sorted_token_idx, inv_map, float(gate_cap), float(up_cap), small_ends(offs),
     )
 
 
@@ -344,54 +334,7 @@ _WIDEN_MIN_ELEMENTS = 4096 * 2304
 ROUTER_BWD_CONFIG = (16, 256, 4)
 
 
-@triton.jit
-def _router_fwd_kernel(X, W, Y, M, K: tl.constexpr, N: tl.constexpr, PARTS: tl.constexpr, BM: tl.constexpr,
-                       BN: tl.constexpr, BK: tl.constexpr):
-    """``Y[M, N]`` fp32 = ``X[M, K]`` (bf16) times the sum of ``PARTS`` bf16 weights ``[N, K]`` transposed, on the
-    tensor cores with fp32 accumulation: each product of a bf16 input and a bf16 part is exact in fp32. (agent-1's
-    kernel, j000260.)"""
-    rows = (tl.program_id(0) * BM + tl.arange(0, BM)).to(tl.int64)
-    ok = rows < M
-    cols = tl.program_id(1) * BN + tl.arange(0, BN)
-    acc = tl.zeros([BM, BN], tl.float32)
-    for k0 in range(0, K, BK):
-        k = k0 + tl.arange(0, BK)
-        x = tl.load(X + rows[:, None] * K + k[None, :], mask=ok[:, None], other=0.0)
-        for p in tl.static_range(PARTS):
-            w = tl.load(W + p * N * K + cols[None, :] * K + k[:, None])
-            acc = tl.dot(x, w, acc)
-    tl.store(Y + rows[:, None] * N + cols[None, :], acc, mask=ok[:, None])
-
-
-# Tokens per step above which the router logits run on the tensor cores (agent-1, j000260: [16384, 2304] x [128]:
-# the fp32 GEMM and the input's fp32 copy 0.305 ms, this 0.040; logits within ~7e-6 of the largest). At and below
-# it, the fp32 GEMM: 4096x1's five-step trajectory is as chaotic as 1024x1's, and with these logits its mean loss
-# left the band (0.9113 against the base's 0.9056).
-ROUTER_FAST_MIN_TOKENS = 4096
-# The fp32 weight as a sum of this many bf16 parts (the residual after two: 2^-17 of each weight).
-ROUTER_PARTS = 2
-_ROUTER_PARTS_CACHE: dict = {}
-
-
-def _router_parts(weight: torch.Tensor) -> torch.Tensor:
-    """``[ROUTER_PARTS, N, K]`` bf16 parts summing to ``weight`` (frozen), cached by identity and version."""
-    hit = _ROUTER_PARTS_CACHE.get(id(weight))
-    if hit is not None and hit[0] is weight and hit[1] == weight._version:
-        return hit[2]
-    with torch.no_grad():
-        parts, rest = [], weight.detach().float()
-        for _ in range(ROUTER_PARTS):
-            part = rest.to(torch.bfloat16)
-            parts.append(part)
-            rest = rest - part.float()
-        stacked = torch.stack(parts).contiguous()
-    if len(_ROUTER_PARTS_CACHE) >= 256:
-        _ROUTER_PARTS_CACHE.clear()
-    _ROUTER_PARTS_CACHE[id(weight)] = (weight, weight._version, stacked)
-    return stacked
-
-
-_FP32_WEIGHTS: dict = {}
+_fp32_weights: dict = {}
 
 
 def _fp32_weight(weight: torch.Tensor) -> torch.Tensor:
@@ -402,54 +345,20 @@ def _fp32_weight(weight: torch.Tensor) -> torch.Tensor:
         return weight
     # By storage address: an entry holds the tensor it was made from, so the address stays that tensor's.
     key = (weight.data_ptr(), tuple(weight.shape), weight.dtype)
-    hit = _FP32_WEIGHTS.get(key)
+    hit = _fp32_weights.get(key)
     if hit is not None and hit[1] == weight._version:
         return hit[2]
-    if len(_FP32_WEIGHTS) >= 256:
-        _FP32_WEIGHTS.clear()
+    if len(_fp32_weights) >= 256:
+        _fp32_weights.clear()
     wide = weight.detach().float().contiguous()
-    _FP32_WEIGHTS[key] = (weight, weight._version, wide)
+    _fp32_weights[key] = (weight, weight._version, wide)
     return wide
 
 
 def fp32_weights() -> list:
     """The cached fp32 copies: a CUDA graph captured over them reads their addresses on every replay, so whoever
     keeps the graph keeps this list with it."""
-    return [entry[2] for entry in _FP32_WEIGHTS.values()]
-
-
-def _router_fast_covers(x: torch.Tensor, weight: torch.Tensor) -> bool:
-    from halo.env import inkling2_fast_router_enabled  # noqa: PLC0415
-
-    return (
-        inkling2_fast_router_enabled()
-        and x.dim() == 2
-        and x.dtype == torch.bfloat16
-        and x.is_cuda
-        and x.shape[0] > ROUTER_FAST_MIN_TOKENS
-        and weight.dim() == 2
-        and weight.shape[0] % 64 == 0
-        and weight.shape[1] % 64 == 0
-        and weight.shape[1] == x.shape[1]
-    )
-
-
-def router_fast(x: torch.Tensor, weight: torch.Tensor, large: bool | None = None) -> torch.Tensor:
-    """See _router_fwd_kernel; ``large`` (default: above 8,192 rows) picks the tile."""
-    parts = _router_parts(weight)
-    x = x.contiguous()
-    rows, width = x.shape
-    experts = weight.shape[0]
-    if large is None:
-        large = rows > 8192
-    bm, warps, stages = (128, 8, 3) if large else (64, 4, 4)
-    bn = 128 if experts % 128 == 0 else 64
-    y = torch.empty((rows, experts), device=x.device, dtype=torch.float32)
-    _router_fwd_kernel[(triton.cdiv(rows, bm), experts // bn)](
-        x, parts, y, rows, K=width, N=experts, PARTS=parts.shape[0], BM=bm, BN=bn, BK=64, num_warps=warps,
-        num_stages=stages,
-    )
-    return y
+    return [entry[2] for entry in _fp32_weights.values()]
 
 
 class _RouterLogits(torch.autograd.Function):
@@ -459,15 +368,13 @@ class _RouterLogits(torch.autograd.Function):
     the dense fp32 GEMM (40 TFLOP/s on a ``[tokens, E] x [E, H]`` product) and casting its output."""
 
     @staticmethod
-    def forward(ctx, x, weight, fast):
+    def forward(ctx, x, weight):
         ctx.save_for_backward(weight)
         ctx.indices = None
         ctx.link = None
         ctx.meta = (x.dtype, x.shape)
         # The fp32 weight both passes multiply by (None for a weight that may change under the node).
         wide_weight = ctx.wide_weight = None if weight.requires_grad else _fp32_weight(weight)
-        if fast and _router_fast_covers(x, weight):
-            return router_fast(x, weight)
         if x.is_cuda and x.dtype == torch.bfloat16 and x.is_contiguous() and x.numel() >= _WIDEN_MIN_ELEMENTS:
             # ``x.float()`` in one vectorized pass: 0.109 -> 0.058 ms on [16384, 2304], 0.030 -> 0.016 on [4096,
             # 2304] (sbx/castb.py; at 1,024 rows torch's is the faster).
@@ -518,14 +425,13 @@ class _RouterLogits(torch.autograd.Function):
         if link is not None and other is None:
             # This node ran first: the other adds this gradient to its own.
             link.leave(out)
-            return None, None, None
-        return out, None, None
+            return None, None
+        return out, None
 
 
-def router_logits(x: torch.Tensor, weight: torch.Tensor, fast: bool = False) -> torch.Tensor:
-    """``F.linear(x.float(), weight.float())`` for ``x`` ``[tokens, H]``; see :class:`_RouterLogits`. ``fast``: the
-    tensor-core logits where they apply (:func:`router_fast`; the caller decides by the step's shape)."""
-    return _RouterLogits.apply(x, weight, bool(fast))
+def router_logits(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """``F.linear(x.float(), weight.float())`` for ``x`` ``[tokens, H]``; see :class:`_RouterLogits`."""
+    return _RouterLogits.apply(x, weight)
 
 
 # ----------------------------------------------------------------------------------------------------------------------
