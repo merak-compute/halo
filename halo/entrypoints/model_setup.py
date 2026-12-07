@@ -29,7 +29,7 @@ from halo.data.collators.collator_rules import (
 )
 from halo.distributed.tensor_parallel.hf_plan import is_input_embedding_tp_sharded
 from halo.entrypoints.script import ScriptContext
-from halo.kernels.lean_warm_up import start_lean_kernel_warm_up
+from halo.models.lean_warm_up import start_lean_kernel_warm_up
 from halo.model_loading.dtype import resolve_quantization_config, resolve_training_dtype
 from halo.model_loading.liger.dispatch import finalize_liger_after_direct_load
 from halo.model_loading.parallel.frozen_models import load_reference_model_for_preference

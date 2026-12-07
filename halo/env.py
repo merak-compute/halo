@@ -203,13 +203,8 @@ def lean_step_defer_log_enabled() -> bool:
 
 def lean_step_warm_kernels_enabled() -> bool:
     """Whether the lean step's Triton kernels compile on side threads while the weights load
-    (``halo/kernels/lean_warm_up.py``) instead of inside the first training step."""
+    (``halo/models/lean_warm_up.py``) instead of inside the first training step."""
     return env_flag("HALO_LEAN_STEP_WARM_KERNELS", True)
-
-
-def lean_step_strict() -> bool:
-    """Raise where the lean step would otherwise fall back to the stock step (a refusal, a failed capture)."""
-    return env_flag("HALO_LEAN_STEP_STRICT", False)
 
 
 def lean_step_fused_residual_enabled() -> bool:

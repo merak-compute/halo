@@ -1,14 +1,13 @@
-"""The SiLU-mul of a gated MLP (``silu(gate) * up``) joined with the seeded dropout of a LoRA adapter that reads its
-product, so that the product is not passed over twice:
+"""Fused SwiGLU and seeded adapter dropout for a gated MLP."""
 
-- :func:`swiglu_dropout` writes the product and its dropped copy from one read of ``gate`` and ``up``.
-- :func:`low_rank_dropout_add_swiglu_backward_` takes the product's gradient as the frozen projection's GEMM left it,
-  adds the adapter's share through the dropout's backward (:mod:`halo.kernels.seeded_dropout`'s low-rank term) and
-  writes the gradients of ``gate`` and ``up`` over them: the summed gradient is never stored.
-
-Each value is the one the separate kernels give: the product is rounded as Liger's ``swiglu_forward`` rounds it
-(``silu`` in fp32, rounded, times ``up``), the dropped copy from the rounded product, and the backward reads the summed
-gradient rounded to the activations' dtype, as ``swiglu_backward`` would read it back from memory."""
+# - :func:`swiglu_dropout` writes the product and its dropped copy from one read of ``gate`` and ``up``.
+# - :func:`low_rank_dropout_add_swiglu_backward_` takes the product's gradient as the frozen projection's GEMM left it,
+#   adds the adapter's share through the dropout's backward (:mod:`halo.kernels.seeded_dropout`'s low-rank term) and
+#   writes the gradients of ``gate`` and ``up`` over them: the summed gradient is never stored.
+#
+# Each value is the one the separate kernels give: the product is rounded as Liger's ``swiglu_forward`` rounds it
+# (``silu`` in fp32, rounded, times ``up``), the dropped copy from the rounded product, and the backward reads the summed
+# gradient rounded to the activations' dtype, as ``swiglu_backward`` would read it back from memory.
 
 from __future__ import annotations
 

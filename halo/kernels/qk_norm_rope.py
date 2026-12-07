@@ -1,13 +1,13 @@
-"""The query/key RMSNorms of an attention block and the rotary embedding after them, as one kernel each way.
+"""The query/key RMSNorms of an attention block and the rotary embedding after them, as one kernel each way."""
 
-Forward: per token, every query and key head is normed (Liger's llama casting: the mean of squares and ``rstd`` in
-fp32, ``x * rstd`` rounded to the input dtype, times the weight in fp32, rounded once) and rotated as Liger's RoPE
-rotates it (the halves' products and sums in the cos/sin dtype). The separate kernels write the normed heads and read
-them back; here they never leave the registers. ``rstd`` is written for the backward.
-
-Backward: per token, the rotary backward of the attention's query/key gradients (Liger's expressions) and then the
-norms' input gradients with the weight frozen (:mod:`halo.kernels.rms_norm_backward`'s arithmetic), written over the
-incoming gradient."""
+# Forward: per token, every query and key head is normed (Liger's llama casting: the mean of squares and ``rstd`` in
+# fp32, ``x * rstd`` rounded to the input dtype, times the weight in fp32, rounded once) and rotated as Liger's RoPE
+# rotates it (the halves' products and sums in the cos/sin dtype). The separate kernels write the normed heads and read
+# them back; here they never leave the registers. ``rstd`` is written for the backward.
+#
+# Backward: per token, the rotary backward of the attention's query/key gradients (Liger's expressions) and then the
+# norms' input gradients with the weight frozen (:mod:`halo.kernels.rms_norm_backward`'s arithmetic), written over the
+# incoming gradient.
 
 from __future__ import annotations
 

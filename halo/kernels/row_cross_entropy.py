@@ -1,9 +1,11 @@
-"""Cross-entropy of ``[rows, V]`` logits against one target per row, in one kernel that reads each row twice and
-rewrites it with the scaled gradient: per row the negative log-likelihood, the entropy of the predicted distribution
-and whether its arg-max is the target, and in place of the logits ``scale * (softmax - onehot)``. The sums run in fp32
-over an online softmax, whatever the logits' dtype, so a bf16 row is read at 2 bytes per logit where the eager chain
-(``float``, ``log_softmax``, ``exp``, the entropy product, the scatter, the scale, the cast back) reads and writes
-fp32 planes seven times over."""
+"""Row-wise cross-entropy, entropy, accuracy and scaled logit gradients in one kernel."""
+
+# Cross-entropy of ``[rows, V]`` logits against one target per row, in one kernel that reads each row twice and
+# rewrites it with the scaled gradient: per row the negative log-likelihood, the entropy of the predicted distribution
+# and whether its arg-max is the target, and in place of the logits ``scale * (softmax - onehot)``. The sums run in fp32
+# over an online softmax, whatever the logits' dtype, so a bf16 row is read at 2 bytes per logit where the eager chain
+# (``float``, ``log_softmax``, ``exp``, the entropy product, the scatter, the scale, the cast back) reads and writes
+# fp32 planes seven times over.
 
 from __future__ import annotations
 

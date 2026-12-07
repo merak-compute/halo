@@ -1,28 +1,29 @@
-"""A LoRA-adapted pre-norm decoder layer's training pass as two autograd nodes, the attention block and the MLP block,
-each with a hand-written backward over the kernels the layer already runs (the Liger RMSNorm, RoPE and SiLU-mul ops,
-the model's attention function, cuBLAS GEMMs). What changes is what a block keeps between its forward and its backward,
-and how often a tensor is passed over:
+"""Attention and MLP autograd nodes for a LoRA-adapted pre-norm decoder layer."""
 
-- A block keeps only what its backward cannot rebuild in a kernel or two: the attention kernel's own tensors and the
-  projections the query/key norms read, or the MLP's gate and up projections. The norms' outputs, the SiLU product
-  and every LoRA dropout's mask and dropped copy are rebuilt (:mod:`halo.kernels.seeded_dropout` draws a mask from a
-  seed), where autograd keeps them all: about half the bytes per token of the eager layer.
-- A block that does not keep its set recomputes it in its backward, as a checkpoint would, but per block: a layer can
-  keep its attention (the costly part to recompute on a long row) and recompute its MLP, and a recomputed MLP never
-  runs its last projection.
-- Where memory is left, a layer that keeps both sets also keeps what its adapters read (each projection's dropped
-  input), and its backward then rebuilds nothing.
-- The input gradient of a projection accumulates in the GEMMs (``addmm_``); the adapters' shares are formed, passed
-  through their dropouts' backward and summed in one kernel, for all the projections that read one tensor.
-- The SiLU product and the dropped copy the down projection's adapter reads are written by one kernel, and that
-  adapter's share of the product's gradient joins the SiLU-mul's backward (:mod:`halo.kernels.seeded_swiglu`): the
-  widest tensors of the layer are passed over once less in each direction.
-
-The function is the layer's own: ``h + o(attention(q, k, v))`` then ``h + down(silu(gate) * up)``, each projection
-``W x + scaling * B A dropout(x)``. The forward's values are the eager layer's bit for bit with the dropouts off (each
-sum is rounded where PEFT rounds it); the dropout masks differ by their generator, and the backward by rounding
-order. A layer is taken only when it is exactly this shape (:func:`install_lean_blocks`); any call a block does not
-cover runs the layer's own forward."""
+# Each node has a hand-written backward over the kernels the layer already runs (the Liger RMSNorm, RoPE and SiLU-mul ops,
+# the model's attention function, cuBLAS GEMMs). What changes is what a block keeps between its forward and its backward,
+# and how often a tensor is passed over:
+#
+# - A block keeps only what its backward cannot rebuild in a kernel or two: the attention kernel's own tensors and the
+#   projections the query/key norms read, or the MLP's gate and up projections. The norms' outputs, the SiLU product
+#   and every LoRA dropout's mask and dropped copy are rebuilt (:mod:`halo.kernels.seeded_dropout` draws a mask from a
+#   seed), where autograd keeps them all: about half the bytes per token of the eager layer.
+# - A block that does not keep its set recomputes it in its backward, as a checkpoint would, but per block: a layer can
+#   keep its attention (the costly part to recompute on a long row) and recompute its MLP, and a recomputed MLP never
+#   runs its last projection.
+# - Where memory is left, a layer that keeps both sets also keeps what its adapters read (each projection's dropped
+#   input), and its backward then rebuilds nothing.
+# - The input gradient of a projection accumulates in the GEMMs (``addmm_``); the adapters' shares are formed, passed
+#   through their dropouts' backward and summed in one kernel, for all the projections that read one tensor.
+# - The SiLU product and the dropped copy the down projection's adapter reads are written by one kernel, and that
+#   adapter's share of the product's gradient joins the SiLU-mul's backward (:mod:`halo.kernels.seeded_swiglu`): the
+#   widest tensors of the layer are passed over once less in each direction.
+#
+# The function is the layer's own: ``h + o(attention(q, k, v))`` then ``h + down(silu(gate) * up)``, each projection
+# ``W x + scaling * B A dropout(x)``. The forward's values are the eager layer's bit for bit with the dropouts off (each
+# sum is rounded where PEFT rounds it); the dropout masks differ by their generator, and the backward by rounding
+# order. A layer is taken only when it is exactly this shape (:func:`install_lean_blocks`); any call a block does not
+# cover runs the layer's own forward.
 
 from __future__ import annotations
 
@@ -970,9 +971,9 @@ def install_lean_blocks(layers: list[nn.Module]) -> list[_LayerState] | None:
         if state is None:
             return None
         states.append(state)
-    for layer, state in zip(layers, states, strict=True):
-        layer.__dict__[_STATE_ATTR] = state
-        layer.forward = MethodType(_lean_layer_forward, layer)
+    for module, state in zip(layers, states, strict=True):
+        module.__dict__[_STATE_ATTR] = state
+        module.forward = MethodType(_lean_layer_forward, module)
         if lean_step_batched_lora_enabled():
             state.qkv_down = _restack([adapted.down.weight for adapted in (state.q, state.k, state.v)])
             state.gate_up_down = _restack([adapted.down.weight for adapted in (state.gate, state.up)])

@@ -1,9 +1,9 @@
 """The input gradient of an RMSNorm with a frozen weight, written over the output's gradient:
-``dx = rstd * (m - rstd**2 * mean(m * x) * x)`` with ``m = dy * (weight + offset)``, per row, in fp32.
+``dx = rstd * (m - rstd**2 * mean(m * x) * x)`` with ``m = dy * (weight + offset)``, per row, in fp32."""
 
-Liger's backward also reduces the weight's gradient, for which it runs one program per SM over a share of the rows and
-then sums and casts a ``[SMs, cols]`` plane. With the weight frozen there is nothing to reduce, so here every program
-takes its own rows (several narrow rows at once, for a per-head norm) and the launch is the whole op."""
+# Liger's backward also reduces the weight's gradient, for which it runs one program per SM over a share of the rows and
+# then sums and casts a ``[SMs, cols]`` plane. With the weight frozen there is nothing to reduce, so here every program
+# takes its own rows (several narrow rows at once, for a per-head norm) and the launch is the whole op.
 
 from __future__ import annotations
 
