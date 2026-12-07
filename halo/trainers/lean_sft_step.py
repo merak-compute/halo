@@ -1,19 +1,22 @@
 """The lean SFT step of a one-GPU run: the model's own decoder forward, the loss and its gradient taken at the trained
-positions only, and no more recompute than the device needs. It computes what ``Trainer.training_step`` computes for
-the same batch (the token-sum cross-entropy of the shifted labels over the loop's ``num_items_in_batch``, through the
-family's head transform) and records the same metrics.
-
-Three things differ from the stock step, none of them in what is trained:
-
-- the head projects only the hidden states that predict a trained token, a chunk at a time, so the ``[B, S, V]`` logits
-  never exist and neither does their fp32 copy;
-- the first step of a batch shape runs fully recomputed and measures one layer's activation sets; from the next step on,
-  as many trailing decoder layers' sets as the device's memory budget holds are kept;
-- a shape whose every layer fits kept, twice over, is captured as two CUDA graphs (the decoder forward, and the
-  backward from the hidden state's gradient) around the eager head, and replayed, so the step is bound by the device
-  and not by the host. The capture is held to an eager pass over the same batch before it is trusted.
-
-Any batch or run the step does not cover takes the stock step, and so does a step that runs out of memory here."""
+positions only, and no more recompute than the device needs. Any batch or run the step does not cover takes the stock
+step, and so does a step that runs out of memory here."""
+# The lean SFT step of a one-GPU run: the model's own decoder forward, the loss and its gradient taken at the trained
+# positions only, and no more recompute than the device needs. It computes what ``Trainer.training_step`` computes for
+# the same batch (the token-sum cross-entropy of the shifted labels over the loop's ``num_items_in_batch``, through the
+# family's head transform) and records the same metrics.
+#
+# Three things differ from the stock step, none of them in what is trained:
+#
+# - the head projects only the hidden states that predict a trained token, a chunk at a time, so the ``[B, S, V]``
+#   logits never exist and neither does their fp32 copy;
+# - the first step of a batch shape runs fully recomputed and measures one layer's activation sets; from the next step
+#   on, as many trailing decoder layers' sets as the device's memory budget holds are kept;
+# - a shape whose every layer fits kept, twice over, is captured as two CUDA graphs (the decoder forward, and the
+#   backward from the hidden state's gradient) around the eager head, and replayed, so the step is bound by the device
+#   and not by the host. The capture is held to an eager pass over the same batch before it is trusted.
+#
+# Any batch or run the step does not cover takes the stock step, and so does a step that runs out of memory here.
 
 from __future__ import annotations
 
@@ -42,10 +45,8 @@ from halo.env import (
     lean_step_graphs_enabled,
     lean_step_group_tokens,
     lean_step_offload_enabled,
-    lean_step_profile_step,
-    lean_step_strict,
 )
-from halo.kernels.lean_warm_up import join_lean_kernel_warm_up
+from halo.models.lean_warm_up import join_lean_kernel_warm_up
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.dtype import has_packed_quantized_params, is_kbit_quantized
 from halo.models.gradient_checkpointing import in_backward_pass
@@ -225,11 +226,7 @@ def _fused_head_agrees(raw, tokens, inv_denominator, transform: HeadTransform) -
             sample, sample_tokens = raw[:_FUSED_CHECK_ROWS], tokens[:_FUSED_CHECK_ROWS]
             verdict, detail = _compare_fused_chunk(sample, sample_tokens, inv_denominator, transform)
         except Exception as error:
-            if lean_step_strict():
-                raise
             verdict, detail = False, f"{type(error).__name__}: {error}"
-        if not verdict and lean_step_strict():
-            raise RuntimeError(f"HALO_LEAN_STEP_STRICT: the fused head kernel was refused: {detail}.")
     _fused_head_verdict.append(verdict)
     if is_global_main_process():
         logger.info(f"Lean SFT step head: {'fused row kernel' if verdict else 'eager chain'} ({detail}).")
@@ -441,8 +438,6 @@ class LeanSFTStep:
         self._disabled = False
         self._head_phase_peak = 0
         self._refusals_logged = 0
-        self._calls = 0
-        self._profile_call = lean_step_profile_step()
         self._offloader = None
         self._pending_sums: list[tuple[torch.Tensor, int, int]] = []
         self.defers_log = lean_step_defer_log_enabled()
@@ -539,8 +534,6 @@ class LeanSFTStep:
             if is_global_main_process():
                 logger.info(f"Lean SFT step on: head at trained positions ({head[1]}), checkpointing sized to the device.")
             return cls(trainer, *head)
-        if lean_step_strict() and lean_step_enabled():
-            raise RuntimeError(f"HALO_LEAN_STEP_STRICT: the lean SFT step does not cover this run: {refusal}.")
         if is_global_main_process():
             logger.info(f"Lean SFT step off: {refusal}.")
         return None
@@ -561,45 +554,17 @@ class LeanSFTStep:
             if self._refusals_logged < 3 and is_global_main_process():
                 self._refusals_logged += 1
                 logger.info(f"Lean SFT step: stock step for this batch ({refusal}).")
-            if lean_step_strict() and not self._disabled:
-                raise RuntimeError(f"HALO_LEAN_STEP_STRICT: the lean SFT step does not cover this batch ({refusal}).")
             self.release()
             return None
         if not self._checkpointing_as_configured(trainer):
             self.release()
             return None
-        self._calls += 1
-        if self._calls == self._profile_call:
-            return self._profiled_step(trainer, model, inputs, num_items_in_batch)
         try:
             return self._step(trainer, model, inputs, num_items_in_batch)
         except torch.OutOfMemoryError as error:
-            if lean_step_strict():
-                raise
             message = str(error).splitlines()[0] if str(error) else "out of memory"
         self._recover_from_out_of_memory(trainer, message)
         return None
-
-    def _profiled_step(self, trainer, model, inputs, num_items_in_batch):
-        """This call under the torch profiler (``HALO_LEAN_STEP_PROFILE_STEP``), its top kernels logged."""
-        from torch.profiler import ProfilerActivity, profile  # noqa: PLC0415
-
-        torch.cuda.synchronize()
-        started = time.perf_counter()
-        with profile(activities=[ProfilerActivity.CUDA]) as prof:
-            loss = self._step(trainer, model, inputs, num_items_in_batch)
-            torch.cuda.synchronize()
-        wall = time.perf_counter() - started
-        totals: dict[str, list] = {}
-        for event in prof.key_averages():
-            device_us = getattr(event, "self_device_time_total", 0) or 0
-            if device_us > 0:
-                totals[event.key] = [device_us, event.count]
-        busy = sum(value[0] for value in totals.values()) / 1000
-        top = sorted(totals.items(), key=lambda item: -item[1][0])[:24]
-        lines = " | ".join(f"{us / 1000:.1f}ms x{count} {name[:40]}" for name, (us, count) in top)
-        logger.info(f"Lean SFT step profile: wall {wall * 1000:.1f} ms, kernels {busy:.1f} ms: {lines}")
-        return loss
 
     def _checkpointing_as_configured(self, trainer) -> bool:
         flags = [bool(layer.gradient_checkpointing) for layer in self._layers]
@@ -1014,16 +979,12 @@ class LeanSFTStep:
         except torch.OutOfMemoryError:
             raise
         except Exception as error:
-            if lean_step_strict():
-                raise
             failure = f"the capture raised {type(error).__name__}: {error}"
             captured = None
         if failure is None:
             self._captured = captured
             self._step_grad_norm = captured.grad_norm
             return sums
-        if lean_step_strict():
-            raise RuntimeError(f"HALO_LEAN_STEP_STRICT: the lean SFT step's CUDA graphs were refused: {failure}.")
         if is_global_main_process():
             logger.warning(f"Lean SFT step: CUDA graphs off for this run ({failure}); its steps run eagerly.")
         self._graphs_enabled = False

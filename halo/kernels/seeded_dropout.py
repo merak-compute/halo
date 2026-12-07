@@ -1,13 +1,14 @@
-"""Dropout whose mask is a function of a seed and the element's index, so that a backward (or a checkpoint's
-recompute) draws the mask its forward drew without anyone keeping it: a 32-bit integer hash of the element's flat
-index keyed by ``seed + salt`` (:func:`_keep`), each element kept when its draw is at least ``p * 2**32``. The seed is
-read on the device, so a kernel captured in a CUDA graph draws a new mask at every replay once the seed tensor is
-advanced.
-
-torch's dropout keeps a byte mask and its consumer the dropped copy, 3 bytes an element between them, for the backward;
-these keep nothing. :func:`seeded_dropout` writes ``x * mask / (1 - p)`` rounded once from fp32, as torch's fused
-dropout does; :func:`seeded_dropout_add_` adds ``t * mask / (1 - p)`` into an accumulator, the dropout's backward and
-the sum that follows it in one pass."""
+"""Dropout whose mask is a function of a seed and the element's index, so a backward or a checkpoint's recompute
+draws the mask its forward drew without anyone keeping it."""
+# Dropout whose mask is a function of a seed and the element's index, so that a backward (or a checkpoint's recompute)
+# draws the mask its forward drew without anyone keeping it: a 32-bit integer hash of the element's flat index keyed by
+# ``seed + salt`` (:func:`_keep`), each element kept when its draw is at least ``p * 2**32``. The seed is read on the
+# device, so a kernel captured in a CUDA graph draws a new mask at every replay once the seed tensor is advanced.
+#
+# torch's dropout keeps a byte mask and its consumer the dropped copy, 3 bytes an element between them, for the
+# backward; these keep nothing. :func:`seeded_dropout` writes ``x * mask / (1 - p)`` rounded once from fp32, as torch's
+# fused dropout does; :func:`seeded_dropout_add_` adds ``t * mask / (1 - p)`` into an accumulator, the dropout's
+# backward and the sum that follows it in one pass.
 
 from __future__ import annotations
 

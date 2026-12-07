@@ -1,12 +1,14 @@
 """Host offload of the lean Glimmer blocks' MLP sets (the adapted gate and up projections a layer's backward reads),
-for a row so long that the device cannot keep them all: a set is copied to pinned host memory on a side stream while
-the forward goes on, and copied back one layer ahead of the backward that reads it, instead of being recomputed (two of
-the layer's three widest GEMMs). The copies run over PCIe beside the compute: on an H200, 51.6 GiB/s each way under a
-GEMM, which slowed by 6%.
-
-The pool is pinned on background threads from the first step of a shape that needs it (after the model has loaded and
-the data loader's workers have forked), and each pass offloads as many sets as the pool holds by then, the rest
-recomputed. The values are the same bytes the device would have kept."""
+for a row so long that the device cannot keep them all."""
+# Host offload of the lean Glimmer blocks' MLP sets (the adapted gate and up projections a layer's backward reads), for
+# a row so long that the device cannot keep them all: a set is copied to pinned host memory on a side stream while the
+# forward goes on, and copied back one layer ahead of the backward that reads it, instead of being recomputed (two of
+# the layer's three widest GEMMs). The copies run over PCIe beside the compute: on an H200, 51.6 GiB/s each way under a
+# GEMM, which slowed by 6%.
+#
+# The pool is pinned on background threads from the first step of a shape that needs it (after the model has loaded and
+# the data loader's workers have forked), and each pass offloads as many sets as the pool holds by then, the rest
+# recomputed. The values are the same bytes the device would have kept.
 
 from __future__ import annotations
 
@@ -24,7 +26,6 @@ _HOST_MARGIN_BYTES = 48 << 30
 
 _HUGE_PAGE = 2 << 20
 _MADV_DONTFORK = 10
-_MADV_HUGEPAGE = 14
 # Threads that fault a slot's pages in (pure CPU work, no CUDA call; ~2 GiB/s each with base pages), beside the one
 # that registers them.
 _TOUCH_THREADS = 8
@@ -94,12 +95,12 @@ class HostPool:
             return self._buffers[index]
 
 
-_POOLS: list[HostPool] = []
+_pools: list[HostPool] = []
 
 
 def start_host_pool(slot_bytes: int, slots: int) -> None:
     """Start pinning a pool once per process (a later, larger request replaces nothing: the first pool stands)."""
-    if _POOLS or slots <= 0 or slot_bytes <= 0 or not torch.cuda.is_available():
+    if _pools or slots <= 0 or slot_bytes <= 0 or not torch.cuda.is_available():
         return
     try:
         import psutil  # noqa: PLC0415
@@ -110,7 +111,7 @@ def start_host_pool(slot_bytes: int, slots: int) -> None:
     slots = min(slots, max(0, (available - _HOST_MARGIN_BYTES) // slot_bytes))
     if slots <= 0:
         return
-    _POOLS.append(HostPool(slot_bytes, int(slots)))
+    _pools.append(HostPool(slot_bytes, int(slots)))
     logger.info(f"Lean offload pool: pinning {slots} slots of {slot_bytes / 2**30:.2f} GiB on a side thread.")
 
 
@@ -120,8 +121,8 @@ OFFLOAD_MIN_TOKENS = 12288
 
 def host_pool(slot_bytes: int) -> HostPool | None:
     """The process's pool when its slots hold ``slot_bytes``, else ``None``."""
-    if _POOLS and _POOLS[0].slot_bytes >= slot_bytes:
-        return _POOLS[0]
+    if _pools and _pools[0].slot_bytes >= slot_bytes:
+        return _pools[0]
     return None
 
 

@@ -1,15 +1,17 @@
-"""Fused kernels for the Muse Glimmer decoder layer's elementwise chains, each reproducing the eager module's rounding
-(fp32 math inside a norm, one bf16 rounding where the eager op writes a bf16 tensor):
-
-- :func:`rms_norm` / :func:`rms_norm_residual`: ``MuseGlimmerTextCenteredRMSNorm`` (``x * rsqrt(mean(x^2) + eps) *
-  (1 + w)``), and the sandwich post-norm added to the residual (``res + norm(x)``) in one pass.
-- :func:`rms_norm_backward`: its input gradient (the weight is frozen), the row scale recomputed from ``x``.
-- :func:`qk_norm_rope` / :func:`qk_norm_rope_backward_`: the weightless per-head q/k norm, the query scale
-  (``qk_scale_factor``) and the rotary embedding, for the query and key of one token in one program.
-- :func:`gate_dropout` / :func:`gate_backward_`: ``attn * sigmoid(gate)`` with the seeded dropout the output
-  projection's adapter reads, and its backward joined with that adapter's dropped input gradient.
-- :func:`softcap_cross_entropy_`: the head's ``softcap(m * logits)`` and the cross-entropy against one target per row,
-  rewriting the logits with their gradient."""
+"""Fused kernels for the Muse Glimmer decoder layer's elementwise chains (norms, q/k norm and rope, gated output,
+softcapped cross-entropy), each reproducing the eager module's rounding."""
+# Fused kernels for the Muse Glimmer decoder layer's elementwise chains, each reproducing the eager module's rounding
+# (fp32 math inside a norm, one bf16 rounding where the eager op writes a bf16 tensor):
+#
+# - :func:`rms_norm` / :func:`rms_norm_residual`: ``MuseGlimmerTextCenteredRMSNorm`` (``x * rsqrt(mean(x^2) + eps) * (1
+#   + w)``), and the sandwich post-norm added to the residual (``res + norm(x)``) in one pass.
+# - :func:`rms_norm_backward`: its input gradient (the weight is frozen), the row scale recomputed from ``x``.
+# - :func:`qk_norm_rope` / :func:`qk_norm_rope_backward_`: the weightless per-head q/k norm, the query scale
+#   (``qk_scale_factor``) and the rotary embedding, for the query and key of one token in one program.
+# - :func:`gate_dropout` / :func:`gate_backward_`: ``attn * sigmoid(gate)`` with the seeded dropout the output
+#   projection's adapter reads, and its backward joined with that adapter's dropped input gradient.
+# - :func:`softcap_cross_entropy_`: the head's ``softcap(m * logits)`` and the cross-entropy against one target per
+#   row, rewriting the logits with their gradient.
 
 from __future__ import annotations
 
@@ -231,28 +233,6 @@ def _rope_args(cos, sin, rows: int, seq_len: int, head_dim: int):
     return cos, sin, bstride, True
 
 
-def can_qk_norm_rope(q: torch.Tensor, k: torch.Tensor, q_heads: int, kv_heads: int, head_dim: int) -> bool:
-    def pow2(value: int) -> bool:
-        return value >= 1 and value & (value - 1) == 0
-
-    return (
-        q.is_cuda
-        and q.dim() == 2
-        and k.dim() == 2
-        and q.is_contiguous()
-        and k.is_contiguous()
-        and q.shape[0] == k.shape[0]
-        and q.shape[1] == q_heads * head_dim
-        and k.shape[1] == kv_heads * head_dim
-        and pow2(q_heads)
-        and pow2(kv_heads)
-        and pow2(head_dim)
-        and head_dim >= 32
-        and q.dtype == k.dtype
-        and q.dtype in (torch.bfloat16, torch.float16)
-    )
-
-
 def qk_norm_rope(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -436,50 +416,6 @@ def _dropped_tile(x, seed_ptr, salt, offsets, threshold, scale, DROP: tl.constex
     return x
 
 
-@triton.jit(do_not_specialize=["n_rows", "salt0", "salt1", "salt2", "threshold", "k_per_split", "n_splits"])
-def _dropout_project_kernel(
-    src0_ptr, src1_ptr, a0_ptr, a1_ptr, a2_ptr, out_ptr, seed_ptr, salt0, salt1, salt2,
-    n_rows, n_cols, k_per_split, n_splits, threshold, scale,
-    SOURCE: tl.constexpr, COUNT: tl.constexpr, DROP: tl.constexpr, RANK: tl.constexpr,
-    BLOCK_M: tl.constexpr, BLOCK_K: tl.constexpr,
-):
-    """``out[j, split] = dropout_j(x)[rows, split's columns] @ A_j[:, split's columns].T`` in fp32 for one row tile
-    and one column split: the dropped copies are formed on the tile and never written."""
-    pid_m = tl.program_id(0)
-    pid_k = tl.program_id(1)
-    rows = pid_m.to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
-    row_mask = rows < n_rows
-    ranks = tl.arange(0, RANK)
-    acc0 = tl.zeros((BLOCK_M, RANK), tl.float32)
-    acc1 = tl.zeros((BLOCK_M, RANK), tl.float32)
-    acc2 = tl.zeros((BLOCK_M, RANK), tl.float32)
-    k_start = pid_k * k_per_split
-    for kk in range(0, k_per_split, BLOCK_K):
-        local = kk + tl.arange(0, BLOCK_K)
-        cols = k_start + local
-        col_mask = (cols < n_cols) & (local < k_per_split)
-        offsets = rows[:, None] * n_cols + cols[None, :]
-        mask = row_mask[:, None] & col_mask[None, :]
-        x = _source_tile(src0_ptr, src1_ptr, offsets, mask, SOURCE)
-        # Each factor's [RANK, BLOCK_K] tile read along its rows (coalesced), transposed for the dot.
-        a_offsets = ranks[:, None].to(tl.int64) * n_cols + cols[None, :]
-        a0 = tl.load(a0_ptr + a_offsets, mask=col_mask[None, :], other=0.0)
-        acc0 += tl.dot(_dropped_tile(x, seed_ptr, salt0, offsets, threshold, scale, DROP), tl.trans(a0))
-        if COUNT > 1:
-            a1 = tl.load(a1_ptr + a_offsets, mask=col_mask[None, :], other=0.0)
-            acc1 += tl.dot(_dropped_tile(x, seed_ptr, salt1, offsets, threshold, scale, DROP), tl.trans(a1))
-        if COUNT > 2:
-            a2 = tl.load(a2_ptr + a_offsets, mask=col_mask[None, :], other=0.0)
-            acc2 += tl.dot(_dropped_tile(x, seed_ptr, salt2, offsets, threshold, scale, DROP), tl.trans(a2))
-    out_offsets = rows[:, None] * RANK + ranks[None, :]
-    plane = n_rows * RANK
-    tl.store(out_ptr + pid_k * plane + out_offsets, acc0, mask=row_mask[:, None])
-    if COUNT > 1:
-        tl.store(out_ptr + (n_splits + pid_k) * plane + out_offsets, acc1, mask=row_mask[:, None])
-    if COUNT > 2:
-        tl.store(out_ptr + (2 * n_splits + pid_k) * plane + out_offsets, acc2, mask=row_mask[:, None])
-
-
 @triton.jit(do_not_specialize=["n_rows", "salt0", "salt1", "salt2", "threshold", "rows_per_split", "n_splits"])
 def _dropout_project_grad_kernel(
     src0_ptr, src1_ptr, g0_ptr, g1_ptr, g2_ptr, out_ptr, seed_ptr, salt0, salt1, salt2,
@@ -529,7 +465,7 @@ _PROJECT_PROGRAMS = 264
 
 
 def can_dropout_project(sources: tuple[torch.Tensor, ...], factors: tuple[torch.Tensor, ...]) -> bool:
-    """Whether :func:`dropout_project` takes ``[rows, cols]`` sources and one to three ``[r, cols]`` factors."""
+    """Whether :func:`dropout_project_grad` takes ``[rows, cols]`` sources for one to three ``[r, cols]`` factors."""
     x = sources[0]
     if x.dim() != 2 or not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float16) or not 1 <= len(factors) <= 3:
         return False
@@ -543,37 +479,6 @@ def can_dropout_project(sources: tuple[torch.Tensor, ...], factors: tuple[torch.
     )
 
 
-def dropout_project(
-    sources: tuple[torch.Tensor, ...],
-    factors: tuple[torch.Tensor, ...],
-    seed: torch.Tensor,
-    salts: tuple[int, ...],
-    p: float,
-    source: int = SOURCE_PLAIN,
-) -> tuple[torch.Tensor, ...]:
-    """``dropout_j(x) @ factors[j].T`` for each factor (``[rows, r]`` in ``x``'s dtype, each sum rounded once), ``x``
-    given by ``sources`` as ``source`` says, the masks the seeded dropout draws over ``x``'s flat index."""
-    x = sources[0]
-    n_rows, n_cols = x.shape
-    rank, count = factors[0].shape[0], len(factors)
-    # Measured on an H200 at 1024-16384 rows: 128 x 64 tiles with 8 warps beat every other tile tried.
-    row_tiles = triton.cdiv(n_rows, 2 * _PROJECT_BLOCK)
-    col_tiles = triton.cdiv(n_cols, _PROJECT_BLOCK)
-    splits = max(1, min(col_tiles, triton.cdiv(_PROJECT_PROGRAMS, row_tiles)))
-    k_per_split = triton.cdiv(col_tiles, splits) * _PROJECT_BLOCK
-    splits = triton.cdiv(n_cols, k_per_split)
-    partial = torch.empty((count, splits, n_rows, rank), device=x.device, dtype=torch.float32)
-    padded = (*factors, *(factors[0],) * (3 - count))
-    padded_salts = (*salts, *(salts[0],) * (3 - count))
-    _dropout_project_kernel[(row_tiles, splits)](
-        x, sources[1] if len(sources) > 1 else x, *padded, partial, seed, *padded_salts, n_rows, n_cols, k_per_split,
-        splits, dropout_threshold(p), 1.0 / (1.0 - p), SOURCE=source, COUNT=count, DROP=p > 0.0, RANK=rank,
-        BLOCK_M=2 * _PROJECT_BLOCK, BLOCK_K=_PROJECT_BLOCK, num_warps=8, num_stages=3,
-    )
-    summed = partial[:, 0] if splits == 1 else partial.sum(dim=1)
-    return summed.to(x.dtype).unbind(0)
-
-
 def dropout_project_grad(
     sources: tuple[torch.Tensor, ...],
     grads: tuple[torch.Tensor, ...],
@@ -583,7 +488,7 @@ def dropout_project_grad(
     source: int = SOURCE_PLAIN,
 ) -> tuple[torch.Tensor, ...]:
     """``grads[j].T @ dropout_j(x)`` for each ``[rows, r]`` gradient of a rank-r projection: the adapters' down-factor
-    gradients (``[r, cols]`` in fp32), ``x`` and the masks as :func:`dropout_project` reads them."""
+    gradients (``[r, cols]`` in fp32), ``x`` and the masks as the seeded dropout draws them over ``x``'s flat index."""
     x = sources[0]
     n_rows, n_cols = x.shape
     rank, count = grads[0].shape[1], len(grads)

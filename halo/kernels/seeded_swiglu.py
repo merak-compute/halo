@@ -1,13 +1,15 @@
 """The SiLU-mul of a gated MLP (``silu(gate) * up``) joined with the seeded dropout of a LoRA adapter that reads its
-product, so that the product is not passed over twice:
-
-- :func:`swiglu_dropout` writes the product and its dropped copy from one read of ``gate`` and ``up``.
-- :func:`lora_swiglu_dropout_` first completes ``gate`` and ``up`` with their adapters' rank-r terms.
-- :func:`low_rank_dropout_add_swiglu_backward_` takes the product's gradient as the frozen projection's GEMM left it,
-  adds the adapter's share through the dropout's backward and writes the gradients of ``gate`` and ``up`` over them.
-
-Each value is the one the separate eager ops give: ``silu`` in fp32, rounded, times ``up`` (``ACT2FN['silu'](gate) *
-up`` on bf16 tensors), the dropped copy from the rounded product."""
+product, so that the product is not passed over twice."""
+# The SiLU-mul of a gated MLP (``silu(gate) * up``) joined with the seeded dropout of a LoRA adapter that reads its
+# product, so that the product is not passed over twice:
+#
+# - :func:`swiglu_dropout` writes the product and its dropped copy from one read of ``gate`` and ``up``.
+# - :func:`lora_swiglu_dropout_` first completes ``gate`` and ``up`` with their adapters' rank-r terms.
+# - :func:`low_rank_dropout_add_swiglu_backward_` takes the product's gradient as the frozen projection's GEMM left it,
+#   adds the adapter's share through the dropout's backward and writes the gradients of ``gate`` and ``up`` over them.
+#
+# Each value is the one the separate eager ops give: ``silu`` in fp32, rounded, times ``up`` (``ACT2FN['silu'](gate) *
+# up`` on bf16 tensors), the dropped copy from the rounded product.
 
 from __future__ import annotations
 

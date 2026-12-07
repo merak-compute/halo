@@ -1,19 +1,22 @@
-"""A LoRA-adapted Muse Glimmer decoder layer's training pass as two autograd nodes, the attention block and the MLP
-block, each with a hand-written backward over fused kernels (:mod:`halo.kernels.glimmer_kernels`,
-:mod:`halo.kernels.seeded_dropout`, :mod:`halo.kernels.seeded_swiglu`), the model's own attention function and cuBLAS
-GEMMs. The layer computes
-
-    x = x + n2(o(attention(rope(qknorm(q(n1 x)) * s), rope(qknorm(k(n1 x))), v(n1 x)) * sigmoid(g(n1 x))))
-    x = x + n4(down(silu(gate(n3 x)) * up(n3 x)))
-
-each adapted projection ``W x + scaling * B A dropout(x)``. A block keeps only what its backward cannot rebuild in a
-kernel or two (the attention kernel's tensors, the raw query and key projections, the gate projection and the output
-projection's result; or the MLP's gate and up projections and the down projection's result); the norms' outputs and
-every LoRA dropout's mask and dropped copy are rebuilt from a seed. A block that does not keep its set recomputes it in
-its backward, as a checkpoint would, but per block. Forward values follow the eager layer's rounding (each bf16 op
-rounded where the eager op writes a bf16 tensor); the dropout masks differ by their generator, and the backward by
-rounding order. A layer is taken only when it is exactly this shape (:func:`install_lean_blocks`); any call a block
-does not cover runs the layer's own forward."""
+"""A LoRA-adapted Muse Glimmer decoder layer's training pass as hand-written autograd blocks (attention and MLP) over
+fused kernels, each keeping or recomputing its own activation set. A layer is taken only when it is exactly this shape
+(:func:`install_lean_blocks`); any call a block does not cover runs the layer's own forward."""
+# A LoRA-adapted Muse Glimmer decoder layer's training pass as two blocks, attention and MLP, run as one autograd node
+# (``_LayerBlock``), each with a hand-written backward over fused kernels (:mod:`halo.kernels.glimmer_kernels`,
+# :mod:`halo.kernels.seeded_dropout`, :mod:`halo.kernels.seeded_swiglu`), the model's own attention function and cuBLAS
+# GEMMs. The layer computes
+#
+#     x = x + n2(o(attention(rope(qknorm(q(n1 x)) * s), rope(qknorm(k(n1 x))), v(n1 x)) * sigmoid(g(n1 x))))
+#     x = x + n4(down(silu(gate(n3 x)) * up(n3 x)))
+#
+# each adapted projection ``W x + scaling * B A dropout(x)``. A block keeps only what its backward cannot rebuild in a
+# kernel or two (the attention kernel's tensors, the raw query and key projections, the gate projection and the output
+# projection's result; or the MLP's gate and up projections and the down projection's result); the norms' outputs and
+# every LoRA dropout's mask and dropped copy are rebuilt from a seed. A block that does not keep its set recomputes it
+# in its backward, as a checkpoint would, but per block. Forward values follow the eager layer's rounding (each bf16 op
+# rounded where the eager op writes a bf16 tensor); the dropout masks differ by their generator, and the backward by
+# rounding order. A layer is taken only when it is exactly this shape (:func:`install_lean_blocks`); any call a block
+# does not cover runs the layer's own forward.
 
 from __future__ import annotations
 
@@ -31,8 +34,6 @@ from halo.kernels.glimmer_kernels import (
     SOURCE_SWIGLU,
     can_dropout_project,
     can_lora_add,
-    can_qk_norm_rope,
-    dropout_project,
     dropout_project_grad,
     lora_add_,
     gate_backward_,
@@ -148,20 +149,20 @@ class _LayerState:
         return (*self.gate.factors(), *self.up.factors(), *self.down.factors())
 
 
-_FA3: list = []
+_fa3: list = []
 
 
 def _fa3_function():
     """FlashAttention 3's ``flash_attn_func`` where the image has it (Hopper), else ``None``."""
-    if not _FA3:
+    if not _fa3:
         try:
             from flash_attn_interface import flash_attn_func  # noqa: PLC0415 — optional dependency
 
             major, _ = torch.cuda.get_device_capability()
-            _FA3.append(flash_attn_func if major == 9 else None)
+            _fa3.append(flash_attn_func if major == 9 else None)
         except Exception:  # noqa: BLE001 — any import failure leaves the model's own attention function
-            _FA3.append(None)
-    return _FA3[0]
+            _fa3.append(None)
+    return _fa3[0]
 
 
 def _as_dtype(factors, dtype: torch.dtype) -> tuple[torch.Tensor, ...]:
@@ -219,15 +220,6 @@ def _weight_grad(param: torch.Tensor, left: torch.Tensor, right: torch.Tensor, a
     return torch.addmm(param, left, right, beta=0, alpha=alpha)
 
 
-def _factor_grads(grad: torch.Tensor, dropped: torch.Tensor, projected: torch.Tensor, adapted: _Adapted, up, run):
-    """``(grad of the rank-r projection, grad of A, grad of B)`` of :func:`_project` from the ``[rows, out]`` gradient
-    of its output."""
-    grad_projected = torch.addmm(projected, grad, up, beta=0, alpha=adapted.scaling)
-    grad_up = _weight_grad(adapted.up.weight, grad.t(), projected, adapted.scaling, run)
-    grad_down = _weight_grad(adapted.down.weight, grad_projected.t(), dropped, 1.0, run)
-    return grad_projected, grad_down, grad_up
-
-
 def _add_low_rank_(acc: torch.Tensor, grads_projected, downs, adapteds, run: BlockRun) -> torch.Tensor:
     """``acc += sum_j dropout_j^T(grads_projected[j] @ downs[j])``: the adapters' shares of their input's gradient."""
     rates = [_rate(adapted, run) for adapted in adapteds]
@@ -243,10 +235,10 @@ def _add_low_rank_(acc: torch.Tensor, grads_projected, downs, adapteds, run: Blo
     return acc
 
 
-# Up to this many rows the forward takes the fused dropout + rank-r projection kernel. In isolation it beat a dropout
-# kernel and cuBLAS at 1024 rows (0.058 against 0.095 ms for q/k/v) and lost from 4096 on (0.216 against 0.143 ms), but
-# inside the step it gained nothing at 1024 (its split-K partial sums), so it is off. The gradient kernel wins at every
-# size measured (0.111 against 0.144 ms at 4096 rows, 0.378 against 0.497 at 16384) and is always taken.
+# Past this many rows the forward forms the o and SwiGLU products' dropped copies in the kernel that makes the product.
+# A fused dropout + rank-r projection forward kernel gained nothing inside the step (its split-K partial sums) and is
+# gone; the gradient kernel wins at every size measured (0.111 against 0.144 ms at 4096 rows, 0.378 against 0.497 at
+# 16384) and is always taken.
 _FUSED_PROJECTION_MAX_ROWS = 0
 
 
@@ -268,9 +260,6 @@ def _projections(sources, adapteds, downs, run: BlockRun, source: int = SOURCE_P
     """Each adapter's rank-r projection ``A_j dropout_j(x)`` of the tensor ``sources`` give: one kernel for all the
     adapters reading it, the dropped copies formed on its tiles; else the dropped copies and a GEMM each."""
     rate = _uniform_rate(adapteds, run)
-    rows = sources[0].shape[0]
-    if rate is not None and rows <= _FUSED_PROJECTION_MAX_ROWS and can_dropout_project(sources, downs):
-        return dropout_project(sources, downs, run.seed, tuple(a.salt for a in adapteds), rate, source)
     if source == SOURCE_SWIGLU and rate:
         dropped = (swiglu_dropout(sources[0], sources[1], run.seed, adapteds[0].salt, rate, with_product=False)[1],)
     elif source == SOURCE_GATE and rate:
@@ -602,64 +591,6 @@ def _mlp_backward(state: _LayerState, run: BlockRun, hidden, kept: _MlpKept, gra
     return grad_hidden, (grad_gate_down, grad_gate_up, grad_up_down, grad_up_up, grad_down_down, grad_down_up)
 
 
-class _AttentionBlock(torch.autograd.Function):
-    """``forward(hidden, state, run, cos, sin, kwargs, *adapter factors)``."""
-
-    @staticmethod
-    def forward(ctx, hidden, state, run, cos, sin, kwargs, *factors):
-        keep = run.keep_attention[state.index]
-        out, kept = _attention_pass(state, run, hidden, cos, sin, kwargs, _as_dtype(factors, state.dtype), True)
-        if keep:
-            ctx.kept = kept
-        else:
-            run.attention_bytes = kept.nbytes()
-            ctx.kept = None
-        ctx.call = (state, run, cos, sin, kwargs)
-        ctx.save_for_backward(hidden, *factors)
-        return out
-
-    @staticmethod
-    def backward(ctx, grad_out):
-        state, run, cos, sin, kwargs = ctx.call
-        hidden, *factors = ctx.saved_tensors
-        factors = _as_dtype(factors, state.dtype)
-        kept, ctx.kept = ctx.kept, None
-        if kept is None:
-            kept = _attention_pass(state, run, hidden, cos, sin, kwargs, factors, False)[1]
-        grad_hidden, factor_grads = _attention_backward(
-            state, run, hidden, cos, sin, kept, grad_out, factors, ctx.needs_input_grad[0]
-        )
-        return (grad_hidden, None, None, None, None, None, *factor_grads)
-
-
-class _MlpBlock(torch.autograd.Function):
-    """``forward(hidden, state, run, *adapter factors)``."""
-
-    @staticmethod
-    def forward(ctx, hidden, state, run, *factors):
-        keep = run.keep_mlp[state.index]
-        out, kept = _mlp_pass(state, run, hidden, _as_dtype(factors, state.dtype), True)
-        if keep:
-            ctx.kept = kept
-        else:
-            run.mlp_bytes = kept.nbytes()
-            ctx.kept = None
-        ctx.call = (state, run)
-        ctx.save_for_backward(hidden, *factors)
-        return out
-
-    @staticmethod
-    def backward(ctx, grad_out):
-        state, run = ctx.call
-        hidden, *factors = ctx.saved_tensors
-        factors = _as_dtype(factors, state.dtype)
-        kept, ctx.kept = ctx.kept, None
-        if kept is None:
-            kept = _mlp_pass(state, run, hidden, factors, False)[1]
-        grad_hidden, factor_grads = _mlp_backward(state, run, hidden, kept, grad_out, factors, ctx.needs_input_grad[0])
-        return (grad_hidden, None, None, *factor_grads)
-
-
 class _LayerBlock(torch.autograd.Function):
     """The whole layer as one node: ``forward(hidden, state, run, cos, sin, kwargs, *attention factors, *MLP
     factors)``. It saves the layer's input and the MLP's down projection result (``n4``'s input) always, and each
@@ -864,9 +795,9 @@ def install_lean_blocks(layers: list[nn.Module]) -> list[_LayerState] | None:
             logger.info(f"Lean Glimmer blocks off: decoder layer {index} is not the shape they compute.")
             return None
         states.append(state)
-    for layer, state in zip(layers, states, strict=True):
-        layer.__dict__[_STATE_ATTR] = state
-        layer.forward = MethodType(_lean_layer_forward, layer)
+    for module, state in zip(layers, states, strict=True):
+        module.__dict__[_STATE_ATTR] = state
+        module.forward = MethodType(_lean_layer_forward, module)
     return states
 
 
@@ -884,10 +815,3 @@ def running_blocks(layers: list[nn.Module], states: list[_LayerState], run: Bloc
         for layer, state, flag in zip(layers, states, flags, strict=True):
             layer.gradient_checkpointing = flag
             state.run = None
-
-
-def blocks_qk_check(state: _LayerState, rows: int, device) -> bool:
-    """Whether the fused q/k kernel takes this layer's shapes (used by the warm-up)."""
-    q = torch.empty(rows, state.q_heads * state.head_dim, device=device, dtype=state.dtype)
-    k = torch.empty(rows, state.kv_heads * state.head_dim, device=device, dtype=state.dtype)
-    return can_qk_norm_rope(q, k, state.q_heads, state.kv_heads, state.head_dim)
