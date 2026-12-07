@@ -13,9 +13,10 @@ transformers' flash path passes for one unpacked row. The layer's live parameter
 storage moves from step to step) are copied into the graph's own buffers before each forward replay, and the gradients
 the backward graph leaves in its buffers return through autograd to those live parameters, where FSDP2 reduces them.
 Served: a training forward with gradients, batch 1, at most ``HALO_GPT_OSS_ATTN_GRAPH_MAX_TOKENS`` tokens (2,048), no
-attention mask or cache, FlashAttention 3, frozen sinks, and a single unpacked sequence (position ids 0..S-1). Every
-other call runs the eager module. A module's first eligible call runs eagerly; its second captures (both in a run's
-untimed first steps). ``HALO_GPT_OSS_ATTN_GRAPH=0`` turns it off; ``HALO_GPT_OSS_ATTN_GRAPH_CHECK=1`` compares each
+attention mask or cache, FlashAttention 3 outside deterministic mode (``FLASH_ATTENTION_DETERMINISTIC``, which the
+graphed call does not pass on), neutralized sinks (``reset_sinks``), and a single unpacked sequence (position ids
+0..S-1). Every other call runs the eager module. A module's first eligible call runs eagerly; its second captures (both
+in a run's untimed first steps). ``HALO_GPT_OSS_ATTN_GRAPH=0`` turns it off; ``HALO_GPT_OSS_ATTN_GRAPH_CHECK=1`` compares each
 module's first replay with the eager forward and logs the largest difference."""
 
 from __future__ import annotations
@@ -27,10 +28,13 @@ import torch
 import torch.nn.functional as F
 
 from halo.env import env_flag, env_int
+from halo.models.attention.gpt_oss_sinks import neutralized_sink_floor
+from halo.models.attention.selection import FLASH_ATTENTION_DETERMINISTIC_ENV, flash_attention_deterministic
 
 logger = logging.getLogger(__name__)
 
 _PATCHED_ATTR = "_halo_attention_graph"
+_SINKS_NEUTRALIZED_ATTR = "_halo_attention_graph_sinks_neutralized"
 _EAGER_CALLS_BEFORE_CAPTURE = 1
 _ENABLED = env_flag("HALO_GPT_OSS_ATTN_GRAPH", True)
 _MAX_TOKENS = env_int("HALO_GPT_OSS_ATTN_GRAPH_MAX_TOKENS", 2048)
@@ -206,6 +210,18 @@ class _GraphedAttention(torch.autograd.Function):
         return (None, graph.grad_x, None, None, *graph.grad_params)
 
 
+def _sinks_neutralized(attn, sinks: torch.Tensor) -> bool:
+    """Whether every sink sits at the neutralized floor (``reset_sinks``: the dtype minimum, no softmax mass), the only
+    sinks the graphed call, which passes none, matches. Read once per module (one host read): frozen sinks keep their
+    values for the run."""
+    neutralized = attn.__dict__.get(_SINKS_NEUTRALIZED_ATTR)
+    if neutralized is None:
+        local = sinks.to_local() if hasattr(sinks, "to_local") else sinks
+        neutralized = not bool((local.detach() > neutralized_sink_floor(local)).any())
+        attn.__dict__[_SINKS_NEUTRALIZED_ATTR] = neutralized
+    return neutralized
+
+
 def _ineligible(attn, hidden_states, position_embeddings, attention_mask, cache, kwargs) -> str | None:
     """Why this call runs eagerly, or None where the graphs serve it."""
     if not (attention_graph_enabled() and attn.training and torch.is_grad_enabled()):
@@ -217,9 +233,14 @@ def _ineligible(attn, hidden_states, position_embeddings, attention_mask, cache,
     implementation = getattr(attn.config, "_attn_implementation", None)
     if implementation != "flash_attention_3":
         return f"attn_implementation {implementation!r}"
+    if flash_attention_deterministic():
+        # transformers' flash path hands FA3 ``deterministic=True`` under this variable; the graphed call passes none.
+        return f"deterministic flash attention ({FLASH_ATTENTION_DETERMINISTIC_ENV}=1)"
     sinks = getattr(attn, "sinks", None)
     if sinks is not None and sinks.requires_grad:
         return "trainable sinks"
+    if sinks is not None and not _sinks_neutralized(attn, sinks):
+        return "live sinks"
     if not (hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16 and hidden_states.dim() == 3):
         return f"hidden {hidden_states.dtype} {tuple(hidden_states.shape)}"
     batch, seq_len = hidden_states.shape[:2]
