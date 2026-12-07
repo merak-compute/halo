@@ -1,13 +1,12 @@
-"""gpt-oss's causal-LM head with its training loss scored by :mod:`halo.kernels.supervised_head_loss`.
-
-``GptOssForCausalLM.forward`` projects every position to the 201,088-token vocabulary in bf16, and its loss copies the
-plane to fp32 and runs a cross-entropy over every position, ignored ones included; the SFT trainer's metrics then scan
-the plane again for the arg-max and the entropy. In a training forward with labels (no ``shift_labels`` or
-``logits_to_keep`` to honour) the head is instead run by the fused loss over the supervised positions alone: the forward
-returns ``ForCausalLMLoss``'s value (the summed cross-entropy over ``num_items_in_batch``, or its mean without it) plus
-the router aux loss as upstream adds it, ``logits=None``, and the token accuracy and mean entropy the trainer would have
-computed off the logits. Every other call runs the original forward unchanged. ``HALO_GPT_OSS_FUSED_HEAD=0`` turns it
-off."""
+"""gpt-oss's causal-LM head with its training loss scored by :mod:`halo.kernels.supervised_head_loss`."""
+# ``GptOssForCausalLM.forward`` projects every position to the 201,088-token vocabulary in bf16, and its loss copies
+# the plane to fp32 and runs a cross-entropy over every position, ignored ones included; the SFT trainer's metrics then
+# scan the plane again for the arg-max and the entropy. In a training forward with labels (no ``shift_labels`` or
+# ``logits_to_keep`` to honour) the head is instead run by the fused loss over the supervised positions alone: the
+# forward returns ``ForCausalLMLoss``'s value (the summed cross-entropy over ``num_items_in_batch``, or its mean
+# without it) plus the router aux loss as upstream adds it, ``logits=None``, and the token accuracy and mean entropy
+# the trainer would have computed off the logits. Every other call runs the original forward unchanged.
+# ``HALO_GPT_OSS_FUSED_HEAD=0`` turns it off.
 
 from __future__ import annotations
 
@@ -19,6 +18,7 @@ import torch.nn as nn
 from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.supervised_head_loss import supervised_head_loss, warm_supervised_head_kernels
+from halo.models.gradient_checkpointing import patch_layer_forward
 
 _PATCHED_ATTR = "_halo_fused_supervised_head"
 # ``GptOssForCausalLM.forward``'s named arguments, which it does not hand on to its loss.
@@ -76,11 +76,11 @@ def _fused_forward(original):
         shifted = shifted.reshape(-1)
         rows = (shifted != LABEL_IGNORE_INDEX).nonzero().squeeze(1)
         targets = shifted.index_select(0, rows)
-        head = self.lm_head
+        linear = self.lm_head
         scored = {}
 
         def score_hidden(hidden: torch.Tensor) -> torch.Tensor:
-            weight = head.weight
+            weight = linear.weight
             if hidden.dtype != weight.dtype or not hidden.is_cuda or hidden.dim() != 3:
                 return nn.functional.linear(hidden, weight)
             loss_sum, predicted, entropy_sum = supervised_head_loss(
@@ -90,11 +90,11 @@ def _fused_forward(original):
             # A one-column stand-in the original forward returns as its logits; dropped below.
             return hidden.new_zeros((*hidden.shape[:-1], 1))
 
-        head.forward = score_hidden
+        linear.forward = score_hidden
         try:
             outputs = original(self, **{**kwargs, "labels": None})
         finally:
-            del head.forward
+            del linear.forward
         if not scored:
             # The head ran eagerly (an unexpected dtype or layout): score its logits as the original forward does.
             logits = outputs["logits"]
@@ -197,7 +197,7 @@ def install_gpt_oss_fused_head() -> None:
     cls = getattr(modeling_gpt_oss, "GptOssForCausalLM", None)
     if cls is None or getattr(cls.forward, _PATCHED_ATTR, False):
         return
-    cls.forward = _fused_forward(cls.forward)
+    patch_layer_forward(cls, _fused_forward(cls.forward))
 
 
 def warm_gpt_oss_head_kernels(model: nn.Module, *, dtype: torch.dtype) -> None:

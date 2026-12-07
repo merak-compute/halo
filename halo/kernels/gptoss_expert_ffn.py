@@ -1,30 +1,30 @@
 """GptOss's routed-expert FFN over expert-sorted tokens as one autograd node, and the queue that moves its expert
-weight gradients off the path every rank waits on. (From the fleet's j000051, agent-0.)
-
-The eager path (``EPGptOssMoELayer._grouped_expert_ffn`` between ``MoEGatherPermute`` and ``MoEWeightedUnpermute``) runs
-three grouped GEMMs with an expert-bias gather and add after each, the clamped SwiGLU, and on the way back six grouped
-GEMMs, three one-hot bias GEMMs and the two gradient paths' add. Here the same values are computed with the bias adds
-inside the neighbouring kernels (each sum rounded to the half dtype as the eager add rounds it), the weighted unpermute
-writing the combine's wire-width rows directly, and the backward's two input-gradient paths summed inside the
-gather-reduce: the same roundings in fewer passes over the routed rows. Outputs and every gradient match the eager
-chain bit for bit (8x H200, in training and on synthetic rows).
-
-Under expert parallelism every rank's backward meets the others at each MoE layer's DeepEP calls, and gpt-oss routes
-unevenly: at ep8 the busiest rank of a layer holds 1.9x the mean token-expert pairs (up to 2.6x) while every rank's
-total over the 24 layers is within 9% of the mean (8x H200, 16,384 tokens a rank). What a rank must bring to the
-combine is its tokens' gradient; its experts' weight gradients (half the backward's GEMM work) can wait. They are
-queued in :class:`ExpertGradQueue`, which runs them where the rank would otherwise idle: before a layer's backward
-combine, for as long as that layer's forward combine waited on the busiest rank (measured by the dispatcher), and
-after the backward for what is left.
-
-The GEMMs on the path the ranks wait on (forward, and the backward's input gradients) run per expert on cuBLAS where
-the host knows each expert's row count: the same bits as torch's grouped GEMM and 10-19% faster on a loaded rank (H200,
-bf16, 2,880-wide experts), with no read of the offsets back to the host. Two things make that hold. cuBLAS plans a
-row count it has not seen for ~0.2 ms on the host unless it is a multiple of 16, and for a group of a few rows it
-picks a kernel that rounds otherwise (an expert's 16 rows came back 3e-3 off, and its weight gradient with them: on
-gpt-oss-20b that moved the step-2 loss by 1%). So each expert's GEMM takes its rows rounded up to :data:`_ROW_BUCKET`:
-the extra rows are the next expert's (overwritten by its own GEMM, which follows) or the slack every row tensor is
-allocated with. The weight gradients stay on torch's grouped GEMM, whose sums over a few rows are the eager path's."""
+weight gradients off the path every rank waits on. (From the fleet's j000051, agent-0.)"""
+# The eager path (``EPGptOssMoELayer._grouped_expert_ffn`` between ``MoEGatherPermute`` and ``MoEWeightedUnpermute``)
+# runs three grouped GEMMs with an expert-bias gather and add after each, the clamped SwiGLU, and on the way back six
+# grouped GEMMs, three one-hot bias GEMMs and the two gradient paths' add. Here the same values are computed with the
+# bias adds inside the neighbouring kernels (each sum rounded to the half dtype as the eager add rounds it), the
+# weighted unpermute writing the combine's wire-width rows directly, and the backward's two input-gradient paths summed
+# inside the gather-reduce: the same roundings in fewer passes over the routed rows. Outputs and every gradient match
+# the eager chain bit for bit (8x H200, in training and on synthetic rows).
+#
+# Under expert parallelism every rank's backward meets the others at each MoE layer's DeepEP calls, and gpt-oss routes
+# unevenly: at ep8 the busiest rank of a layer holds 1.9x the mean token-expert pairs (up to 2.6x) while every rank's
+# total over the 24 layers is within 9% of the mean (8x H200, 16,384 tokens a rank). What a rank must bring to the
+# combine is its tokens' gradient; its experts' weight gradients (half the backward's GEMM work) can wait. They are
+# queued in :class:`ExpertGradQueue`, which runs them where the rank would otherwise idle: before a layer's backward
+# combine, for as long as that layer's forward combine waited on the busiest rank (measured by the dispatcher), and
+# after the backward for what is left.
+#
+# The GEMMs on the path the ranks wait on (forward, and the backward's input gradients) run per expert on cuBLAS where
+# the host knows each expert's row count: the same bits as torch's grouped GEMM and 10-19% faster on a loaded rank
+# (H200, bf16, 2,880-wide experts), with no read of the offsets back to the host. Two things make that hold. cuBLAS
+# plans a row count it has not seen for ~0.2 ms on the host unless it is a multiple of 16, and for a group of a few
+# rows it picks a kernel that rounds otherwise (an expert's 16 rows came back 3e-3 off, and its weight gradient with
+# them: on gpt-oss-20b that moved the step-2 loss by 1%). So each expert's GEMM takes its rows rounded up to
+# :data:`_ROW_BUCKET`: the extra rows are the next expert's (overwritten by its own GEMM, which follows) or the slack
+# every row tensor is allocated with. The weight gradients stay on torch's grouped GEMM, whose sums over a few rows are
+# the eager path's.
 
 from __future__ import annotations
 
@@ -413,19 +413,6 @@ class ExpertGradQueue:
             for task in pending:
                 self._run(task, whole=True)
 
-    def run_shadow(self) -> None:
-        """Run the queued gradients of shadow slots, oldest first, and keep the rest: the shadows' gradients then travel
-        to their owners while what is left runs. (From the fleet's j000125, agent-0.)"""
-        if not any(task.shadow for task in self.tasks):
-            return
-        tasks, self.tasks = self.tasks, deque()
-        with torch.no_grad():
-            for task in tasks:
-                if task.shadow:
-                    self._run(task, whole=True)
-                else:
-                    self.tasks.append(task)
-
     def _run(self, task: _Task, whole: bool = False) -> None:
         """Run ``task`` on the current stream: a piece as its job's remainder under ``whole``, else alone."""
         task.done = True
@@ -472,9 +459,8 @@ EXPERT_GRAD_QUEUE = ExpertGradQueue()
 
 
 def used_on_current_stream(*tensors: torch.Tensor) -> None:
-    """Mark operands a queued task reads on the stream it runs on, which may not be the stream that made them (a token
-    chunk's node on a side stream, its task run before a combine on the main one): the allocator then keeps their
-    blocks until that stream is done with them."""
+    """Mark operands a queued task reads on the stream it runs on, which may not be the stream that made them: the
+    allocator then keeps their blocks until that stream is done with them."""
     stream = torch.cuda.current_stream()
     for tensor in tensors:
         if tensor is not None and tensor.is_cuda:
@@ -482,8 +468,8 @@ def used_on_current_stream(*tensors: torch.Tensor) -> None:
 
 
 def accumulate_grad(param: torch.Tensor, grad: torch.Tensor) -> None:
-    """``param.grad`` set to ``grad``, or ``grad`` added to it where another node (a second token chunk of the same
-    layer) already left one, as ``AccumulateGrad`` would."""
+    """``param.grad`` set to ``grad``, or ``grad`` added to it where another node already left one, as
+    ``AccumulateGrad`` would."""
     if param.grad is None:
         param.grad = grad
     else:

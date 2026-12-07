@@ -70,3 +70,7 @@ def test_sink_verdict_is_read_once_per_module():
     with torch.no_grad():
         attn.sinks.fill_(neutralized_sink_value(torch.bfloat16))
     assert _reason(attn) == "live sinks"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

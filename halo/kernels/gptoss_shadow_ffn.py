@@ -1,15 +1,14 @@
 """The fused gpt-oss expert FFN node (:mod:`halo.kernels.gptoss_expert_ffn`) over a rank's own experts and its shadow
-slot (:mod:`halo.distributed.expert_parallel.shadow_experts`) at once.
-
-Two nodes (one per weight set) would each write every received token's full-width output row, zeros included, and
-each hand back a full-width gradient for every received token, which autograd then adds: on gpt-oss-20b at ep8 and
-16,384 tokens a rank, about 0.8 ms a layer of extra passes over ~50k rows of 3,072. Here the expert-sorted rows run
-through one chain: the per-expert GEMMs take the own experts' weights for the first groups and the shadow's for the
-last; the bias kernels read the biases stacked by expert (``[E + 1, width]``, a few KB); the weighted unpermute and the
-input-gradient gather-reduce run once over all slots. Each row's math and roundings are the single node's. The own
-experts' weight and bias gradients go to the expert-gradient queue as in the single node; the shadow's are computed in
-the node (its rank is the lightly loaded one) and land on the shadow's leaves, which the planner returns to the
-owner."""
+slot (:mod:`halo.distributed.expert_parallel.shadow_experts`) at once."""
+# Two nodes (one per weight set) would each write every received token's full-width output row, zeros included, and
+# each hand back a full-width gradient for every received token, which autograd then adds: on gpt-oss-20b at ep8 and
+# 16,384 tokens a rank, about 0.8 ms a layer of extra passes over ~50k rows of 3,072. Here the expert-sorted rows run
+# through one chain: the per-expert GEMMs take the own experts' weights for the first groups and the shadow's for the
+# last; the bias kernels read the biases stacked by expert (``[E + 1, width]``, a few KB); the weighted unpermute and
+# the input-gradient gather-reduce run once over all slots. Each row's math and roundings are the single node's. The
+# own experts' weight and bias gradients go to the expert-gradient queue as in the single node; the shadow's are
+# computed in the node (its rank is the lightly loaded one) and land on the shadow's leaves, which the planner returns
+# to the owner.
 
 from __future__ import annotations
 

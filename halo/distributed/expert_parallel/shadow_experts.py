@@ -1,42 +1,38 @@
 """Shadow experts: under expert parallelism, a lightly loaded rank computes part of a hot expert's tokens with a copy of
-that expert's weights for the step, and hands the weight gradient of what it computed back to the expert's owner.
-
-Routing loads the ranks of an EP group very unevenly layer by layer (gpt-oss-20b at ep8 on UltraChat: the busiest rank
-of a layer holds 1.87x the mean token-expert pairs on average, up to 2.7x, as single experts draw up to 7x the mean
-expert's tokens), and every rank waits for the busiest one at each MoE layer's combine, forward and backward. Ownership
-does not move: every expert's parameters stay on, and are stepped by, the rank that owns them. Per step and MoE layer:
-
-- Each rank counts, per expert, the tokens it routes (its *source* counts). At the next step's start the counts are
-  all-gathered and every rank computes the same plan (:func:`plan_layer`): greedily, the busiest rank's heaviest expert
-  hands the tokens of some source ranks (the helper's own first) to the least loaded rank with a free slot, as long as
-  that lowers the busier of the two. With one slot per rank this took the busiest rank from 1.87x to 1.18x the mean on
-  the next step's routing.
-- The owner sends the expert's current weights and biases to the helper (one all-to-all per layer on a group of its
-  own, issued at the step's start and waited on by the layer's stream before its dispatch).
-- A source rank maps each of its routed (token, expert) slots to a *virtual* expert: the owner's slot, or the helper's
-  shadow slot for a moved source. DeepEP dispatches over ``ep_size x (experts_per_rank + 1)`` virtual experts, so each
-  rank receives its own experts' tokens and its shadow slot's.
-- The helper computes its shadow slot's tokens with the same per-token math (matmul in bf16, bias added after, the
-  family's activation); the combine sums every slot's weighted output into its token as before.
-- After the backward (and the deferred expert weight gradients), the helper sends the shadow weights' and biases'
-  gradients to the owner, which adds them to its experts' gradients before the clip reads them.
-
-The step's parameters, the tokens each expert sees and every per-token result are the same as without shadows; the
-sums differ only in rounding order (an expert's weight gradient is two partial GEMMs added in bf16, the combine sums a
-token's slots from other ranks). ``HALO_EP_SHADOW_EXPERTS=0`` turns it off; it runs from
-``HALO_EP_SHADOW_MIN_TOKENS`` tokens per rank, below which a step is bound by the host rather than the busiest rank."""
+that expert's weights for the step, and hands the weight gradient of what it computed back to the expert's owner."""
+# Routing loads the ranks of an EP group very unevenly layer by layer (gpt-oss-20b at ep8 on UltraChat: the busiest
+# rank of a layer holds 1.87x the mean token-expert pairs on average, up to 2.7x, as single experts draw up to 7x the
+# mean expert's tokens), and every rank waits for the busiest one at each MoE layer's combine, forward and backward.
+# Ownership does not move: every expert's parameters stay on, and are stepped by, the rank that owns them. Per step and
+# MoE layer:
+#
+# - Each rank counts, per expert, the tokens it routes (its *source* counts). At the next step's start the counts are
+#   all-gathered and every rank computes the same plan (:func:`plan_layer`): greedily, the busiest rank's heaviest
+#   expert hands the tokens of some source ranks (the helper's own first) to the least loaded rank with a free slot, as
+#   long as that lowers the busier of the two. With one slot per rank this took the busiest rank from 1.87x to 1.18x
+#   the mean on the next step's routing.
+# - The owner sends the expert's current weights and biases to the helper (one all-to-all per layer on a group of its
+#   own, issued at the step's start and waited on by the layer's stream before its dispatch).
+# - A source rank maps each of its routed (token, expert) slots to a *virtual* expert: the owner's slot, or the
+#   helper's shadow slot for a moved source. DeepEP dispatches over ``ep_size x (experts_per_rank + 1)`` virtual
+#   experts, so each rank receives its own experts' tokens and its shadow slot's.
+# - The helper computes its shadow slot's tokens with the same per-token math (matmul in bf16, bias added after, the
+#   family's activation); the combine sums every slot's weighted output into its token as before.
+# - After the backward (and the deferred expert weight gradients), the helper sends the shadow weights' and biases'
+#   gradients to the owner, which adds them to its experts' gradients before the clip reads them.
+#
+# The step's parameters, the tokens each expert sees and every per-token result are the same as without shadows; the
+# sums differ only in rounding order (an expert's weight gradient is two partial GEMMs added in bf16, the combine sums
+# a token's slots from other ranks). ``HALO_EP_SHADOW_EXPERTS=0`` turns it off; it runs from
+# ``HALO_EP_SHADOW_MIN_TOKENS`` tokens per rank, below which a step is bound by the host rather than the busiest rank.
 
 from __future__ import annotations
-
-import logging
 
 import torch
 import torch.distributed as dist
 
 from halo.env import env_flag, env_int
 from halo.kernels.histogram import sync_free_bincount
-
-logger = logging.getLogger(__name__)
 
 # Shadow slots per rank. One reached 1.18x against two's 1.17x on recorded routing, and a single slot's weights are a
 # plain matrix, so its tokens take cuBLAS matmuls rather than a second grouped GEMM.
@@ -119,8 +115,6 @@ class _LayerState:
         self.shadow: tuple[int, int, list[torch.Tensor]] | None = None
         self.work = None
         self.keep: list[torch.Tensor] = []
-        # The gradient return under way: (work, receive, send, params, numels, packed, arriving experts).
-        self.returning = None
 
 
 class ShadowExperts:
@@ -189,7 +183,6 @@ class ShadowExperts:
         if not counted or len(counted) != len(self.states):
             for state in self.states:
                 state.stats, state.plan, state.table, state.shadow, state.work, state.keep = None, [], None, None, None, []
-                state.returning = None
             return
         self._ensure_group(self.layers[0])
         device = counted[0].stats.device
@@ -202,7 +195,7 @@ class ShadowExperts:
             state.stats = None
             state.plan = plan_layer(src, self.experts_per_rank, shadow_min_gain_rows())
             state.table = self._table(state.plan, device)
-            state.shadow, state.work, state.keep, state.returning = None, None, [], None
+            state.shadow, state.work, state.keep = None, None, []
         self.returns = {}
         for group in self._groups():
             self._send_weights(group)
@@ -347,14 +340,6 @@ class ShadowExperts:
         for index in group:
             state = self.states[index]
             state.shadow, state.keep, state.table = None, [], None
-
-    def start_returns(self) -> None:
-        """COLLECTIVE over the shadow group: start every group's return the backward has not (in group order, as every
-        rank does), once this rank's shadow gradients are complete; :meth:`end_step` waits for them."""
-        if not self.active_step:
-            return
-        for position, group in enumerate(self._groups()):
-            self._return_group(position, group)
 
     def end_step(self) -> None:
         """COLLECTIVE over the shadow group: return what the backward has not (in group order, as every rank does), wait

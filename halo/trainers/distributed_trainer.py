@@ -22,11 +22,10 @@ from halo.distributed.parallelism_rules import (
     reject_cross_domain_determinism,
     reject_custom_parallelism_under_accelerate,
 )
-from halo.distributed.expert_parallel.moe_layer.grad_sync import batched_router_grad_reduce
+from halo.distributed.expert_parallel.moe_layer.router_grad_batch import batched_router_grad_reduce
 from halo.distributed.expert_parallel.shadow_experts import shadow_experts
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
 from halo.env import (
-    env_flag,
     ep_batch_router_grad_reduce,
     ep_defer_budget_bytes,
     ep_defer_budget_explicit,
@@ -34,7 +33,7 @@ from halo.env import (
     ep_slack_fill,
     gc_freeze_after_first_step,
 )
-from halo.kernels.gptoss_expert_ffn import EXPERT_GRAD_QUEUE, expert_grad_scope
+from halo.kernels.gptoss_expert_ffn import expert_grad_scope
 from halo.model_loading.liger.dispatch import (
     sanitize_liger_config,
     trl_reapplication_config,
@@ -657,13 +656,6 @@ class DistributedTrainerMixin(
             batch_routers = self._ep_config is not None and ep_batch_router_grad_reduce()
             with expert_grad_scope(*self._expert_grad_scope_args()), batched_router_grad_reduce(batch_routers):
                 loss = super().training_step(model, inputs, num_items_in_batch)
-                if shadows is not None and env_flag("HALO_EP_SHADOW_RETURNS_FIRST", False):
-                    # The shadows' queued gradients first: they travel to their experts' owners while the scope's exit
-                    # runs the rank's own (from the fleet's j000125, agent-0). Off by default: started after the
-                    # flush, the returns' collective meets every rank at about the same point instead of spinning on
-                    # the busiest rank's flush (16,384 tokens a rank: 1.033 s against 1.040).
-                    EXPERT_GRAD_QUEUE.run_shadow()
-                    shadows.start_returns()
             if shadows is not None:
                 # The shadows' gradients back to their experts' owners, before the clip reads them.
                 shadows.end_step()
@@ -735,12 +727,6 @@ class DistributedTrainerMixin(
         every other rank waits for it at the next collective. Frozen objects are never walked again; what the steps
         allocate from here on still is. ``HALO_GC_FREEZE_AFTER_FIRST_STEP=0`` leaves the collector as it is."""
         if getattr(self, "_long_lived_frozen", False):
-            if getattr(self, "_gc_at_step_start", False):
-                # Every rank at the same point of its step: no young-generation pass lands mid-step on one rank
-                # while the others wait for it at the next collective.
-                gc.collect(1)
-                if self.state.global_step % 64 == 0:
-                    gc.collect()
             return
         if self.state.global_step < 1:
             return
@@ -748,9 +734,6 @@ class DistributedTrainerMixin(
         if gc_freeze_after_first_step():
             gc.collect()
             gc.freeze()
-            if env_flag("HALO_GC_AT_STEP_START", False):
-                gc.disable()
-                self._gc_at_step_start = True
 
     def _warn_once_on_thin_memory_margin(self):
         """After the first optimizer step, where weights, grads, optimizer state and a backward's activations first

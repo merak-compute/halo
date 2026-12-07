@@ -1,23 +1,23 @@
-"""gpt-oss attention replayed from CUDA graphs on small, host-bound micro-batches.
-
-At 1,024 tokens a rank (8x H200, EP8) a training step is bound by the host: the device idles between launches. Each
-``GptOssAttention`` costs ~0.6 ms of host a layer in the forward (three projections, RoPE, the flash-attention call
-and its argument handling, the output projection) and about as much again in the backward, for ~0.1 ms of device
-work. Here each layer's attention, from its normed input to its output projection, is captured once as a forward and
-a backward CUDA graph and replayed: one autograd node a layer instead of a dozen, a handful of launches instead of
-dozens.
-
-The graphs run the same ops on the same values as the eager module: the projections through ``F.linear``, the
-family's ``apply_rotary_pos_emb`` (Liger's where it is installed), and ``flash_attn_varlen_func`` with the arguments
-transformers' flash path passes for one unpacked row. The layer's live parameters (FSDP2's unsharded tensors, whose
-storage moves from step to step) are copied into the graph's own buffers before each forward replay, and the gradients
-the backward graph leaves in its buffers return through autograd to those live parameters, where FSDP2 reduces them.
-Served: a training forward with gradients, batch 1, at most ``HALO_GPT_OSS_ATTN_GRAPH_MAX_TOKENS`` tokens (2,048), no
-attention mask or cache, FlashAttention 3 outside deterministic mode (``FLASH_ATTENTION_DETERMINISTIC``, which the
-graphed call does not pass on), neutralized sinks (``reset_sinks``), and a single unpacked sequence (position ids
-0..S-1). Every other call runs the eager module. A module's first eligible call runs eagerly; its second captures (both
-in a run's untimed first steps). ``HALO_GPT_OSS_ATTN_GRAPH=0`` turns it off; ``HALO_GPT_OSS_ATTN_GRAPH_CHECK=1`` compares each
-module's first replay with the eager forward and logs the largest difference."""
+"""gpt-oss attention replayed from CUDA graphs on small, host-bound micro-batches."""
+# At 1,024 tokens a rank (8x H200, EP8) a training step is bound by the host: the device idles between launches. Each
+# ``GptOssAttention`` costs ~0.6 ms of host a layer in the forward (three projections, RoPE, the flash-attention call
+# and its argument handling, the output projection) and about as much again in the backward, for ~0.1 ms of device
+# work. Here each layer's attention, from its normed input to its output projection, is captured once as a forward and
+# a backward CUDA graph and replayed: one autograd node a layer instead of a dozen, a handful of launches instead of
+# dozens.
+#
+# The graphs run the same ops on the same values as the eager module: the projections through ``F.linear``, the
+# family's ``apply_rotary_pos_emb`` (Liger's where it is installed), and ``flash_attn_varlen_func`` with the arguments
+# transformers' flash path passes for one unpacked row. The layer's live parameters (FSDP2's unsharded tensors, whose
+# storage moves from step to step) are copied into the graph's own buffers before each forward replay, and the
+# gradients the backward graph leaves in its buffers return through autograd to those live parameters, where FSDP2
+# reduces them. Served: a training forward with gradients, batch 1, at most ``HALO_GPT_OSS_ATTN_GRAPH_MAX_TOKENS``
+# tokens (2,048), no attention mask or cache, FlashAttention 3 outside deterministic mode
+# (``FLASH_ATTENTION_DETERMINISTIC``, which the graphed call does not pass on), neutralized sinks (``reset_sinks``),
+# and a single unpacked sequence (position ids 0..S-1). Every other call runs the eager module. A module's first
+# eligible call runs eagerly; its second captures (both in a run's untimed first steps). ``HALO_GPT_OSS_ATTN_GRAPH=0``
+# turns it off; ``HALO_GPT_OSS_ATTN_GRAPH_CHECK=1`` compares each module's first replay with the eager forward and logs
+# the largest difference.
 
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ import torch.nn.functional as F
 from halo.env import env_flag, env_int
 from halo.models.attention.gpt_oss_sinks import neutralized_sink_floor
 from halo.models.attention.selection import FLASH_ATTENTION_DETERMINISTIC_ENV, flash_attention_deterministic
+from halo.models.gradient_checkpointing import patch_layer_forward
 
 logger = logging.getLogger(__name__)
 
@@ -261,13 +262,13 @@ def _ineligible(attn, hidden_states, position_embeddings, attention_mask, cache,
     return None
 
 
-_REPORTED: set[str] = set()
+_reported: set[str] = set()
 
 
 def _eligible(attn, hidden_states, position_embeddings, attention_mask, cache, kwargs) -> bool:
     reason = _ineligible(attn, hidden_states, position_embeddings, attention_mask, cache, kwargs)
-    if reason is not None and _CHECK and reason not in _REPORTED and len(_REPORTED) < 4:
-        _REPORTED.add(reason)
+    if reason is not None and _CHECK and reason not in _reported and len(_reported) < 4:
+        _reported.add(reason)
         logger.warning("GptOss attention graph: eager because %s (kwargs %s)", reason, sorted(kwargs))
     return reason is None
 
@@ -312,4 +313,4 @@ def install_gpt_oss_attention_graphs() -> None:
     cls = getattr(modeling_gpt_oss, "GptOssAttention", None)
     if cls is None or getattr(cls.forward, _PATCHED_ATTR, False):
         return
-    cls.forward = _graphed_forward(cls.forward)
+    patch_layer_forward(cls, _graphed_forward(cls.forward))

@@ -1,14 +1,14 @@
 """Summed cross-entropy of a plain (bias-free, uncapped) output head over the supervised rows alone, with no fp32 logit
-plane.
-
-The eager path this replaces projects every position to the vocabulary in bf16, copies the plane to fp32, runs a
-cross-entropy over every position (ignored ones included) and, through the trainer's metrics, scans the plane again for
-the arg-max and the entropy. Here the head GEMM covers only the rows whose shifted label is supervised: an ignored row
-contributes nothing to the loss and its logits' gradient is zero, so the hidden-state gradient of those rows is zero
-and the head's weight gradient sums over the supervised rows alone. One row kernel computes each row's log-sum-exp,
-loss, arg-max and entropy from the bf16 logits in fp32 (the values the eager fp32 copy holds); the backward rewrites the
-logits in place with ``bf16((softmax - onehot) * grad)``, which is what the eager chain rounds to (fp32 gradient
-scaled by the incoming gradient, cast back to the logits' dtype), then runs the two GEMMs of the head's backward."""
+plane."""
+# The eager path this replaces projects every position to the vocabulary in bf16, copies the plane to fp32, runs a
+# cross-entropy over every position (ignored ones included) and, through the trainer's metrics, scans the plane again
+# for the arg-max and the entropy. Here the head GEMM covers only the rows whose shifted label is supervised: an
+# ignored row contributes nothing to the loss and its logits' gradient is zero, so the hidden-state gradient of those
+# rows is zero and the head's weight gradient sums over the supervised rows alone. One row kernel computes each row's
+# log-sum-exp, loss, arg-max and entropy from the bf16 logits in fp32 (the values the eager fp32 copy holds); the
+# backward rewrites the logits in place with ``bf16((softmax - onehot) * grad)``, which is what the eager chain rounds
+# to (fp32 gradient scaled by the incoming gradient, cast back to the logits' dtype), then runs the two GEMMs of the
+# head's backward.
 
 from __future__ import annotations
 

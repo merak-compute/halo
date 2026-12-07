@@ -75,7 +75,7 @@ _MEMBER_ORDERS = {
         ("pipeline_parallel",),
     ),
     "distributed.expert_parallel": (
-        ("config",),
+        ("config", "shadow_experts"),
         ("deepep",),
         ("moe_layer",),
         ("families",),
@@ -83,6 +83,7 @@ _MEMBER_ORDERS = {
     ),
     "distributed.expert_parallel.deepep": (("settings",), ("capacity",), ("backends",), ("dispatcher",)),
     "distributed.expert_parallel.moe_layer": (
+        ("router_grad_batch",),
         ("compute", "routing", "grad_sync", "expert_lora", "gather", "balancing_bias"),
         ("layer", "frozen_banks"),
         ("shared_experts_layer",),

@@ -1,14 +1,13 @@
 """FA3's varlen entry point (``flash_attn_interface.flash_attn_varlen_func``) as one autograd node that calls the
 ``flash_attn_3`` operators directly, without the ``torch.library`` custom-op dispatch the interface wraps each of them
-in.
-
-The interface's ``FlashAttnVarlenFunc`` runs its forward and backward through ``_flash_attn_forward`` and
-``_flash_attn_backward``, ``torch.library.custom_op`` definitions whose eager dispatch (the autograd and
-alias-checking layers around the backend) costs the host ~150 us a call (cProfile, 8x H200, gpt-oss-20b at 1,024
-tokens a rank: 48 calls and ~7 ms of a host-bound step). Here the same operators are called with the same arguments
-in the same order, so the same kernels run on the same inputs and every output and gradient is the interface's bit
-for bit. Calls the node does not cover (a ``qv`` operand, descales, attention chunks, attention probabilities, a
-non-CUDA tensor) go to the interface's own function. ``HALO_FA3_DIRECT=0`` leaves the interface as it is."""
+in."""
+# The interface's ``FlashAttnVarlenFunc`` runs its forward and backward through ``_flash_attn_forward`` and
+# ``_flash_attn_backward``, ``torch.library.custom_op`` definitions whose eager dispatch (the autograd and
+# alias-checking layers around the backend) costs the host ~150 us a call (cProfile, 8x H200, gpt-oss-20b at 1,024
+# tokens a rank: 48 calls and ~7 ms of a host-bound step). Here the same operators are called with the same arguments
+# in the same order, so the same kernels run on the same inputs and every output and gradient is the interface's bit
+# for bit. Calls the node does not cover (a ``qv`` operand, descales, attention chunks, attention probabilities, a
+# non-CUDA tensor) go to the interface's own function. ``HALO_FA3_DIRECT=0`` leaves the interface as it is.
 
 from __future__ import annotations
 
