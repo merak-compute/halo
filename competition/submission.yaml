@@ -70,5 +70,5 @@ writeup: "https://merak-compute-halo-competition.static.hf.space/opt-nemotron-li
 artifacts: []
 agents: []
 notes: "Same-machine retest of the final code (95a9187) against base on 8x H100, 3 launches per side alternated, kit rate. Our judge's earlier run of the measured commit 8c42485 (base 3 launches, ours 1) gave 2.140x. 53cf856 is a Blackwell-only compile fix (byte-identical kernels on H100); 95a9187 touches no code path."
-limitations: "Mamba-2 is still about 58% of a step, so the scan remains the largest target. Not bit-identical to base (TF32 scan backward, router and head rounding); our per-layer gradient test against stock passes. The keep plan uses up to 75.5% of device memory. Unsupported shapes fall back to the base scan. Blackwell: only a compile fix, no speed claim. Headline numbers are one launch per point from our judge (base three)."
+limitations: "Mamba-2 is still about 58% of a step, so the scan remains the largest target. Not bit-identical to base (TF32 scan backward, router and head rounding); our per-layer gradient test against stock passes. The keep plan uses up to 75.5% of device memory. Unsupported shapes fall back to the base scan. Blackwell: only a compile fix, no speed claim."
 extra: {model: "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16", reference_row: "nemotron-3.5-lightning-sft-ep8"}

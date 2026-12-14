@@ -47,7 +47,7 @@ Nothing beyond Halo itself and the libraries its image ships.
 
 ## Limits
 
-Mamba-2 is still about 58% of a step, so the scan remains the largest target. Not bit-identical to base (TF32 scan backward, router and head rounding); our per-layer gradient test against stock passes. The keep plan uses up to 75.5% of device memory. Unsupported shapes fall back to the base scan. Blackwell: only a compile fix, no speed claim. Headline numbers are one launch per point from our judge (base three).
+Mamba-2 is still about 58% of a step, so the scan remains the largest target. Not bit-identical to base (TF32 scan backward, router and head rounding); our per-layer gradient test against stock passes. The keep plan uses up to 75.5% of device memory. Unsupported shapes fall back to the base scan. Blackwell: only a compile fix, no speed claim.
 
 ## Acknowledgment
 
